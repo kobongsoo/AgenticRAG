@@ -1,0 +1,16 @@
+# A30 컨테이너 측정 설정 (jev_bench.py · qwen4b_bench.py 가 읽는다)
+JEV_URL: "http://10.10.4.10:18012"                 # jev_server (Jev-Style 2B v4 Q4_K_M)
+QWEN4B_URL: "http://10.10.4.10:18011"              # vLLM (Qwen3.5-4B W4A16)
+QWEN4B_MODEL: "qwen3.5-4b-w4a16"                   # --served-model-name
+DECIDE_DATA_DIR: "/Volumes/데이터/project/Decide/bench/data"   # yesno.jsonl · multi.jsonl
+EVALSET_PATH: "../../dataset/eval/evalset_v2.jsonl"         # 이 폴더 기준 (공개 저장소에 올리지 않음)
+MONGO_URI: "mongodb://127.0.0.1:27017/?directConnection=true"
+MONGO_DB: "agentic_rag_check"
+MONGO_COLLECTION: "chunks"
+OUT_DIR: "../../logs/a30_bench"                    # 건별 원본 결과 (logs/ 는 git 제외 — 문서 글이 들어가므로)
+CHUNK_CHARS: 1200                                  # J2 판단에 넣는 청크 최대 글자 수 (설계서 4.4.2)
+BATCH_SIZES: [1, 10, 20, 40]                       # /v1/decide/batch 지연을 잴 묶음 크기
+BATCH_REPEAT: 5                                    # 묶음 크기마다 반복 횟수
+SUMMARIZE_MAX_TOKENS: 250                          # 근거 노트 max_tokens (설계서 4.5.2 의 Summarize 값)
+SUMMARIZE_PARALLEL: 6                              # 동시에 보낼 근거 노트 수 (complex 경로 절 ≤ 6)
+TIMEOUT_SECONDS: 120

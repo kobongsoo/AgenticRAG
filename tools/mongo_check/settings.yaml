@@ -1,0 +1,43 @@
+#----------------------------------------------------------------------
+# MongoDB 확인(개발 0단계) 설정 — mongo_check.py 가 읽는다
+# - 경로는 이 파일 기준 상대경로가 아니라 AgenticRAG 폴더 기준 상대경로
+# - 비밀값 없음 (로컬 MongoDB 는 인증 없이 띄움)
+#----------------------------------------------------------------------
+
+# MongoDB (colima 위 mongodb/mongodb-atlas-local 컨테이너)
+MONGO_URI: "mongodb://127.0.0.1:27017/?directConnection=true"
+MONGO_DB: "agentic_rag_check"          # 확인용 DB — 본 서비스 DB(agentic_rag)와 나눔
+MONGO_COLLECTION: "chunks"
+
+# 문서 파서 (struct_docparse 0.5.0 macOS 릴리스 빌드)
+SDP_LIB: "../Struct-DocParse-OCR-rust/target/release/libstruct_docparse.dylib"
+SDP_BINDING_DIR: "../Struct-DocParse-OCR-rust/bindings/python"
+TOKENIZER: "models/bge-m3-ko/tokenizer.json"
+
+# 평가 문서 · 평가셋
+DOC_DIR: "dataset/doc"
+MANIFEST: "dataset/eval/docs_manifest.json"
+EVALSET_V2: "dataset/eval/evalset_v2.jsonl"
+EVALSET_MISMATCH: "dataset/eval/evalset_mismatch.jsonl"
+
+# 청킹 (설계서 4.1 — MD 청크, 256 토큰)
+CHUNK_TOKENS: 256
+CHUNK_OVERLAP: 32
+CHUNK_HARD_MAX: 1024
+CHUNK_TABLE_WHOLE: 384
+
+# 임베딩 (A30 vLLM, BGE-m3-ko 1024차원)
+EMBED_URL: "http://10.10.4.10:18002/v1/embeddings"
+EMBED_MODEL: "bge-m3-ko"
+EMBED_DIM: 1024
+EMBED_BATCH: 32
+
+# 리랭커 (A30 vLLM, bge-reranker-v2-m3-ko) — 설계서 4.2.3
+RERANK_URL: "http://10.10.4.10:18003/v1/rerank"
+RERANK_MODEL: "bge-reranker-v2-m3-ko"
+RERANK_CANDIDATES: 30                  # 리랭커에 넘길 후보 수 (설계: 후보 30 → 상위 10)
+
+# 검색 확인
+TOP_K: 10                              # 몇 위 안에 정답 문서 · 근거가 들어오는지 볼지
+NUM_CANDIDATES: 300                    # $vectorSearch 후보 수 (HNSW 탐색 폭)
+HISTORY_QUERIES: 2                     # 멀티턴: 이전 사용자 질문 몇 개를 질의에 붙일지 (설계서 6.1)

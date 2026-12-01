@@ -1,0 +1,23 @@
+#----------------------------------------------------------------------
+# Qwen3.5-4B 요약 서버용 vLLM 이미지 — decide-vllm:0.32b
+# - 출처 : Decide/bench/docker/Dockerfile.vllm + Dockerfile.vllm-fix 를 한 파일로 합침 (같은 결과물, 같은 태그)
+# - 빌드 : (A30 서버) cd /data12/agentic-rag/docker && docker build -f Dockerfile.vllm -t decide-vllm:0.32b .
+#          10~20분 (vLLM 휠 + torch cu129 내려받기, 약 10GB)
+# - 주의 : A30 / 드라이버 550 (CUDA 12.4) 에서 CUDA 12.x minor-version 호환으로 cu129 휠을 쓴다 (Decide 벤치에서 확인).
+#          DecideRAG 임베딩·리랭커의 vllm/vllm-openai:v0.8.5.post1 은 Qwen3.5 를 모른다 → 이 이미지를 쓴다.
+#----------------------------------------------------------------------
+FROM python:3.12-slim-trixie
+
+# 빌드 도구 (vLLM 이 Triton 커널을 컴파일할 때 gcc 가 필요)
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git curl \
+ && rm -rf /var/lib/apt/lists/*
+
+# vLLM 0.32.0 (CUDA 12.9 휠) + 맞는 torch
+RUN pip install --no-cache-dir \
+      "https://github.com/vllm-project/vllm/releases/download/v0.32.0/vllm-0.32.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl" \
+      --extra-index-url https://download.pytorch.org/whl/cu129
+
+# torchcodec 은 libtorch.so 로드 실패(OSError)로 vLLM import 를 깨뜨린다 → 오디오를 안 쓰므로 지운다 (Dockerfile.vllm-fix)
+RUN pip uninstall -y torchcodec
+
+WORKDIR /work

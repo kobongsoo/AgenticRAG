@@ -11,7 +11,7 @@
 |---|---|
 | 문서 파서 | **struct-docparse-ocr-rust** (`struct_docparse` DLL · C ABI 1) |
 | 판단(decision) 모델 | **Jev-Style 2B v4**, 4비트 양자화 (GGUF Q4_K_M, 1.22GB) |
-| 생성 모델 | **mlx-community/Qwen3.8-27B-MTP-4bit** (MLX, MTP 추측 디코딩) |
+| 생성 모델 | **mlx-community/Qwen3.8-27B-MTP-4bit** (MLX, MTP 추측 디코딩) — 실제 서빙은 본 모델 `Qwen3.8-27B-4bit` + MTP 보조 모델(4.5.1) |
 | 벡터 DB | **MongoDB** (Vector Search + 전문 검색) |
 
 이 문서에서 **[측정]** 은 앞선 프로젝트(Decide 벤치, DecideRAG)에서 잰 값, **[제안]** 은 아직 구현·측정하지 않은 설계, **[확인 필요]** 는 구현 전에 사실 확인이 필요한 항목이다.
@@ -107,7 +107,7 @@ flowchart TD
 | API 서버 · 에이전트 루프 (Python 3.11+, FastAPI) | Mac (Apple Silicon) | 단일 프로세스, asyncio |
 | struct_docparse | 색인 워커 | macOS용 `libstruct_docparse.dylib` 릴리스 빌드 필요 (4.1) |
 | 임베딩 · 리랭커 | A30 서버 vLLM (DecideRAG와 같은 컨테이너) 또는 Mac | 13장 열린 질문 |
-| Jev-Style 2B v4 Q4_K_M | **A30 서버 도커 (`decide-llama:cu124`)** — 2026-11-30 결정 | `jev-score-v2` 를 감싼 HTTP 서버 (4.4.2) |
+| Jev-Style 2B v4 Q4_K_M | **A30 서버 도커 (`agentic-jev:cu124`)** — 2026-11-30 결정 | `jev-score-v2` 를 감싼 HTTP 서버 (4.4.2) |
 | Qwen3.8-27B-MTP-4bit | Mac (MLX 서버, OpenAI 호환) | 4.5 — Reason · Generate · 질의 재작성 |
 | Qwen3.5-4B W4A16 (4비트) | A30 서버 vLLM 도커 (`decide-vllm:0.32b`) | 4.6 — Summarize · Aggregate (2026-11-30 검토 반영) |
 | MongoDB 8.x + mongot | Mac 개발 / Linux 운영 | 4.3 |
@@ -197,7 +197,7 @@ with DocParser(LIB_PATH, SDP_OPEN) as p:
 
 ### 4.3 벡터 DB — MongoDB
 
-#### 4.3.1 버전·배포 [확인 필요]
+#### 4.3.1 버전·배포 (2026-11-30 개발 환경 확인 — 4.3.5)
 - **운영:** MongoDB 8.2+ Community + `mongot` (자체 설치형 Search/Vector Search) 또는 MongoDB Atlas. 개발: `mongodb/mongodb-atlas-local` 도커 이미지.
 - 혼합 검색은 `$rankFusion`(RRF) 단계를 쓴다. 쓸 수 없는 판이면 `$vectorSearch` · `$search` 를 따로 돌려 앱에서 RRF(k=60)로 합친다 — 결과는 같다.
 - 한국어 전문 검색 분석기: `lucene.korean` (Nori). 형태소 품질이 DecideRAG의 Kiwi보다 떨어질 수 있다 → 11장 평가에서 비교, 필요하면 색인 시 Kiwi 형태소를 `text_morph` 필드에 공백으로 이어 저장하고 `lucene.whitespace` 로 검색한다.
@@ -281,6 +281,28 @@ db.chunks.aggregate([
 - **ACL은 검색 단계에서 거른다.** 권한 없는 청크는 Analyze · Summarize · Generate 어디에도 들어가지 않는다.
 - 재검색에서 문서를 좁힐 때는 `filter` 에 `doc_id: { $in: [...] }` 를 더한다.
 
+#### 4.3.5 개발 0단계 확인 결과 [측정 2026-11-30]
+- **환경:** Mac(Apple Silicon) · colima(4CPU · 6GB) 위 `mongodb/mongodb-atlas-local:latest` → **MongoDB 9.0.8** (mongot 포함). 시험 도구 `tools/mongo_check/mongo_check.py` (`load` · `search`).
+- **데이터:** 평가 문서 18개 → struct_docparse 0.5.0 MD 청크(BGE-m3-ko 토크나이저 256) **810개**(토큰 p50 240 · p90 254 · 최대 411), 파싱 4.3초 · 임베딩(A30 BGE-m3-ko) 29.8초.
+- **기능 확인:** `$vectorSearch`(1024 cosine) · `$search` + `lucene.korean` · `$rankFusion` · `$percentile` 모두 동작. 검색 인덱스 3개 준비 2초.
+- **검색 결과** (질의 = 이전 사용자 질문 2개 + 현재 질문, 상위 10, 답할 수 있는 문항만):
+
+| 방식 | v2 정답문서@10 | v2 MRR | v2 근거포함@10 | 불일치 정답문서@10 | 불일치 MRR | 평균 ms |
+|---|---|---|---|---|---|---|
+| 전문 `lucene.korean` | 1.000 | 0.928 | 0.875 | 0.627 | 0.442 | 4~10 |
+| 전문 `lucene.standard` (비교) | 0.944 | 0.845 | 0.731 | 0.453 | 0.256 | 4~6 |
+| 벡터 BGE-m3-ko | 1.000 | 0.986 | **0.969** | **0.973** | **0.873** | 5~6 |
+| 혼합 `$rankFusion` (1:1) | 1.000 | 0.987 | 0.925 | 0.960 | 0.668 | 11~13 |
+| 벡터 30 → 리랭커 → 10 | 1.000 | 0.993 | 0.950 | 0.947 | 0.840 | ~350 |
+| 혼합 30 → 리랭커 → 10 | 1.000 | 0.993 | 0.950 | 0.960 | 0.846 | ~350 |
+
+- **읽기:**
+  - `lucene.korean` 은 표준 분석기보다 확실히 낫다(근거 포함 +0.144, 불일치 정답문서 +0.174) → 한국어 분석기로 간다. Kiwi 필드 비교는 그대로 11.3-5.
+  - 이 작은 세트(18문서 · 810청크)에서는 **벡터 단독이 가장 좋고**, 1:1 혼합은 단어 불일치 질문에서 전문 검색이 순위를 끌어내렸다(MRR 0.873 → 0.668). 리랭커가 대부분 되돌린다(0.846).
+  - 리랭커는 질의당 약 0.35초(A30, 후보 30)가 든다. 정답 문서는 이미 거의 다 10위 안이라 이 세트에서는 이득이 작다.
+  - **설계는 그대로 둔다**(혼합 + 리랭커): DecideRAG 는 더 큰 문서 세트에서 혼합 + 리랭커가 가장 좋았고(2.1), 문서가 많아지면 벡터만으로는 같은 주제 문서가 섞인다. 대신 11.3 에 ① 벡터 단독 ② 혼합 가중치(벡터 2 : 전문 1 등) ③ 리랭커 유무를 넣어 운영 규모 문서로 정한다.
+  - 18문서는 정답 문서가 거의 늘 10위 안에 드는 쉬운 세트다. 방해 문서를 더해 다시 재야 한다(11.1).
+
 ### 4.4 판단 모델 — Jev-Style 2B v4 (4비트)
 
 #### 4.4.1 선택 근거 [측정] (Decide 벤치, A30, batch=1)
@@ -297,25 +319,31 @@ db.chunks.aggregate([
 #### 4.4.2 서빙
 **배치 결정 (2026-11-30): A30 서버(10.10.4.10)에서 도커로 돌린다.** 벤치를 잰 장비·빌드 그대로라 [측정] 값(yes/no 0.887, 건당 28ms)을 그대로 믿을 수 있고, Mac Metal 빌드 검증이 필요 없다. Mac 은 27B 생성 전용이 된다.
 
-- 런타임: llama.cpp (카드 검증 커밋 `441df11f`) + `jev-score-v2`, CUDA 12.4 · sm_80. 이미지 `decide-llama:cu124` (`Decide/bench/docker/Dockerfile.llama`), 바이너리는 이미 빌드된 `/data12/decide-bench/build/jev-score-v2` (`run_gguf.sh` 가 만든 것).
+- 런타임: llama.cpp (카드 검증 커밋 `441df11f`) + `jev-score-v2`, CUDA 12.4 · sm_80. 바이너리는 이미 빌드된 `/data12/decide-bench/build/jev-score-v2` (`run_gguf.sh` 가 `decide-llama:cu124` 안에서 만든 것). [2026-12-01 바뀜] 서버에 `decide-llama` 이미지가 남아 있지 않아, 운영 이미지 `agentic-jev:cu124` 는 `nvidia/cuda:12.4.1-runtime-ubuntu22.04` 위에 python3 · tokenizers · numpy · fastapi · uvicorn 만 얹는다(`src/agentic_rag/jev_server/Dockerfile`). 바이너리 · `libllama.so` 는 볼륨으로 붙인다.
 - 모델: `chaoliangUNSW/Jev-Style-2B-Decision-v4-GGUF` 의 Q4_K_M (1.22GB), 서버 경로 `/data12/decide-bench/models/jev-v4-2b-gguf` (이미 받아 둠).
 - 호출은 모델 폴더의 `jev_style_decision_gguf.JevStyleDecisionGGUF(quant="Q4_K_M").decide(state, question, options=None)` → `{"probabilities": …}` (Decide `bench/run_bench.py` 와 같은 방식). 이것을 FastAPI 로 감싼 `jev_server` 를 같은 컨테이너 안에서 띄운다.
-- GPU 메모리 [추정]: 가중치 1.22GB + 문맥·계산 버퍼 ≈ **2GB**. 2026-11-30 측정 사용량 5.6GB + 4B 6.0GB + Jev 2GB ≈ 13.6GB / 24GB.
+- GPU 메모리 [측정 2026-12-01]: `jev-score-v2` **2,416MiB** (추정 ~2GB). 4개 상주 합 17.6GB / 24.6GB (4.6.2 표).
 - 네트워크: Mac API 서버 → A30 왕복이 판단마다 붙는다(사내 LAN, 1~2ms 수준 [추정]). 질문당 판단이 20~40회라 `/v1/decide/batch` 로 한 번에 묶어 보낸다.
+- **[측정 2026-12-01] (`doc/A30_컨테이너_측정_20261201.md`)**
+  - 정확도: 서버 경유 yes/no **0.8875** · 다중선택 **0.7571** — Decide 벤치(0.887 · 0.757)와 출처별까지 같다.
+  - 지연(서버 계산 중앙값): 벤치 짧은 문장 38ms (벤치 28ms 보다 6~10ms 느림 — 같은 GPU 의 임베딩·리랭커와 공유 [추정]). **실제 J2 입력(질문 + 청크, 평균 316토큰) 66ms**.
+  - 네트워크: Mac → A30 **ping 27ms** (가정 1~2ms 보다 큼). 한 건씩 보내면 건당 왕복 101ms, `/batch` 40건은 왕복 **2.57초**(건당 64ms).
+  - 따라서 질문당 판단 40회 ≈ **2.4~2.6초** (아래 "약 1.1초" 는 짧은 문장 기준이라 틀림). 묶음은 왕복만 줄이고 계산은 줄이지 못한다 → 줄이는 방법(Jev 2벌, 청크 축소, 같은 state 는 `score_many`)은 측정 문서 6장.
 
-**실행 명령 [제안]:**
+**실행 명령:**
 ```bash
-# A30 서버 (10.10.4.10) — jev_server 코드는 이 저장소 src/agentic_rag/jev_server/ 를 /app 에 둔다
+# A30 서버 (10.10.4.10) — jev_server 코드는 이 저장소 src/agentic_rag/jev_server/ 를 /data12/agentic-rag/jev_server 에 복사
+# 이미지: cd /data12/agentic-rag/jev_server && docker build -t agentic-jev:cu124 .
 B=/data12/decide-bench
 docker run -d --name agentic-jev --restart unless-stopped \
   --gpus all --network host \
-  -v $B/models:/models -v $B/build:/build -v /data12/agentic-rag/jev_server:/app \
-  -e JEV_SCORE_V2_BIN=/build/jev-score-v2 -e JEV_MODEL_DIR=/models/jev-v4-2b-gguf -e JEV_QUANT=Q4_K_M \
-  decide-llama:cu124 \
-  sh -c "pip3 install --no-cache-dir fastapi uvicorn && uvicorn app:app --app-dir /app --host 0.0.0.0 --port 18012 --workers 1"
+  -v $B:/bench:ro -v /data12/agentic-rag/jev_server:/app \
+  -e JEV_SCORE_V2_BIN=/bench/build/jev-score-v2 -e JEV_MODEL_DIR=/bench/models/jev-v4-2b-gguf -e JEV_QUANT=Q4_K_M \
+  agentic-jev:cu124
 curl -s 10.10.4.10:18012/health
 ```
-- 워커는 1개(모델 한 벌). 요청은 서버 안 큐로 순서대로 처리한다 — 건당 28ms 라 질문당 40회도 약 1.1초.
+- [2026-12-01 바뀜] `jev-score-v2` 는 벤치 컨테이너 안에서 빌드되어 `libllama.so` 경로(rpath)가 `/bench/llama-jev/build/bin` 으로 박혀 있다 → `$B/build:/build` 만 붙이면 실행이 안 된다. `$B` 를 `/bench` 에 통째로(읽기 전용) 붙인다. 자세한 순서·확인·문제 해결은 `doc/A30_컨테이너_실행_20261201.md`.
+- 워커는 1개(모델 한 벌). 요청은 서버 안 큐로 순서대로 처리한다 — ~~건당 28ms 라 질문당 40회도 약 1.1초~~ → [측정] J2 입력 건당 66ms, 40회 약 2.4초 (위 측정 참고).
 - 운영 이미지는 `fastapi`·`uvicorn` 을 넣은 `agentic-jev:cu124` 로 따로 빌드한다(시작할 때 pip 설치하지 않도록).
 
 이 프로젝트는 얇은 HTTP 래퍼 `jev_server` 를 둔다:
@@ -352,16 +380,19 @@ POST /v1/decide/batch   { "items": [ … ] }    // 같은 질문·다른 state �
 
 ### 4.5 생성 모델 — mlx-community/Qwen3.8-27B-MTP-4bit
 
-#### 4.5.1 서빙
-- MLX 서버(OpenAI 호환 `/v1/chat/completions`), Mac Apple Silicon. 4비트 27B 가중치 ≈ 15~16GB [확인 필요] — 32K 컨텍스트 KV 캐시 포함 권장 메모리 48GB 이상.
-- **MTP(다중 토큰 예측) 추측 디코딩:** 모델에 붙은 MTP 헤드가 다음 토큰 여러 개를 미리 제안하고 본 모델이 한 번에 검증한다. 출력은 같고 디코딩이 빨라진다. 서버 런타임이 MTP를 지원하는지, 켜는 옵션은 무엇인지 [확인 필요] — 지원하지 않으면 MTP 없이 일반 디코딩으로 동작한다(정확도 같음, 속도만 다름).
+#### 4.5.1 서빙 (2026-12-01 측정 반영 — `doc/Qwen생성속도_20261201.md`)
+- **실제 구성:** `mlx_vlm.server`(mlx_vlm 0.8.0, mlx 0.32.4) — 본 모델 `mlx-community/Qwen3.8-27B-4bit` + MTP 보조 모델 `mlx-community/Qwen3.8-27B-MTP-4bit` (`--draft-model … --draft-kind mtp`), `--kv-bits 8 --prefill-step-size 2048`, 접두 캐시(APC) 켬. 실행 스크립트 `~/mlx/start-server-qwen38.sh`(포트 8080). 장비 M5 Pro 48GB.
+- **MTP(다중 토큰 예측) 추측 디코딩:** MTP 보조 모델이 다음 토큰 여러 개를 미리 제안하고 본 모델이 한 번에 검증한다. 출력은 같고 생성이 빨라진다. [측정] 생성 속도 17.1~17.6 → **25.5~33.7 tok/s (1.5~1.9배)**. 최대 메모리 17.0GB → 19.7GB.
+- [측정] **입력 처리(prefill)는 약 450~480 tok/s** — 근거 2,500토큰이면 입력 처리만 약 5.4초. 응답 시간에서 생성보다 입력 처리가 더 큰 경우가 많다(4.5.3).
+- **주의 [측정]: MTP 를 켜면 `response_format`(JSON 형식 강제)을 쓸 수 없다** — 500 "Structured response_format is not supported with speculative decoding." 27B 에 JSON 을 받는 단계(Reason)는 프롬프트로만 JSON 을 요구하고, 앱에서 JSON 을 꺼내 검증 · 실패 시 1회 재요청한다. (JSON 강제가 필요한 Summarize · Aggregate 는 vLLM 4B 라 문제없음, 4.6.)
 - 공통 요청:
 ```json
-{"model": "mlx-community/Qwen3.8-27B-MTP-4bit", "messages": [...],
+{"model": "mlx-community/Qwen3.8-27B-4bit", "messages": [...],
  "temperature": 0, "max_tokens": 600,
  "chat_template_kwargs": {"enable_thinking": false}}
 ```
-- **thinking은 Reason 단계(복잡 경로)에서만 켠다** (`enable_thinking: true`, `max_tokens` 2,048, 생각 부분은 trace에만 저장하고 사용자에게 보이지 않음).
+- 서버 기본값이 thinking 켬(`--enable-thinking`)이므로 **요청마다 `enable_thinking` 을 반드시 명시**한다.
+- **thinking 은 기본으로 끈다.** [측정] Reason 에 thinking 을 켜면 2,048토큰 상한까지 생각하며 67~72초가 걸렸고, 요청 `thinking_budget: 512` 로 줄여도 45초(출력 1,057토큰)였다 → complex 목표(25초)를 혼자 넘는다. Reason 은 thinking 끔 + 계산은 앱이 재계산(6.6)으로 가고, thinking 은 계산 · 조건 판단 유형에서만 `thinking_budget` 256 으로 켜는 것을 11.3 에서 비교한다.
 - 동시성: 서버는 요청을 순서대로 처리한다고 보고 앱에서 세마포어(기본 2)로 묶는다. Summarize 병렬 요청도 이 세마포어를 지난다.
 
 #### 4.5.2 Qwen 호출 위치와 횟수
@@ -404,14 +435,16 @@ POST /v1/decide/batch   { "items": [ … ] }    // 같은 질문·다른 state �
 |---|---|---|
 | 임베딩 BGE-m3-ko (`--gpu-memory-utilization 0.20`) | 4.8GB | DecideRAG 5.3 |
 | 리랭커 bge-reranker-v2-m3-ko (0.15) | 3.6GB | DecideRAG 5.4 |
-| kanana decide (DecideRAG 운영 중이면) | 약 7.5GB | DecideRAG 3장 [측정] |
-| **Qwen3.5-4B W4A16 (0.25)** | **6.0GB** (가중치 ~3.5 + KV·활성 ~2.5) | [제안] |
+| kanana decide (DecideRAG 서비스 운영 중일 때만 — AgenticRAG 는 쓰지 않음, 지금 안 띄움) | 약 7.5GB | DecideRAG 3장 [측정] |
+| ~~Qwen3.5-4B W4A16 (0.25) 6.0GB~~ → **Qwen3.5-4B W4A16 (0.40)** | **8.6GB** (가중치 4.41GiB + KV 2.37GiB + 활성·그래프) | [측정 2026-12-01] 0.25 는 KV 몫이 없어 시작 실패 |
+| Jev Q4_K_M (`jev-score-v2`) | 2.4GB | [측정 2026-12-01] |
 | 합 | 21.9GB / 24GB | |
 
    - DecideRAG decide 를 계속 띄우면 여유 약 2GB → **Jev 는 Mac 에 둔다** (4.4.2 기본안 그대로). DecideRAG 를 내리면 Jev(Q4_K_M ~2GB)까지 A30 에 둘 수 있다.
    - vLLM 은 시작할 때 `utilization × 24GB` 만큼 빈 메모리가 있어야 뜬다 → 다른 컨테이너를 먼저 띄우고 마지막에 띄운다.
    - **[측정] 2026-11-30 16:44 `nvidia-smi` (devgpu, 드라이버 550.90.07 / CUDA 12.4):** 사용 **5,639MiB / 24,576MiB**, GPU 사용률 0%. 프로세스 2개 — python3 PID 96165 **4,230MiB**, PID 233575 **1,394MiB**. 위 표의 kanana decide(7.5GB)는 떠 있지 않다. 두 프로세스가 무엇인지는 `docker ps` 로 확인한다 (4,230MiB 는 임베딩 vLLM 몫과 비슷하다).
-   - 따라서 **빈 메모리 약 18.9GB** → 4B W4A16(0.25 = 6.0GB) + **Jev Q4_K_M(~2GB, A30 배치로 결정, 4.4.2)** 을 띄워도 약 10.9GB가 남는다. 나중에 DecideRAG decide(7.5GB)를 다시 띄우면 합이 약 21GB 로, 그때도 들어간다.
+   - ~~따라서 빈 메모리 약 18.9GB → 4B(6.0GB) + Jev(~2GB) 를 띄워도 약 10.9GB 가 남고, DecideRAG decide 도 들어간다.~~
+   - **[측정 2026-12-01 09:55 `nvidia-smi`]** 임베딩 4,230MiB · 리랭커 2,316MiB (11-30 보다 0.9GB 늘음) · Jev 2,416MiB · 4B 8,614MiB = **17,602MiB / 24,576MiB**, 남은 약 6.8GB 는 AgenticRAG 여유분(예: Jev 2벌). AgenticRAG 는 DecideRAG decide(kanana)를 쓰지 않으므로 위 표의 kanana 줄은 DecideRAG 서비스를 같은 GPU 에서 따로 운영할 때만 해당한다 — 지금은 띄우지 않는다.
    - 띄우는 순서: Jev(llama.cpp, 필요한 만큼만 잡음) → 4B vLLM(시작할 때 6GB 를 미리 잡음).
 6. **기존 컨테이너 이미지 주의:** DecideRAG 임베딩·리랭커가 쓰는 `vllm/vllm-openai:v0.8.5.post1` 은 Qwen3.5 를 모른다 → 반드시 `decide-vllm:0.32b`(또는 더 새 vLLM) 를 쓴다.
 
@@ -421,13 +454,20 @@ POST /v1/decide/batch   { "items": [ … ] }    // 같은 질문·다른 state �
 M=/data12/models; mkdir -p $M
 HF_HOME=$M/hf_home hf download RedHatAI/Qwen3.5-4B-quantized.w4a16 --local-dir $M/Qwen3.5-4B-w4a16
 docker run -d --name agentic-q35-4b --restart unless-stopped \
-  --gpus all --network host --ipc host -v $M:/models decide-vllm:0.32b \
+  --gpus all --network host --ipc host -v $M:/models -e VLLM_USE_FLASHINFER_SAMPLER=0 decide-vllm:0.32b \
   vllm serve /models/Qwen3.5-4B-w4a16 --served-model-name qwen3.5-4b-w4a16 \
     --host 0.0.0.0 --port 18011 \
-    --gpu-memory-utilization 0.25 --max-model-len 8192 --max-num-seqs 8 \
+    --gpu-memory-utilization 0.40 --max-model-len 8192 --max-num-seqs 8 \
     --enable-prefix-caching --limit-mm-per-prompt '{"image":0,"video":0}'
 curl -s 10.10.4.10:18011/v1/models
 ```
+- **[측정 2026-12-01] (`doc/A30_컨테이너_측정_20261201.md` 5장)**
+  - 띄우기: `--gpu-memory-utilization` **0.40 필요** (0.25 는 `No available memory for the cache blocks`). 가중치 로드 **4.41GiB** — 위 3번의 "약 3~3.5GB" 추정보다 크고 FP8(4.71GB)과 거의 같다 → **W4A16 의 메모리 이점은 없다** (비전 인코더 · 양자화 안 한 임베딩 · linear attention 층 [추정]). KV 캐시 2.37GiB = 54,365토큰.
+  - 기능: `enable_thinking=false` · `response_format` json_schema 동작. 근거 없는 일반 질문에는 틀린 내용을 지어낸다 → 근거 추출 · 묶기 전용.
+  - 속도 (6.4 프롬프트, 입력 ~450토큰, Mac 왕복 포함): 1건 TTFT 약 210ms · 디코딩 **130 tok/s** · 노트 1건 1.1~1.7초. **6건 동시 전체 2.49초** (건별 113 tok/s, 합산 465 tok/s) — 4.6.1 추정 2~4초 안.
+  - 근거 노트: 8건 중 1건이 `max_tokens` 250 에서 잘려 JSON 이 깨짐 → **400 으로 올리거나 공백 없는 JSON**(`--structured-outputs-config '{"disable_any_whitespace": true}'`). quote 대조 통과 fact 6/8 (표 두 행을 이어 붙인 인용이 떨어짐).
+  - W4A16 과 FP8 중 무엇을 쓸지는 FP8 로 같은 측정을 한 번 더 해서 정한다 (메모리 차이가 없으므로 품질 · 속도로 고른다).
+- [2026-12-01] `-e VLLM_USE_FLASHINFER_SAMPLER=0` 필수: `decide-vllm` 은 nvcc 가 없는 slim 이미지라 FlashInfer 샘플러 즉석 컴파일이 실패해 엔진이 죽는다(Qwen3.5 기본 `top_k=20` 이 이 경로를 탄다).
 - `--limit-mm-per-prompt` 는 벤치에서 쓴 방식(텍스트만). 카드의 `--language-model-only` 는 vLLM 0.32 에 있는지 [확인 필요] — 있으면 비전 인코더 메모리까지 아낀다.
 - MTP 추측 디코딩(`--speculative-config`)은 1차에서 끈다. 4B 는 이미 빠르고, 배칭과 함께 쓸 때의 이득은 따로 잰다.
 - 요청 본문: `chat_template_kwargs.enable_thinking = false`, `temperature 0`, `response_format = {"type": "json_schema", ...}`.
@@ -659,7 +699,7 @@ GET  /v1/admin/...    실행 기록·통계·색인 기록 조회 (15.7, 관리�
 | 서비스 | 기본 주소 |
 |---|---|
 | Jev (`jev_server`, A30) | `http://10.10.4.10:18012/v1/decide` |
-| Qwen (MLX) | `http://127.0.0.1:8082/v1/chat/completions` |
+| Qwen (MLX) | `http://127.0.0.1:8080/v1/chat/completions` (`~/mlx/start-server-qwen38.sh`) |
 | Qwen3.5-4B W4A16 (요약·통합) | `http://10.10.4.10:18011/v1/chat/completions` |
 | 임베딩 | `http://10.10.4.10:18002/v1/embeddings` (bge-m3-ko) |
 | 리랭커 | `http://10.10.4.10:18003/v1/rerank` (bge-reranker-v2-m3-ko) |
@@ -718,8 +758,8 @@ route_second = 0.05  # J8
 verify   = 0.4       # J9
 
 [llm]
-url = "http://127.0.0.1:8082/v1/chat/completions"
-model = "mlx-community/Qwen3.8-27B-MTP-4bit"
+url = "http://127.0.0.1:8080/v1/chat/completions"   # ~/mlx/start-server-qwen38.sh
+model = "mlx-community/Qwen3.8-27B-4bit"            # + MTP 보조 모델 (서버 쪽 --draft-model, 4.5.1)
 concurrency = 2
 temperature = 0
 [llm.max_tokens]
@@ -852,7 +892,8 @@ AgenticRAG/
 2. **단계 제거(ablation):** Summarize 끔(원문만), Aggregate 끔, Reason 끔, Verify 끔.
 3. **Jev 정밀도:** Q4_K_M vs BF16(A30) — 판단 일치율과 최종 정답률.
 4. **청크 크기:** 128 / 256 / 384 토큰.
-5. **전문 검색 분석기:** `lucene.korean` vs Kiwi 형태소 필드.
+5. **전문 검색 분석기:** `lucene.korean` vs Kiwi 형태소 필드. (`lucene.korean` 은 `lucene.standard` 보다 낫다는 것까지 확인 — 4.3.5)
+5-1. **검색 조합 (4.3.5 에서 추가):** 벡터 단독 / 혼합 1:1 / 혼합 2:1 / 각각 리랭커 유무 — 18문서 + 방해 문서 세트로. 18문서만으로는 벡터 단독이 가장 좋았다.
 6. **요약 모델:** Summarize · Aggregate 를 Qwen3.5-4B W4A16 (A30) vs 27B (Mac) — 지표와 채택 기준은 4.6.4.
 7. **청크 형식:** 임베딩 · 전문 검색을 md 청크(기본) vs 같은 경계의 text 청크(`sdp_chunk`)로 — 근거 포함률 · 단어 불일치 75문항 근거 포함률 · 정답률. LLM 에 넣는 글은 둘 다 md. 근거 포함률이 0.02 넘게 떨어지면 검색만 text 로 나눈다(4.1).
 
@@ -860,20 +901,22 @@ AgenticRAG/
 
 ## 12. 성능·운영
 
-### 12.1 예상 지연 [제안 — 미측정, 1단계에서 잰다]
+### 12.1 예상 지연 [27B 는 2026-12-01 측정값으로 다시 계산, 나머지는 제안]
+27B [측정]: 입력 처리 약 460 tok/s, 생성(MTP) 약 26~31 tok/s, 접두 캐시가 맞으면 입력 처리는 거의 0.
+
 | 단계 | simple | complex |
 |---|---|---|
 | Analyze-Query (J0, J1) | 0.1초 | 0.1초 |
-| Retrieve (임베딩 + MongoDB + 리랭크) | 0.5초 | 0.5초 × 라운드 |
+| Retrieve (임베딩 + MongoDB + 리랭크) | 0.4초 ([측정] 리랭커 ~0.35초, MongoDB 수 ms) | 0.4초 × 라운드 |
 | Analyze (J2·J3 ~15회) | 0.5~1.0초 | 0.5~1.0초 × 라운드 |
-| Summarize (절 ≤ 6, A30 4B 한 번에 배칭) | – | 2~4초 (27B 그대로면 수십 초 가능, 4.6.1) |
+| Summarize (절 ≤ 6, A30 4B 한 번에 배칭) | – | 2~4초 (27B 로 하면 노트 하나 8초 [측정]) |
 | Aggregate (4B, 주제 묶기만) | – | 0~1초 |
-| Reason (thinking) | – | 3~10초 |
-| Generate | 2~4초 | 3~6초 |
+| Reason (27B, thinking 끔, JSON ~300토큰) | – | 입력 2,000토큰 4.3초 + 출력 10초 ≈ **14초** (thinking 켜면 45~72초 [측정]) |
+| Generate (27B, 근거 ≤ 3,000토큰 · 답 ~150토큰) | 입력 5~6초 + 출력 6초 ≈ **11초** | ≈ 12초 |
 | Verify (J9 ≤ 8회) | 0.3초 | 0.3초 |
 
-- 시간 대부분은 Qwen 디코딩이다. MTP가 실제로 디코딩을 얼마나 줄이는지가 complex 경로 목표(20초)를 좌우한다.
-- 줄이는 방법: Summarize 원문 통과(400토큰 이하), 노트 6개 이하면 Aggregate의 Qwen 생략, Reason thinking은 계산·조건·비교 유형만.
+- **27B 의 입력 처리가 가장 크다.** simple 목표(p90 5초)는 근거 2,500토큰으로는 입력 처리만으로 넘는다. 줄이는 방법: ① simple 근거를 1,200토큰 이하로(입력 처리 ~2.6초) ② 지시문 · 이전 대화를 앞에 고정해 접두 캐시가 맞게 ③ 답 길이 상한 300토큰 ④ 9장 목표를 simple p90 8초 · complex p90 30초로 다시 정하는 것을 검토.
+- Reason 은 thinking 을 끄고 계산은 앱이 다시 계산한다(4.5.1). Summarize · Aggregate 는 4B(A30)로 옮긴 것이 맞았다(27B 노트 하나 8초).
 
 ### 12.2 동시성
 - Qwen 세마포어 2, Jev 서버는 배치 큐 하나. 동시 사용자 늘면 Qwen이 병목 → complex 경로 비율과 Summarize 호출이 용량을 정한다. 부하 시험(1·4·8명)으로 확인.
@@ -898,9 +941,9 @@ AgenticRAG/
 
 ## 13. 열린 질문
 1. **임베딩·리랭커 위치:** A30 서버를 계속 쓸지, Mac에 올릴지(MLX 임베딩). 사용자 지정 목록에 없어 DecideRAG 구성(BGE-m3-ko · bge-reranker-v2-m3-ko)을 [제안]으로 넣었다.
-2. **MongoDB 판:** 자체 설치 Community + mongot 의 Vector Search · `$rankFusion` 지원 범위와 운영 안정성 확인. 100만 청크 규모 메모리(스칼라 양자화 시 약 1GB+, HNSW 그래프 별도) 측정.
+2. **MongoDB 판:** 개발 환경(Atlas Local, MongoDB 9.0.8)에서 `$vectorSearch` · `lucene.korean` · `$rankFusion` · `$percentile` 동작 확인함(4.3.5). 남은 것: 운영(리눅스) 자체 설치 Community + mongot 구성과 안정성, 100만 청크 규모 메모리(스칼라 양자화 시 약 1GB+, HNSW 그래프 별도), 혼합 가중치 · 리랭커 유무(11.3).
 3. ~~Jev Metal 빌드~~ → 2026-11-30 A30 배치로 결정해 필요 없어졌다. 남은 확인: Mac → A30 왕복을 포함한 질문당 판단 시간, Jev · 4B · 임베딩 · 리랭커가 한 GPU 를 함께 쓸 때 서로 느려지는 정도(부하 시험).
-4. **Qwen3.8-27B-MTP 서빙:** MLX 런타임의 MTP 추측 디코딩 지원 여부·옵션, 실제 tok/s, thinking 품질.
+4. ~~Qwen3.8-27B-MTP 서빙~~ → 2026-12-01 확인: mlx_vlm 0.8.0 이 MTP 를 지원하고(`--draft-kind mtp`) 생성 1.5~1.9배, 입력 처리 ~460 tok/s, MTP 와 `response_format` 은 함께 못 씀(4.5.1). 남은 것: thinking 끔/짧은 예산의 Reason 품질 비교(11.3), 동시 요청 시 속도.
 5. ~~struct_docparse macOS 릴리스~~ → pdfium · onnxruntime(OCR) · 배포 묶음 모두 2026-11-30 적용함(4.1). 남은 것은 파서 저장소 커밋과 정식 릴리스 묶음 만들기.
 6. **계산 도구:** Reason의 `calc` 재확인을 넘어 안전한 계산 도구(사칙연산·날짜 계산 전용)를 도구 호출로 줄지.
 7. **A30 메모리·4B 품질 (4.6):** 2026-11-30 사용량 5.6GB/24GB 확인함 — 지금 떠 있는 프로세스 2개의 정체 확인, Jev 를 Mac/A30 중 어디에 둘지, DecideRAG decide 를 다시 띄울지, W4A16 과 FP8 중 무엇을 쓸지, 4B 한국어 요약 품질(4.6.4 비교 실험).
@@ -984,7 +1027,7 @@ run  (질문 1건)
   counts: { jev: 18, qwen_large: 1, qwen_small: 0, embed: 1, rerank: 1, mongo: 1,
             tokens_in_large: 2410, tokens_out_large: 160, tokens_in_small: 0, tokens_out_small: 0 },
   versions: { app: "0.1.0", config_hash: "a91c…", prompts: "p3",
-              models: { jev: "jev-v4-q4_k_m", large: "Qwen3.8-27B-MTP-4bit",
+              models: { jev: "jev-v4-q4_k_m", large: "Qwen3.8-27B-4bit+MTP",
                         small: "qwen3.5-4b-w4a16", embed: "bge-m3-ko", rerank: "bge-reranker-v2-m3-ko" },
               parser: "struct_docparse 0.5.0", chunk_version: 2, chunk_format: "md" },
   feedback: null,                    // { score: -1|1, comment, at }

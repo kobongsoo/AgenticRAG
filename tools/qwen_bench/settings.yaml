@@ -1,0 +1,33 @@
+#----------------------------------------------------------------------
+# Qwen3.8-27B 생성 속도 측정(개발 0단계) 설정 — qwen_bench.py 가 읽는다
+# - 경로는 AgenticRAG 폴더 기준 상대경로
+#----------------------------------------------------------------------
+
+# 생성 서버 (mlx_vlm.server, OpenAI 호환) — 실행 인자로 --url 을 주면 그것을 쓴다
+LLM_URL: "http://127.0.0.1:8080/v1/chat/completions"
+LLM_MODEL: "mlx-community/Qwen3.8-27B-4bit"
+
+# 근거 가져오기 (mongo_check 로 넣어 둔 확인용 컬렉션)
+MONGO_URI: "mongodb://127.0.0.1:27017/?directConnection=true"
+MONGO_DB: "agentic_rag_check"
+MONGO_COLLECTION: "chunks"
+TEXT_INDEX_KO: "chunks_text_ko"
+
+# 평가셋 (질문만 쓴다)
+EVALSET_V2: "dataset/eval/evalset_v2.jsonl"
+
+# 결과 저장 폴더
+RESULT_DIR: "tools/qwen_bench/results"
+
+# 경우별 반복 횟수 · 출력 상한 (설계서 4.5.2 의 max_tokens 와 맞춤)
+RUNS_PER_CASE: 3
+MAX_TOKENS_DECODE: 400        # 순수 생성 속도용 (짧은 입력 · 긴 출력)
+MAX_TOKENS_SUMMARIZE: 250     # Summarize 노트
+MAX_TOKENS_GENERATE: 600      # Generate 답변
+MAX_TOKENS_REASON: 2048       # Reason (thinking 켬)
+REASON_RUNS: 2                # thinking 은 오래 걸려 2번만
+
+# 근거 크기
+SUMMARIZE_CHUNKS: 4           # Summarize 입력: 근거 청크 4개 (약 1,000 토큰)
+GENERATE_CHUNKS: 10           # Generate 입력: 근거 청크 10개 (약 2,500 토큰)
+REASON_CHUNKS: 6              # Reason 입력: 근거 청크 6개
