@@ -11,7 +11,8 @@ import random
 import sys
 
 from arag_app.config import load_config
-from arag_app.evaluate import judge_question, load_items
+# [bong][2026-12-01] 평가셋을 결과 줄의 set 으로 고르고(온톨로지 평가셋), 판정 대상 · 묶음 모양은 evaluate 와 같게
+from arag_app.evaluate import items_for_rows, make_packet, should_judge
 
 AGENTIC_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RUNS_DIR = os.path.join(AGENTIC_ROOT, "eval", "runs")
@@ -49,14 +50,17 @@ def main():
     name = sys.argv[1]
     batches = int(sys.argv[2]) if len(sys.argv) > 2 else 3
     config = load_config(os.path.join(AGENTIC_ROOT, "config.toml"))
-    items = {item["id"]: item for item in load_items(config, "v2")}
+    rows:list = []
+    for line in open(os.path.join(RUNS_DIR, f'{name}.jsonl'), encoding="utf-8"):
+        rows.append(json.loads(line))
+    items = items_for_rows(config=config, rows=rows)       # [bong][2026-12-01] id → 평가 문항 (결과 줄의 set 기준)
     known = collect_known()
 
     reuse:list = []
     new:list = []
-    for line in open(os.path.join(RUNS_DIR, f'{name}.jsonl'), encoding="utf-8"):
-        row = json.loads(line)
-        if not row["answerable"] or "error" in row:
+    for row in rows:
+        item = items[row["id"]]
+        if not should_judge(row=row, item=item):           # [bong][2026-12-01] 답 있는 문항 + judge_ac 문항
             continue
         key = (row["id"], row["answer"].strip())
         if key in known:
@@ -64,9 +68,7 @@ def main():
             verdict["pid"] = f'{name}-{row["id"]}'
             reuse.append(verdict)
         else:
-            item = items[row["id"]]
-            new.append({"pid": f'{name}-{row["id"]}', "question": judge_question(item), "answer": row["answer"],
-                        "reference": item["reference"]})
+            new.append(make_packet(name=name, row=row, item=item))
 
     random.Random(7).shuffle(new)
     with open(os.path.join(AC_DIR, f'verdicts_{name}_00.jsonl'), "w", encoding="utf-8") as f:

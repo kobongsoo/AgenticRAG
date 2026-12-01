@@ -286,8 +286,19 @@ class Analyze:
             if hit.chunk_id in used_chunk_ids:
                 continue                    # 앞 근거(같은 절)에 이미 들어감
 
-            # 이 청크를 가운데 둔 부모 글
-            window = await self._parent_window(hit=hit)
+            # [bong][2026-12-01] 남은 토큰 자리 — 넘으면 포기하던 것을 남은 자리에 맞게 부모 절을 줄여 넣도록 (C003)
+            #   => 앞 근거 두 개(각 974토큰)가 자리를 먼저 차지해 정답 근거(부모 절이 커서)가 상한에 걸리면 break 로 끝났다
+            remaining_tokens = total_max_tokens - total_tokens
+            if len(evidence) > 0 and remaining_tokens <= 0:
+                break                       # 자리가 하나도 없음
+            if len(evidence) > 0 and hit.tokens > remaining_tokens:
+                continue                    # 검색된 청크 하나도 안 들어감 → 다음 청크 (더 작은 것이 있을 수 있음)
+            window_limit = self.cfg.parent_max_tokens
+            if len(evidence) > 0:
+                window_limit = min(window_limit, remaining_tokens)
+
+            # 이 청크를 가운데 둔 부모 글 (남은 자리 안에서)
+            window = await self._parent_window(hit=hit, max_tokens=window_limit)
 
             # 이미 쓴 청크는 빼고 (같은 절 두 번 방지)
             fresh_window:list = []
@@ -302,9 +313,9 @@ class Analyze:
             item.tokens = item_tokens           # [bong][2026-12-01] 계약 필드로
             item.round = round_no
 
-            # 토큰 합 상한 — 첫 근거는 넘어도 넣는다 (근거 0개는 피함)
+            # 토큰 합 상한 — 첫 근거는 넘어도 넣는다 (근거 0개는 피함). 창을 남은 자리로 줄였으므로 보통은 넘지 않음
             if len(evidence) > 0 and total_tokens + item_tokens > total_max_tokens:
-                break
+                continue
 
             evidence.append(item)
             total_tokens += item_tokens
@@ -319,7 +330,9 @@ class Analyze:
     # -in : hit = ChunkRef
     # -out: window:list[ChunkRef] (no 순서)
     #------------------------------------------------------------------
-    async def _parent_window(self, hit:ChunkRef)->list:
+    async def _parent_window(self, hit:ChunkRef, max_tokens:int|None=None)->list:
+        # [bong][2026-12-01] max_tokens = 이번 창의 토큰 상한 (None 이면 parent_max_tokens) — 남은 자리에 맞추려고
+        window_limit = max_tokens if max_tokens is not None else self.cfg.parent_max_tokens
         if self.chunks is None:
             return [hit]
 
@@ -353,7 +366,7 @@ class Analyze:
                 if position < 0 or position >= len(siblings):
                     continue
                 next_tokens = total_tokens + siblings[position].tokens
-                if next_tokens > self.cfg.parent_max_tokens:
+                if next_tokens > window_limit:
                     continue
                 chosen.add(position)
                 total_tokens = next_tokens

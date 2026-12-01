@@ -18,6 +18,7 @@
 import ast
 import asyncio
 import operator
+import re
 import time
 from dataclasses import dataclass
 from typing import Literal
@@ -30,7 +31,7 @@ from arag_core.formatting import format_evidence, format_facts
 from arag_core.recorder import NOOP_RECORDER
 from arag_core.textutil import extract_json, extract_numbers
 
-__all__ = ["ReasonConfig", "ReasonInput", "ReasonOutput", "Reason", "check_calc", "build_context"]
+__all__ = ["ReasonConfig", "ReasonInput", "ReasonOutput", "Reason", "check_calc", "claim_matches_value", "build_context"]
 
 BLOCK_VERSION = "0.1.0"
 PROMPT_VERSION = "r1"
@@ -91,34 +92,84 @@ def safe_arithmetic(expression:str):
 
 
 #----------------------------------------------------------------------
-# 계산식 재확인 => '500,000 × 2 = 1,000,000원 (배우자)' 처럼 와도 식 · 값을 꺼내 다시 계산
+# 식 조각 하나를 숫자로 => 기호를 파이썬 연산자로 바꾸고 숫자 · 연산자만 남겨 계산, 안 되면 첫 숫자
+# -in : text = '5L × 1,600' | '176,000원 (월)'
+# -out: value:float 또는 None
+#----------------------------------------------------------------------
+def evaluate_part(text:str):
+    expression = text.replace("×", "*").replace("x", "*").replace("X", "*").replace("÷", "/").replace(",", "")
+    cleaned_chars:list = []
+    for char in expression:
+        if char.isdigit() or char in "+-*/. ":
+            cleaned_chars.append(char)
+    expression = "".join(cleaned_chars).strip()
+    if expression:
+        value = safe_arithmetic(expression)
+        if value is not None:
+            return value
+    numbers = extract_numbers(text)
+    if len(numbers) > 0:
+        return float(numbers[0])
+    return None
+
+
+#----------------------------------------------------------------------
+# 계산식 재확인 => 이어진 식도 마디마다 확인 ('20*2=40, 40/8=5, 5*1600=8000, 8000*22=176000')
+# [bong][2026-12-01] 첫 '=' 까지만 보던 것을 고침 — A026 에서 "20*2=40" 만 보고 '맞음' 으로 통과시켰다
+#   1) 쉼표 · 세미콜론 · 줄바꿈 · '→' 로 마디를 나누고, 마디 안 'a = b = c' 는 이웃끼리 비교
+#   2) 하나라도 틀리면 (False, 그 마디의 맞는 값), 모두 맞으면 (True, 마지막 값)
 # -in : calc = '15+3=18 (근속 3년 가산)'
-# -out: (calc_ok, calc_value) = (True|False|None, 다시 계산한 값 또는 None)
+# -out: (calc_ok, calc_value, step) = (True|False|None, 값 또는 None, 틀린 마디 글 또는 '')
 #       None = 식이 아니거나 읽을 수 없음 (판단 안 함)
 #----------------------------------------------------------------------
 def check_calc(calc:str):
     if not calc or "=" not in calc:
-        return None, None
-    left_text, _, right_text = calc.partition("=")
+        return None, None, ""
 
-    # 쓰기 쉬운 기호를 파이썬 연산자로, 쉼표 · 단위 글자는 지움
-    expression = left_text.replace("×", "*").replace("x", "*").replace("÷", "/").replace(",", "")
-    cleaned_chars:list = []
-    for char in expression:
-        if char.isdigit() or char in "+-*/(). ":
-            cleaned_chars.append(char)
-    expression = "".join(cleaned_chars).strip()
+    # 마디 나누기 — 숫자 사이 쉼표(1,600 의 천 단위)는 나누지 않는다
+    segments = re.split(r"(?<!\d),|,(?!\d)|[;\n→]", calc)
+    checked_any = False
+    last_value = None
+    for segment in segments:
+        if "=" not in segment:
+            continue
+        parts = segment.split("=")
+        for index in range(len(parts) - 1):
+            left_value = evaluate_part(parts[index])
+            right_value = evaluate_part(parts[index + 1])
+            if left_value is None or right_value is None:
+                continue
+            checked_any = True
+            is_same = abs(left_value - right_value) <= max(1e-6, abs(right_value) * 1e-6)
+            # [bong][2026-12-01] '40 ÷ 8 = 5L × 1,600 = 8,000' 처럼 앞 결과가 다음 식의 첫 숫자로 이어지면 그것과도 비교
+            right_numbers = extract_numbers(parts[index + 1])
+            if not is_same and len(right_numbers) > 0:
+                first_number = float(right_numbers[0])
+                is_same = abs(left_value - first_number) <= max(1e-6, abs(first_number) * 1e-6)
+            if not is_same:
+                return False, left_value, f'{parts[index].strip()} = {parts[index + 1].strip()}'
+            last_value = right_value
 
-    right_numbers = extract_numbers(right_text)
-    if expression == "" or len(right_numbers) == 0:
-        return None, None
+    if not checked_any:
+        return None, None, ""
+    return True, last_value, ""
 
-    value = safe_arithmetic(expression)
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] 결론 문장의 숫자가 계산 결과와 맞는지 => 식은 맞는데 결론에 다른 값을 쓴 경우 (A026: 식 176,000 · 결론 17,600)
+# -in : claim = '월 유류비는 17,600원', value = 176000.0
+# -out: True = 결론에 계산 결과가 있음 (또는 숫자가 없어 판단 안 함), False = 결론의 숫자가 계산 결과와 다름
+#----------------------------------------------------------------------
+def claim_matches_value(claim:str, value)->bool:
     if value is None:
-        return None, None
-    stated = float(right_numbers[0])
-    is_same = abs(value - stated) <= max(1e-6, abs(stated) * 1e-6)
-    return is_same, value
+        return True
+    claim_numbers = [float(number) for number in extract_numbers(claim)]     # 결론에 나온 숫자들
+    if len(claim_numbers) == 0:
+        return True
+    for number in claim_numbers:
+        if abs(number - value) <= max(1e-6, abs(value) * 1e-6):
+            return True
+    return False
 
 
 #----------------------------------------------------------------------
@@ -126,10 +177,18 @@ def check_calc(calc:str):
 # -in : evidence, notes, facts, topics, conflicts, raw_max_chars
 # -out: text:str
 #----------------------------------------------------------------------
-def build_context(evidence:list, notes:list, facts:list, topics:list, conflicts:list, raw_max_chars:int)->str:
+# -option : per_item_chars = 근거 하나당 원문 글자 상한 (default=None — 자르지 않음)
+#   [bong][2026-12-01] Jev 판단(J6 · J7) 입력용 — 이어 붙인 글을 앞 2,400자에서 자르면 앞 근거 하나가 자리를 다 차지해
+#                     뒤 근거(정답이 든 E3 · E4)를 J6 가 보지 못했다 (B019). 근거마다 자리를 나눠 준다
+# -option : facts_max_chars = [통합 근거] 글자 상한 (default=None)
+def build_context(evidence:list, notes:list, facts:list, topics:list, conflicts:list, raw_max_chars:int,
+                  per_item_chars:int|None=None, facts_max_chars:int|None=None)->str:
     parts:list = []
     if len(facts) > 0:
-        parts.append("[통합 근거]\n" + format_facts(facts=facts, topics=topics))
+        facts_text = format_facts(facts=facts, topics=topics)
+        if facts_max_chars is not None:
+            facts_text = facts_text[:facts_max_chars]
+        parts.append("[통합 근거]\n" + facts_text)
     if len(conflicts) > 0:
         conflict_lines = [f'- {conflict.a} ↔ {conflict.b}: {conflict.note}' for conflict in conflicts]   # 상충 한 줄씩
         parts.append("[상충]\n" + "\n".join(conflict_lines))
@@ -150,6 +209,8 @@ def build_context(evidence:list, notes:list, facts:list, topics:list, conflicts:
     used_chars = 0
     for item in first_group + second_group:
         text = format_evidence(item)
+        if per_item_chars is not None:
+            text = text[:per_item_chars]           # [bong][2026-12-01] 근거마다 앞부분만
         if used_chars > 0 and used_chars + len(text) > raw_max_chars:
             continue
         raw_texts.append(text)
@@ -172,6 +233,8 @@ class ReasonConfig:
     max_tokens:int = 1024               # 추론 JSON 상한 (thinking 끄면 충분)
     raw_max_chars:int = 4500            # [원문 근거] 글자 상한 (≈ 3,000토큰)
     state_max_chars:int = 2400          # Jev 입력 근거 글자 상한 (Jev 입력 ≤ 2,048토큰 — 4.4.2)
+    balanced_judge_context:bool = False # [bong][2026-12-01] True 면 J6 · J7 입력을 근거마다 나눔 (B019 용으로 만들었으나
+                                        #   평소 경로 선택의 J6 까지 바뀌어 simple → complex 올림이 늘고 정답률이 내려감 → 기본 끔)
 
 
 #######################################################################################################
@@ -241,11 +304,15 @@ class Reason:
         output = ReasonOutput()
         context = build_context(evidence=inp.evidence, notes=inp.notes, facts=inp.facts, topics=inp.topics,
                                 conflicts=inp.conflicts, raw_max_chars=self.cfg.raw_max_chars)
+        # [bong][2026-12-01] Jev(J6 · J7) 용 — 근거마다 자리를 나눠 모든 근거의 앞부분이 들어가게 (B019)
+        judge_context = context
+        if self.cfg.balanced_judge_context:
+            judge_context = self._judge_context(inp=inp)
 
         with self.recorder.span("reason", stage="reason", kind="stage") as span:
             # 1) J6 충분성
             start_time = time.perf_counter()
-            await self._judge_sufficient(question=inp.question, context=context, output=output)
+            await self._judge_sufficient(question=inp.question, context=judge_context, output=output)
             output.timings_ms["j6"] = round((time.perf_counter() - start_time) * 1000, 1)
 
             # 2) 27B 추론
@@ -257,7 +324,7 @@ class Reason:
 
             # 3) J7 빠진 항목 확인
             start_time = time.perf_counter()
-            await self._check_missing(context=context, output=output)
+            await self._check_missing(context=judge_context, output=output)
             output.timings_ms["j7"] = round((time.perf_counter() - start_time) * 1000, 1)
 
             # 4) 충분 판정 — J6 가 없으면 LLM answerable 로
@@ -276,6 +343,25 @@ class Reason:
                              "missing_checks": output.missing_checks, "calc_warnings": output.calc_warnings},
                      jev_calls=output.jev_calls, tokens_in=output.tokens_in, tokens_out=output.tokens_out)
         return output
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-01] Jev 판단용 근거 글 => state_max_chars 를 근거 수로 나눠 근거마다 앞부분만
+    #   [통합 근거](사실)가 있으면 절반까지만 쓰고 나머지를 원문 근거끼리 나눈다
+    # -in : inp = ReasonInput
+    # -out: text:str (≤ state_max_chars 근처)
+    #------------------------------------------------------------------
+    def _judge_context(self, inp:ReasonInput)->str:
+        total_chars = self.cfg.state_max_chars
+        facts_chars = None
+        raw_chars = total_chars
+        if len(inp.facts) > 0:
+            facts_chars = total_chars // 2
+            raw_chars = total_chars - facts_chars
+        item_count = max(1, len(inp.evidence))
+        per_item_chars = max(300, raw_chars // item_count)        # 근거 하나에 최소 300자
+        return build_context(evidence=inp.evidence, notes=inp.notes, facts=inp.facts, topics=inp.topics,
+                             conflicts=inp.conflicts, raw_max_chars=raw_chars + per_item_chars,
+                             per_item_chars=per_item_chars, facts_max_chars=facts_chars)
 
     #------------------------------------------------------------------
     # J6 — 근거 글이 길면 앞부분만 (Jev 입력 상한)
@@ -331,9 +417,13 @@ class Reason:
                 continue
             because = [str(eid).strip() for eid in (raw.get("because") or [])]     # 근거 번호 글로
             calc = str(raw.get("calc") or "").strip()
-            calc_ok, calc_value = check_calc(calc)
+            calc_ok, calc_value, calc_step = check_calc(calc)
+            # [bong][2026-12-01] 식이 맞아도 결론 문장의 숫자가 계산 결과와 다르면 틀림으로 (A026)
+            if calc_ok is True and not claim_matches_value(claim, calc_value):
+                calc_ok = False
+                calc_step = f'결론의 값 → 계산 결과 {calc_value:g}'
             conclusion = {"claim": claim, "because": because, "calc": calc, "calc_ok": calc_ok,
-                          "calc_value": calc_value}
+                          "calc_value": calc_value, "calc_step": calc_step}
             if calc_ok is False:
                 output.calc_warnings.append(f'{calc} → 다시 계산하면 {calc_value:g}')
             conclusions.append(conclusion)

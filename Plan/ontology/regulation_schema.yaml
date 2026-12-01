@@ -1,0 +1,196 @@
+#----------------------------------------------------------------------
+# 사내 규정 온톨로지 스키마 (PoC v1)
+# - 용도 : LLM 추출 프롬프트에 넣어 "이 스키마에 있는 클래스·관계만" 뽑게 강제한다.
+#          (스키마 밖의 타입이 나오면 검증 단계에서 버린다)
+# - 대상 문서 : dataset/doc, dataset/sample4 의 사내 규정 (경조사·의료비·학자금·주택자금·
+#              출장여비·프로젝트 교통비·동호회·원격지 비품·유형자산·이사회·괴롭힘·취업규칙)
+# - 저장 : MongoDB entities / relations 컬렉션 (설계 문서 4장 참고)
+# - 설계 문서 : Plan/온톨로지RAG_PoC_설계_20261201.md
+#----------------------------------------------------------------------
+
+version: 1
+
+#==============================================================
+# 1. 클래스 (엔티티 타입)
+# - id 규칙 : "<클래스 접두사>:<정규화된 이름>"  예) reg:경조사지원규정@2012-01-01
+# - 같은 대상은 하나의 id 로 합친다 (별칭은 aliases 에 모은다)
+#==============================================================
+classes:
+
+  #-------------------------------------------------------------------
+  # 규정 문서 한 "버전" = 노드 하나
+  # => 같은 규정의 다른 버전은 서로 다른 노드이고 SUPERSEDES 로 잇는다.
+  #    (동호회규정 2011 판 ↔ 2025 판, 교통비 2022 판 ↔ 2025 판, 취업규칙 2010 판 ↔ 2020 판)
+  #-------------------------------------------------------------------
+  Regulation:
+    prefix: reg
+    description: 사내 규정·지침·제도 문서의 한 버전
+    properties:
+      name: {type: string, required: true}            # 규정 이름 (예: 경조사지원규정)
+      first_effective_date: {type: date}              # 최초 시행일 (예: 2007-09-14)
+      effective_date: {type: date, required: true}    # 이 버전의 (개정)시행일 → 시점 질의의 기준
+      valid_to: {type: date}                          # 다음 버전 시행일 전날. 최신판이면 비워 둔다
+      doc_id: {type: string, required: true}          # 원문 문서 id (D01, S01 …)
+      doc_path: {type: string}                        # dataset 기준 경로
+
+  #-------------------------------------------------------------------
+  # 조항 => 번호가 버전마다 바뀌므로(취업규칙 육아시간 제24조 → 제40조) 번호를 id 로 쓰지 않는다.
+  #         id = 규정버전 + 조항 제목. 버전 간 같은 조항은 CORRESPONDS_TO 로 잇는다.
+  #-------------------------------------------------------------------
+  Article:
+    prefix: art
+    description: 규정 안의 조·항·항목 (근거 인용의 단위)
+    properties:
+      number: {type: string}                          # 표시 번호 (예: 제32조, 4.2, 15.7)
+      title: {type: string, required: true}           # 조항 제목 (예: 경조사 휴가)
+      chunk_ids: {type: list}                         # 이 조항이 들어 있는 청크 id 들 (원문 근거 연결)
+
+  #-------------------------------------------------------------------
+  # 회사가 주는 것 (돈, 휴가, 대출, 물품, 수당)
+  #-------------------------------------------------------------------
+  Benefit:
+    prefix: ben
+    description: 지원 제도 또는 급부 항목
+    properties:
+      name: {type: string, required: true}            # 예: 경조금, 경조휴가, 의료비 지원금, 원격지근무수당
+      category:                                       # 급부 종류
+        type: enum
+        values: [money, leave, loan, goods, allowance, expense]   # 금전 / 휴가 / 대출 / 물품 / 수당 / 경비 실비
+      tax_treatment: {type: string}                   # 예: 과세대상, 상여금 처리, 인정이자 처리
+
+  #-------------------------------------------------------------------
+  # 지급기준 한 줄 = 노드 하나 (n항 관계를 노드로 풀어 놓은 것)
+  # => "본인 결혼이면 휴가 5일·50만원" 처럼 금액이 사유·직급·지역 등 여러 조건에 따라 달라지므로
+  #    트리플 하나로 표현할 수 없다. 기준 한 줄을 노드로 만들고 조건들을 관계로 붙인다.
+  #-------------------------------------------------------------------
+  BenefitRule:
+    prefix: rule
+    description: 특정 조건에서의 지급 기준 (급부 + 사유 + 대상 + 금액/한도)
+    properties:
+      summary: {type: string, required: true}         # 사람이 읽는 한 줄 요약 (예: 본인 결혼 → 휴가 5일, 50만원)
+      valid_from: {type: date, required: true}        # 소속 규정 버전의 effective_date 를 물려받는다
+      valid_to: {type: date}                          # 소속 규정 버전의 valid_to 를 물려받는다
+
+  #-------------------------------------------------------------------
+  # 지급 사유가 되는 사건/상황
+  #-------------------------------------------------------------------
+  Event:
+    prefix: evt
+    description: 급부가 발생하는 사유
+    properties:
+      name: {type: string, required: true}            # 예: 본인 결혼, 배우자 출산, 부모 사망, 자녀 고교 재학, 국외 출장, 원격지 근무
+      subject: {type: string}                         # 누구의 사건인지 (본인, 배우자, 자녀, 부모, 배우자 부모, 형제자매, 조부모)
+
+  #-------------------------------------------------------------------
+  # 적용 대상 (고용형태·직급·근속 조건을 따로 갖는다)
+  #-------------------------------------------------------------------
+  EligibleGroup:
+    prefix: grp
+    description: 적용 대상 집단
+    properties:
+      name: {type: string, required: true}            # 예: 정규직 사원, 계약직 포함 임직원, 부장, 전무 이상 임원
+      employment_type: {type: enum, values: [임원, 정규직, 계약직, 기간제, 전체]}
+      rank: {type: string}                            # 직급 (사원/대리/과장/차장/부장/임원/전무 이상)
+      min_tenure_months: {type: int}                  # 최소 근속 개월 (의료비 3, 주택자금 24)
+
+  #-------------------------------------------------------------------
+  # 금액·일수·한도 값 => 숫자로 정규화해서 계산·비교 질문에 쓴다.
+  #-------------------------------------------------------------------
+  Amount:
+    prefix: amt
+    description: 금액, 일수, 비율, 한도
+    properties:
+      value: {type: number, required: true}           # 예: 500000, 5, 0.5
+      unit: {type: enum, values: [KRW, USD, day, percent, km, count], required: true}
+      period: {type: enum, values: [once, per_day, per_night, per_month, per_year, per_case, total]}
+      basis: {type: string}                           # 단위 기준 (예: 자녀당, 회원 1인당, 가족 1명당)
+      kind: {type: enum, values: [fixed, cap, actual_cost, formula]}   # 정액 / 상한 / 실비 / 산식
+      formula: {type: string}                         # kind=formula 일 때 산식 (예: (본인부담-50만원)*50%)
+
+  #-------------------------------------------------------------------
+  # 조건·제외 사유·기한
+  #-------------------------------------------------------------------
+  Condition:
+    prefix: cond
+    description: 지급 조건, 제외 사유, 신청 기한
+    properties:
+      text: {type: string, required: true}            # 원문에 가까운 조건 문장
+      kind: {type: enum, values: [eligibility, exclusion, deadline, calculation, restriction]}
+
+  #-------------------------------------------------------------------
+  # 결재·주관 주체 => 별칭 정규화가 중요하다 ("사장" ≒ "대표이사", "경영지원부" ≒ "경영지원본부")
+  #-------------------------------------------------------------------
+  Role:
+    prefix: role
+    description: 결재권자, 주관 부서, 의결 기구
+    properties:
+      name: {type: string, required: true}            # 예: 대표이사, 사업부장, 본부장, 부문장, 팀장, 경영지원본부, 이사회, 인사위원회
+      kind: {type: enum, values: [person_role, department, committee]}
+      aliases: {type: list}                           # 예: 대표이사 ← [사장, 대표자]
+
+  #-------------------------------------------------------------------
+  # 제출 서류
+  #-------------------------------------------------------------------
+  Document:
+    prefix: docf
+    description: 신청서, 증빙 서류
+    properties:
+      name: {type: string, required: true}            # 예: 경조금지급신청서, 진단서, 납입고지서 영수증 사본
+      first_time_only: {type: bool}                   # 최초 신청 때만 내는 서류인지 (학자금 재학증명서 등)
+
+#==============================================================
+# 2. 관계
+# - 모든 관계 문서에 공통으로 붙는 속성 (MongoDB relations 컬렉션 필드)
+#     chunk_id, doc_id, doc_version, confidence, quote(원문 근거 구간)
+#==============================================================
+relations:
+
+  #-------------------------------------------------------------------
+  # 문서 구조 / 버전
+  #-------------------------------------------------------------------
+  HAS_ARTICLE:      {from: Regulation, to: Article}
+  SUPERSEDES:       {from: Regulation, to: Regulation}      # 신버전 → 구버전
+  CORRESPONDS_TO:   {from: Article, to: Article}             # 버전 간 같은 조항 (번호가 달라도)
+  REFERS_TO:        {from: [Regulation, Article], to: [Regulation, Article]}   # 다른 규정 인용·참조
+
+  #-------------------------------------------------------------------
+  # 급부와 지급기준
+  #-------------------------------------------------------------------
+  PROVIDES:         {from: Regulation, to: Benefit}
+  HAS_RULE:         {from: Benefit, to: BenefitRule}
+  DEFINED_IN:       {from: BenefitRule, to: Article}         # 근거 조항
+  TRIGGERED_BY:     {from: BenefitRule, to: Event}
+  APPLIES_TO:       {from: [Regulation, BenefitRule], to: EligibleGroup}
+  HAS_AMOUNT:       {from: BenefitRule, to: Amount}
+  HAS_LIMIT:        {from: [Benefit, BenefitRule], to: Amount}   # 연간 한도, 총액 한도 등
+  HAS_CONDITION:    {from: [Benefit, BenefitRule], to: Condition}
+  EXCLUDES:         {from: [Benefit, BenefitRule], to: Condition}
+  REQUIRES_DOCUMENT: {from: Benefit, to: Document}
+
+  #-------------------------------------------------------------------
+  # 결재·주관
+  # - qualifier.type : 전결 | 합의 | 사전승인 | 결정 | 허가
+  #-------------------------------------------------------------------
+  APPROVED_BY:      {from: [Benefit, BenefitRule, Condition], to: Role, qualifiers: [type]}
+  MANAGED_BY:       {from: [Regulation, Benefit], to: Role}          # 주관 부서
+  SUBMIT_TO:        {from: Benefit, to: Role}                        # 신청서 제출처
+  HEADS:            {from: Role, to: Role}                           # 예: 경영지원본부 본부장 → 경영지원본부
+
+  #-------------------------------------------------------------------
+  # 규정 간 정합성 => 온톨로지 RAG 가 벡터 RAG 보다 확실히 잘해야 하는 부분
+  #-------------------------------------------------------------------
+  OVERLAPS_WITH:    {from: Benefit, to: Benefit}       # 서로 다른 규정이 같은 급부를 정의 (경조사지원규정 경조휴가 ↔ 취업규칙 경조사 휴가)
+  CONFLICTS_WITH:   {from: [Article, BenefitRule], to: [Article, BenefitRule]}   # 내용이 서로 어긋남 (검증 단계에서 생성)
+
+#==============================================================
+# 3. 정규화 사전 (엔티티 병합 규칙의 씨앗)
+# - 추출 직후 이 사전으로 먼저 합치고, 남은 후보는 임베딩 유사도 + LLM 판정으로 합친다.
+#==============================================================
+aliases:
+  role:대표이사: [대표이사, 사장, 대표자, 사업주]
+  role:경영지원본부: [경영지원본부, 경영지원부, 경영지원]
+  role:사업부장: [사업부장]
+  role:본부장: [본부장]
+  evt:배우자출산: [자녀 출산(배우자), 배우자의 출산, 배우자 출산]
+  evt:본인결혼: [본인 결혼, 본인의 결혼]
+  grp:계약직포함임직원: [계약직 사원을 포함한 임직원, 계약직 직원을 포함한 전임직원]

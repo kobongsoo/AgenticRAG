@@ -319,7 +319,7 @@ class Pipeline:
     #            충분하거나 상한에 걸리면 멈추고, 아니면 Replan → 다음 라운드. 끝에 Generate
     #------------------------------------------------------------------
     async def _ask_complex(self, question:str, history:list, groups:list, query_text:str,
-                           first_round:dict|None=None, reason_llm:bool=True)->dict:
+                           first_round:dict|None=None, reason_llm:bool=True, generate_prompt:str|None=None)->dict:
         # [bong][2026-12-01] first_round = auto 경로가 이미 한 첫 라운드 (검색 · 판단 결과, 시작 시각, 호출 수, 시간)
         start_time = first_round["start_time"] if first_round else time.perf_counter()
         agent = self.agent_config
@@ -483,7 +483,8 @@ class Pipeline:
 
         # 8) Generate — 원문 근거 + 통합 근거 + 추론 결과
         stage_start = time.perf_counter()
-        generate_input = GenerateInput(question=question, history=history, evidence=evidence_all)
+        generate_input = GenerateInput(question=question, history=history, evidence=evidence_all,
+                                       prompt=generate_prompt)       # [bong][2026-12-01] 계산 유형만 다른 판
         if aggregate_output is not None:
             generate_input.facts = aggregate_output.facts
             generate_input.topics = aggregate_output.topics
@@ -580,6 +581,11 @@ class Pipeline:
         is_easy = p_j4 is not None and p_j4 >= routing["simple_threshold"]
         route = "simple" if (is_simple_type and is_short and is_easy) else "complex"
         reason_llm = query_output.qtype in routing["reason_types"]       # 27B 추론은 계산 · 비교 유형만 (6.6-2)
+        # [bong][2026-12-01] 계산 유형만 다른 프롬프트 판 (config routing.calc_prompt, 비우면 그대로) — A026 처럼
+        #   "규정의 공식에 질문의 값을 넣어 계산" 하는 질문을 g2 는 "문서에 없다" 며 거절한다
+        generate_prompt = None
+        if query_output.qtype == "calc" and routing.get("calc_prompt"):
+            generate_prompt = routing["calc_prompt"]
         timings["route"] = (time.perf_counter() - stage_start) * 1000
 
         first_round = {"start_time": start_time, "retrieve_output": retrieve_output, "analyze_output": analyze_output,
@@ -595,7 +601,7 @@ class Pipeline:
             if reason_output.sufficient:
                 stage_start = time.perf_counter()
                 generate_output = await self.generate.run(GenerateInput(question=question, history=history,
-                                                                        evidence=evidence))
+                                                                        evidence=evidence, prompt=generate_prompt))
                 timings["generate"] = (time.perf_counter() - stage_start) * 1000
 
                 # 거절했는데 J6 가 높으면 → complex 로 1회 다시 (6.8, DecideRAG A3 재시도 자리)
@@ -614,7 +620,7 @@ class Pipeline:
                     # [bong][2026-12-01] 거절이면 1회 다시 (정답률 개선 4회차) → 검증
                     result, evidence_for_verify = await self._retry_refusal(
                         result=result, question=question, history=history, groups=groups, query_text=query_text,
-                        evidence=evidence, counts=counts)
+                        evidence=evidence, counts=counts, generate_prompt=generate_prompt)
                     return await self._apply_verify(result=result, question=question, history=history,
                                                     evidence=evidence_for_verify, extra_input=None, counts=counts)
                 route_info["upgrade_reason"] = "refused_with_high_j6"
@@ -627,7 +633,8 @@ class Pipeline:
 
         # 6) complex (처음부터 또는 올림) — 첫 라운드를 이어받는다
         result = await self._ask_complex(question=question, history=history, groups=groups, query_text=query_text,
-                                         first_round=first_round, reason_llm=reason_llm)
+                                         first_round=first_round, reason_llm=reason_llm,
+                                         generate_prompt=generate_prompt)
         result.update(route_info)
         result["route"] = "complex"
         result["timings_ms"]["analyze_query"] = round(timings["analyze_query"], 1)
@@ -636,7 +643,7 @@ class Pipeline:
         # [bong][2026-12-01] 거절이면 1회 다시 (정답률 개선 4회차) — 다시 답했으면 검증은 새 근거로, complex 입력 없이
         retried_result, evidence_for_verify = await self._retry_refusal(
             result=result, question=question, history=history, groups=groups, query_text=query_text,
-            evidence=evidence_objects, counts=result["counts"])
+            evidence=evidence_objects, counts=result["counts"], generate_prompt=generate_prompt)
         if retried_result.get("refusal_retry", {}).get("answered"):
             extra_input = None
         return await self._apply_verify(result=retried_result, question=question, history=history,
@@ -656,7 +663,7 @@ class Pipeline:
     # -out: (result, evidence) = 다시 답했으면 새 결과 · 새 근거, 아니면 그대로 (+ result["refusal_retry"] 기록)
     #------------------------------------------------------------------
     async def _retry_refusal(self, result:dict, question:str, history:list, groups:list, query_text:str,
-                             evidence:list, counts:dict):
+                             evidence:list, counts:dict, generate_prompt:str|None=None):
         routing = self.routing_config
         if not result.get("refused") or not routing.get("refusal_retry", False):
             return result, evidence
@@ -693,7 +700,7 @@ class Pipeline:
 
         if is_enough:
             generate_output = await self.generate.run(GenerateInput(question=question, history=history,
-                                                                    evidence=new_evidence))
+                                                                    evidence=new_evidence, prompt=generate_prompt))
             counts["qwen_large"] += generate_output.llm_calls
             counts["tokens_in_large"] += generate_output.tokens_in
             counts["tokens_out_large"] += generate_output.tokens_out

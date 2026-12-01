@@ -8,6 +8,11 @@
 #     => DecideRAG 는 코사인에 e5-small-ko 를 썼다. 이 Mac 에는 없어 BGE-m3-ko 로 잰다 (차이는 결과 문서에 적음)
 # - 평가셋 문항의 doc_paths("doc/…") 를 색인 documents.path("dataset/doc/…") 와 맞춰 정답 문서를 찾는다
 # - 근거 포함률 = 정답 근거 인용문이 글 안에 들어 있는 비율 (DecideRAG evidence_ratio 와 같은 규칙)
+# - [bong][2026-12-01] 온톨로지 평가셋(--set onto) 추가 — Plan/AgenticRAG_온톨로지통합_설계서_20261201.md 9.3 · 9.4
+#     · 유형 집계는 결과에 나온 유형을 모두 (v2 3유형 고정 → 온톨로지 6유형도)
+#     · doc_recall@10 · doc_recall_final = 정답 문서 중 들어온 비율 (다중 홉 · 열거는 문서가 다 있어야 답함)
+#     · key_value_acc = 답에 must_include 값이 다 있고 must_not_include 값이 없는 비율 (판정 없이 자동)
+#     · packets · score 는 결과 줄의 set 으로 평가셋을 고른다 (v2 고정이던 것)
 #----------------------------------------------------------------------
 
 #--------------------------------------------------------------------------------
@@ -15,11 +20,13 @@
 # .venv/bin/python -m arag_app eval run --set v2 --name base
 # .venv/bin/python -m arag_app eval report --name base
 # .venv/bin/python -m arag_app eval search --set mismatch --name search_mismatch
+# .venv/bin/python -m arag_app --db agentic_rag_onto eval run --set onto --mode auto --name o0a   # [bong][2026-12-01]
 #--------------------------------------------------------------------------------
 import json
 import math
 import os
 import random
+import re
 import time
 
 from pymongo import MongoClient     # pip install pymongo
@@ -34,7 +41,8 @@ __all__ = ["run_eval", "report", "run_search_compare", "make_packets", "score_ac
 #----------------------------------------------------------------------
 # 전역 변수들 선언
 #----------------------------------------------------------------------
-TYPES = ["single", "multi", "reasoning"]
+TYPES = ["single", "multi", "reasoning"]   # v2 유형 — [bong][2026-12-01] 집계는 types_of() 로 결과에 나온 유형을 모두 본다 (이 순서가 앞)
+SET_NAMES = ["v2", "mismatch", "onto"]     # [bong][2026-12-01] 평가셋 이름 (cli --set 선택지)
 W_FACT = 0.75           # Answer Correctness 사실 F1 비중 (RAGAS, DecideRAG 와 같음)
 W_SIM = 0.25            # 코사인 비중
 
@@ -72,10 +80,15 @@ def read_jsonl(path:str)->list:
 
 #----------------------------------------------------------------------
 # 평가셋 읽기 => mismatch 는 근거 · 답할 수 있음을 같은 id 의 v2 문항에서 가져온다
-# -in : config, set_name = 'v2' | 'mismatch'
+# -in : config, set_name = 'v2' | 'mismatch' | 'onto'
 # -out: items:list
+# [bong][2026-12-01] onto = 온톨로지 평가셋 (config [eval] evalset_onto) — 그대로 읽는다
 #----------------------------------------------------------------------
 def load_items(config:dict, set_name:str)->list:
+    assert set_name in SET_NAMES, f'set_name is wrong:{set_name}'
+    if set_name == "onto":
+        return read_jsonl(config["eval"]["evalset_onto"])
+
     v2_items = read_jsonl(config["eval"]["evalset_v2"])
     if set_name == "v2":
         return v2_items
@@ -91,6 +104,162 @@ def load_items(config:dict, set_name:str)->list:
         merged["reference"] = source.get("reference", "")
         items.append(merged)
     return items
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] 판정에 쓸 평가셋 이름 => mismatch 는 지금까지처럼 v2 문항(질문 · 정답)으로 판정한다
+#   (판정 묶음을 v2 질문으로 만들던 동작을 그대로 두려고 — 바꾸면 이전 판정과 비교가 어긋남)
+# -in : set_name = 결과 줄의 set ('v2' | 'mismatch' | 'onto')
+# -out: judge_set:str
+#----------------------------------------------------------------------
+def judge_set_of(set_name:str)->str:
+    if set_name == "mismatch":
+        return "v2"
+    return set_name
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] 결과 줄들에 맞는 평가 문항 => 결과 줄의 set 마다 평가셋을 읽어 id → 문항
+# -in : config, rows = 결과 줄 목록 (row["set"] 이 있음, 없으면 v2)
+# -out: items_by_id:dict = {id: 문항}
+#----------------------------------------------------------------------
+def items_for_rows(config:dict, rows:list)->dict:
+    judge_sets:list = []
+    for row in rows:
+        judge_set = judge_set_of(row.get("set", "v2"))
+        if judge_set not in judge_sets:
+            judge_sets.append(judge_set)
+
+    items_by_id:dict = {}
+    for judge_set in judge_sets:
+        for item in load_items(config=config, set_name=judge_set):
+            items_by_id[item["id"]] = item
+    return items_by_id
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] AC 판정 대상인지 => 답이 있는 문항 + judge_ac 표시가 있는 '답 없음' 문항
+#   온톨로지 O025 · O026 은 "답할 수 없음" 이 정답이지만 그 이유(고교만 지원 · 별도로 정함)도 정답의 일부라 판정한다
+#   (설계서 9.4-①). v2 의 '문서에 없는 질문' 은 judge_ac 가 없어 지금처럼 빠진다
+# -in : row = 결과 줄, item = 평가 문항
+# -out: True/False
+#----------------------------------------------------------------------
+def should_judge(row:dict, item:dict)->bool:
+    if "error" in row:
+        return False
+    if row.get("answerable", True):
+        return True
+    return bool(item.get("judge_ac", False))
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] 결과에 나온 유형 목록 => v2 유형(TYPES)을 앞에 두고 나머지는 나온 순서대로
+# -in : values = 유형 이름 목록 (중복 있음)
+# -out: type_names:list
+#----------------------------------------------------------------------
+def types_of(values:list)->list:
+    type_names:list = []
+    for type_name in TYPES:
+        if type_name in values:
+            type_names.append(type_name)
+    for type_name in values:
+        if type_name and type_name not in type_names:
+            type_names.append(type_name)
+    return type_names
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] 정답 문서 재현율 => 정답 문서 중 주어진 경로 목록에 들어 있는 비율 (정답 문서가 없으면 None)
+# -in : item = 평가 문항 (doc_paths = ["doc/…"]), paths = 검색 · 근거 문서 경로 목록 ("dataset/doc/…"), config
+# -out: recall:float|None
+#----------------------------------------------------------------------
+def doc_recall(item:dict, paths:list, config:dict):
+    doc_prefix = config["eval"]["doc_prefix"]
+    gold_paths:list = []
+    for path in item.get("doc_paths", []):
+        gold_path = doc_prefix + path               # 색인 경로 모양으로
+        if gold_path not in gold_paths:
+            gold_paths.append(gold_path)
+    if len(gold_paths) == 0:
+        return None
+
+    found = 0
+    for gold_path in gold_paths:
+        if gold_path in paths:
+            found += 1
+    return found / len(gold_paths)
+
+
+#======================================================================
+# [bong][2026-12-01] 핵심값 자동 채점 (설계서 9.4-②)
+#======================================================================
+
+# 금액 단위 → 곱할 수 (긴 것부터 맞춰야 "백만" 이 "만" 보다 먼저 잡힌다)
+MONEY_UNITS = {"억": 100000000, "천만": 10000000, "백만": 1000000, "만": 10000, "천": 1000, "백": 100}
+MONEY_PATTERN = re.compile(r'(\d+(?:\.\d+)?)(억|천만|백만|만|천|백)?원')   # 예: 50만원 · 2백만원 · 500000원 (공백 · 콤마는 미리 지움)
+
+
+#----------------------------------------------------------------------
+# 비교용 글 정리 => 공백 · 콤마를 지우고 금액은 원 단위 정수로 바꾼다
+#   "50만 원" → "500000원", "500,000원" → "500000원", "2백만원" → "2000000원", "연 1 %" → "연1%"
+# -in : text = '경조금은 50만 원입니다'
+# -out: canonical:str = '경조금은500000원입니다'
+#----------------------------------------------------------------------
+def canonical_value_text(text:str)->str:
+    compact_text = re.sub(r'[\s,]', '', text)        # 공백 · 천 단위 콤마 지움
+
+    #------------------------------------------------------------------
+    # 금액 하나를 원 단위 정수 글로
+    #------------------------------------------------------------------
+    def to_won(match)->str:
+        number = float(match.group(1))
+        unit = match.group(2)
+        if unit:
+            number = number * MONEY_UNITS[unit]
+        return f'{int(round(number))}원'
+
+    return MONEY_PATTERN.sub(to_won, compact_text)
+
+
+#----------------------------------------------------------------------
+# 값 하나가 글에 있는지 => 숫자로 시작 · 끝나는 값은 앞뒤에 다른 숫자가 붙어 있으면 다른 값으로 본다
+#   ("3일" 은 "13일" 에 들어 있지 않다, "111" 은 "1111" 에 들어 있지 않다)
+# -in : value = '3일', canonical_text = canonical_value_text(답)
+# -out: True/False
+#----------------------------------------------------------------------
+def has_value(value:str, canonical_text:str)->bool:
+    canonical_value = canonical_value_text(value)
+    pattern = re.escape(canonical_value)
+    if canonical_value[:1].isdigit():
+        pattern = r'(?<![\d.])' + pattern            # 앞에 숫자 · 소수점이 붙으면 다른 수
+    if canonical_value[-1:].isdigit():
+        pattern = pattern + r'(?![\d.]\d|\d)'        # 뒤에 숫자가 이어지면 다른 수
+    return re.search(pattern, canonical_text) is not None
+
+
+#----------------------------------------------------------------------
+# 핵심값 채점 => must_include 가 다 있고 must_not_include 가 하나도 없으면 맞음
+# -in : item = 평가 문항, answer = 답 글
+# -out: result:dict|None = {"ok": bool, "missing": [...], "forbidden": [...]}, 핵심값이 없는 문항은 None
+#----------------------------------------------------------------------
+def key_value_check(item:dict, answer:str):
+    must_include = item.get("must_include") or []
+    must_not_include = item.get("must_not_include") or []
+    if len(must_include) == 0 and len(must_not_include) == 0:
+        return None
+
+    canonical_answer = canonical_value_text(answer or "")
+    missing:list = []
+    for value in must_include:
+        if not has_value(value, canonical_answer):
+            missing.append(value)
+    forbidden:list = []
+    for value in must_not_include:
+        if has_value(value, canonical_answer):
+            forbidden.append(value)
+
+    is_ok = len(missing) == 0 and len(forbidden) == 0
+    return {"ok": is_ok, "missing": missing, "forbidden": forbidden}
 
 
 #----------------------------------------------------------------------
@@ -149,6 +318,9 @@ def score_hits(item:dict, hits:list, path_by_doc_id:dict, config:dict)->dict:
     scores = {"distractors": distractor_count}
     if len(gold_paths) == 0:
         return scores
+    # [bong][2026-12-01] 정답 문서 중 상위 10 에 든 비율 (doc_hit 은 첫 정답 문서만 봄 — 다중 홉 · 열거는 다 있어야 함)
+    hit_paths = [path_by_doc_id.get(hit["doc_id"], "") for hit in hits]    # 검색된 청크의 문서 경로
+    scores["doc_recall"] = doc_recall(item=item, paths=hit_paths, config=config)
     scores["doc_hit"] = 1 if first_rank is not None else 0
     scores["rr"] = 1.0 / first_rank if first_rank is not None else 0.0
     hit_texts = [hit["text"] for hit in hits]                   # 검색된 청크 글
@@ -277,6 +449,7 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
     evidence_texts = [evidence["text"] for evidence in result["evidence"]]   # 근거 글
     row["evidence_final"] = evidence_ratio(item, evidence_texts)
     row["evidence_docs"] = [path_by_doc_id.get(evidence["doc_id"], "") for evidence in result["evidence"]]
+    row["doc_recall_final"] = doc_recall(item=item, paths=row["evidence_docs"], config=config)   # [bong][2026-12-01] 최종 근거의 정답 문서 재현율
 
     row.update({
         "run_id": result["run_id"], "query": result["query"], "answer": result["answer"], "refused": result["refused"],
@@ -321,15 +494,44 @@ def report(config:dict, name:str)->dict:
     summary["evidence_final"] = mean([row.get("evidence_final") for row in answerable])
     summary["distractors@10"] = mean([row.get("distractors") for row in rows])
 
+    #==============================================================
+    # [bong][2026-12-01] 정답 문서 재현율 · 핵심값 정확도 (온톨로지통합 설계서 9.3 · 9.4)
+    # => 이전 실행 결과에도 쓸 수 있게 결과 줄(evidence_docs · answer)과 평가 문항으로 여기서 다시 계산한다
+    #==============================================================
+    items_by_id = items_for_rows(config=config, rows=rows)
+    summary["doc_recall@10"] = mean([row.get("doc_recall") for row in answerable])
+    final_recalls:list = []
+    key_checks:dict = {}
+    for row in rows:
+        item = items_by_id.get(row["id"])
+        if item is None:
+            continue
+        if row["answerable"] and row.get("evidence_docs") is not None:
+            final_recalls.append(doc_recall(item=item, paths=row["evidence_docs"], config=config))
+        key_check = key_value_check(item=item, answer=row.get("answer", ""))
+        if key_check is not None:
+            key_checks[row["id"]] = key_check
+    summary["doc_recall_final"] = mean(final_recalls)
+    if len(key_checks) > 0:
+        summary["key_value_acc"] = mean([1.0 if check["ok"] else 0.0 for check in key_checks.values()])
+        summary["key_value_count"] = len(key_checks)
+        failed_checks:dict = {}
+        for item_id, check in key_checks.items():
+            if not check["ok"]:
+                failed_checks[item_id] = {"missing": check["missing"], "forbidden": check["forbidden"]}
+        summary["key_value_failed"] = failed_checks
+    #==============================================================
+
     refused_answerable = [row["refused"] for row in answerable if row.get("refused") is not None]
     refused_unanswerable = [row["refused"] for row in unanswerable if row.get("refused") is not None]
     summary["refused_answerable"] = mean([1.0 if value else 0.0 for value in refused_answerable])
     summary["refused_unanswerable"] = mean([1.0 if value else 0.0 for value in refused_unanswerable])
 
-    # 유형별 근거 포함률
-    for type_name in TYPES:
+    # 유형별 근거 포함률 — [bong][2026-12-01] 결과에 나온 유형 모두 (온톨로지 유형 포함) + 정답 문서 재현율
+    for type_name in types_of([row["type"] for row in answerable]):
         typed = [row for row in answerable if row["type"] == type_name]
         summary[f'evidence_final.{type_name}'] = mean([row.get("evidence_final") for row in typed])
+        summary[f'doc_recall@10.{type_name}'] = mean([row.get("doc_recall") for row in typed])
 
     # 시간 (초) · 호출
     for stage_name in ["total", "retrieve", "analyze", "summarize", "aggregate", "reason", "replan", "generate"]:
@@ -414,13 +616,22 @@ async def run_search_compare(config:dict, set_name:str, name:str, variants:list|
 
         summary[variant_name] = {
             "doc_hit@10": mean([scores.get("doc_hit") for scores in scores_list]),
+            "doc_recall@10": mean([scores.get("doc_recall") for scores in scores_list]),   # [bong][2026-12-01]
             "mrr": mean([scores.get("rr") for scores in scores_list]),
             "evidence@10": mean([scores.get("evidence_hits") for scores in scores_list]),
             "distractors@10": mean([scores.get("distractors") for scores in scores_list]),
             "ms_mean": mean(elapsed_list),
         }
+        # [bong][2026-12-01] 유형별 정답 문서 재현율 (온톨로지 평가셋은 유형마다 필요한 문서 수가 다름)
+        for type_name in types_of([item.get("type", "") for item in answerable_items]):
+            typed_scores:list = []
+            for item, scores in zip(answerable_items, scores_list):
+                if item.get("type", "") == type_name:
+                    typed_scores.append(scores.get("doc_recall"))
+            summary[variant_name][f'doc_recall@10.{type_name}'] = mean(typed_scores)
         line = summary[variant_name]
-        print(f'\t{variant_name:<18} doc@10 {line["doc_hit@10"]:.3f}  MRR {line["mrr"]:.3f}  '
+        print(f'\t{variant_name:<18} doc@10 {line["doc_hit@10"]:.3f}  문서재현@10 {line["doc_recall@10"]:.3f}  '
+              f'MRR {line["mrr"]:.3f}  '
               f'근거@10 {line["evidence@10"]:.3f}  방해@10 {line["distractors@10"]:.2f}  {line["ms_mean"]:.0f}ms',
               flush=True)
 
@@ -438,20 +649,37 @@ async def run_search_compare(config:dict, set_name:str, name:str, variants:list|
 #======================================================================
 
 #----------------------------------------------------------------------
+# [bong][2026-12-01] 판정 묶음 한 줄 => v2 · mismatch 는 지금까지와 같은 4칸.
+#   온톨로지 평가셋은 유형별 판정 규칙(eval/ac_judge_guide_onto.md)을 쓰므로 type 과 note(흔한 오답)를 더한다
+#   (어느 시스템의 답인지는 여전히 넣지 않는다)
+# -in : name = 실행 이름, row = 결과 줄, item = 평가 문항
+# -out: packet:dict
+#----------------------------------------------------------------------
+def make_packet(name:str, row:dict, item:dict)->dict:
+    packet = {"pid": f'{name}-{row["id"]}', "question": judge_question(item),
+              "answer": row["answer"], "reference": item["reference"]}
+    if judge_set_of(row.get("set", "v2")) == "onto":
+        packet["type"] = item.get("type", "")
+        packet["note"] = item.get("note", "")
+    return packet
+
+
+#----------------------------------------------------------------------
 # 판정 묶음 만들기 => 답이 있는 문항만, 순서를 섞어 batches 개 파일로 (어느 시스템 답인지는 넣지 않음)
 # -in : config, name, batches = 3
 # -out: paths:list = eval/ac/packets_<name>_<NN>.jsonl
+# [bong][2026-12-01] 평가셋을 결과 줄의 set 으로 고름 (v2 고정 → onto 도), 판정 대상은 should_judge
 #----------------------------------------------------------------------
 def make_packets(config:dict, name:str, batches:int=3)->list:
-    items_by_id = {item["id"]: item for item in load_items(config, "v2")}     # id → v2 문항
-    rows = [row for row in read_jsonl(os.path.join(config["eval"]["runs_dir"], f'{name}.jsonl'))
-            if "error" not in row and row["answerable"]]
+    all_rows = read_jsonl(os.path.join(config["eval"]["runs_dir"], f'{name}.jsonl'))
+    items_by_id = items_for_rows(config=config, rows=all_rows)                  # id → 평가 문항
 
     packets:list = []
-    for row in rows:
+    for row in all_rows:
         item = items_by_id[row["id"]]
-        packets.append({"pid": f'{name}-{row["id"]}', "question": judge_question(item),
-                        "answer": row["answer"], "reference": item["reference"]})
+        if not should_judge(row=row, item=item):
+            continue
+        packets.append(make_packet(name=name, row=row, item=item))
     random.Random(7).shuffle(packets)       # 순서 섞기 (씨앗 고정 — 다시 만들어도 같게)
 
     ac_dir = os.path.join(os.path.dirname(config["eval"]["runs_dir"]), "ac")
@@ -491,9 +719,13 @@ def fact_f1(verdict:dict)->float:
 #----------------------------------------------------------------------
 async def score_ac(config:dict, name:str)->dict:
     ac_dir = os.path.join(os.path.dirname(config["eval"]["runs_dir"]), "ac")
-    items_by_id = {item["id"]: item for item in load_items(config, "v2")}
-    rows_by_id = {row["id"]: row for row in read_jsonl(os.path.join(config["eval"]["runs_dir"], f'{name}.jsonl'))
-                  if "error" not in row and row["answerable"]}
+    # [bong][2026-12-01] 평가셋은 결과 줄의 set 으로 (v2 고정이던 것), 판정 대상은 make_packets 와 같은 should_judge
+    all_rows = read_jsonl(os.path.join(config["eval"]["runs_dir"], f'{name}.jsonl'))
+    items_by_id = items_for_rows(config=config, rows=all_rows)
+    rows_by_id:dict = {}
+    for row in all_rows:
+        if should_judge(row=row, item=items_by_id[row["id"]]):
+            rows_by_id[row["id"]] = row
 
     # 1) 판정 모으기
     verdicts:dict = {}
@@ -530,7 +762,7 @@ async def score_ac(config:dict, name:str)->dict:
                "f1": mean([value["f1"] for value in per_item.values()]),
                "cos": mean([value["cos"] for value in per_item.values()]),
                "cos_model": config["embed"]["model"]}
-    for type_name in TYPES:
+    for type_name in types_of([value["type"] for value in per_item.values()]):   # [bong][2026-12-01] 나온 유형 모두
         typed = [value for value in per_item.values() if value["type"] == type_name]
         summary[f'ac.{type_name}'] = mean([value["ac"] for value in typed])
 

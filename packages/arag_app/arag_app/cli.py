@@ -30,6 +30,7 @@ from arag_parse import DocParserWrapper, Indexer, IndexerConfig
 
 from .config import DEFAULT_CONFIG_NAME, load_config
 from .evaluate import make_packets, report, run_eval, run_search_compare, score_ac   # [bong][2026-12-01] 2단계 평가
+from .evaluate import SET_NAMES     # [bong][2026-12-01] 평가셋 이름 (온톨로지 평가셋 onto 추가)
 from .pipeline import Pipeline
 
 
@@ -326,7 +327,8 @@ def build_arg_parser()->argparse.ArgumentParser:
     # [bong][2026-12-01] eval
     eval_parser = commands.add_parser("eval", help="평가")
     eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score"])
-    eval_parser.add_argument("--set", default="v2", choices=["v2", "mismatch"], help="평가셋")
+    eval_parser.add_argument("--set", default="v2", choices=SET_NAMES,
+                             help="평가셋 ([bong][2026-12-01] onto = 온톨로지 평가셋, doc2 를 색인한 --db 에서)")
     eval_parser.add_argument("--name", required=True, help="결과 이름 (eval/runs/<이름>.jsonl)")
     eval_parser.add_argument("--limit", type=int, default=0, help="문항 수 제한 (0=전부)")
     eval_parser.add_argument("--no-generate", action="store_true", help="답 생성 없이 검색 · 판단만")

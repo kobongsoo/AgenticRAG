@@ -149,6 +149,7 @@ class GenerateInput(Contract):
     # [bong][2026-12-01] 4단계 — direct 경로 · Verify 뒤 다시 생성
     direct: bool = False                    # True 면 근거 없이 잡담 답 (J0)
     avoid_sentences: list[str] = []         # 근거로 확인되지 않아 빼야 할 문장 (6.8)
+    prompt: str | None = None               # [bong][2026-12-01] 이번만 프롬프트 판 (None = 설정값) — 계산 유형만 g4 (거절 3문항 수정)
 
 
 class GenerateOutput(Contract):
@@ -226,7 +227,8 @@ class Generate:
             parts.append("[상충]\n" + "\n".join(conflict_lines))
         if inp.reasoning is not None and len(inp.reasoning.conclusions) > 0:
             # [bong][2026-12-01] g3 부터 A6: 계산이 틀린 결론은 틀린 값을 빼고 넘긴다
-            parts.append(self._format_reasoning(inp.reasoning, drop_wrong_calc=self.cfg.prompt != "g2"))
+            # [bong][2026-12-01] A6 은 프롬프트 판과 상관없이 늘 적용 (틀린 값과 맞는 값이 함께 들어가면 거절함 — A026)
+            parts.append(self._format_reasoning(inp.reasoning, drop_wrong_calc=True))
         #==============================================================
 
         # [bong][2026-12-01] Verify 에서 걸린 문장 — 빼고 다시 쓰라는 지시
@@ -257,14 +259,14 @@ class Generate:
             is_wrong_calc = conclusion.get("calc_ok") is False
             #-------------------------------------------------------------------
             if is_wrong_calc and drop_wrong_calc:
-                expression = calc.split("=")[0].strip()
-                lines.append(f'- 계산 결론: {expression} = {conclusion.get("calc_value"):g} [{because}]')
+                # [bong][2026-12-01] 이어진 식이면 마지막 맞는 값만 결론으로 (틀린 결론 글은 넣지 않음)
+                lines.append(f'- 계산 결론: {calc} → 맞는 값 {conclusion.get("calc_value"):g} [{because}]')
             #-------------------------------------------------------------------
             else:
                 lines.append(f'- {conclusion.get("claim", "")} [{because}]')
             #-------------------------------------------------------------------
             if conclusion.get("calc_ok") is False:
-                calc_lines.append(f'- 식 {calc.split("=")[0].strip()} = {conclusion.get("calc_value"):g} (추론 결과의 값은 틀림)')
+                calc_lines.append(f'- {conclusion.get("calc_step") or calc} → 맞는 값 {conclusion.get("calc_value"):g} (추론 결과의 값은 틀림)')
             #-------------------------------------------------------------------
             elif calc:
                 calc_lines.append(f'- {calc} (확인됨)')
@@ -295,7 +297,8 @@ class Generate:
 
         # [bong][2026-12-01] complex 입력이 있으면 지시를 더한다
         is_complex = len(inp.facts) > 0 or inp.reasoning is not None
-        base_prompt, complex_instruction = PROMPTS[self.cfg.prompt]     # [bong][2026-12-01] 설정한 판
+        prompt_version = inp.prompt if inp.prompt in PROMPTS else self.cfg.prompt   # [bong][2026-12-01] 이번만 판 바꾸기
+        base_prompt, complex_instruction = PROMPTS[prompt_version]
         system_prompt = base_prompt
         if is_complex:
             system_prompt = base_prompt + "\n" + complex_instruction
@@ -303,7 +306,7 @@ class Generate:
                     {"role": "user", "content": self._make_user_content(inp)}]
 
         with self.recorder.span("generate", stage="generate", kind="stage") as span:
-            output = GenerateOutput(prompt_version=self.cfg.prompt)     # [bong][2026-12-01] 실제 쓴 판
+            output = GenerateOutput(prompt_version=prompt_version)      # [bong][2026-12-01] 실제 쓴 판
             try:
                 # 2) 생성 (한자가 섞이면 1회 더)
                 result = await self._chat(messages=messages, output=output)

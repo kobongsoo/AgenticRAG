@@ -10,7 +10,7 @@ import json
 
 from arag_aggregate import Aggregate, AggregateInput, claim_overlap
 from arag_core import Decision, Evidence, Fact, LLMResult, Note, PortError
-from arag_reason import Reason, ReasonInput, check_calc
+from arag_reason import Reason, ReasonConfig, ReasonInput, check_calc
 from arag_replan import Replan, ReplanInput
 from arag_summarize import Summarize, SummarizeInput
 
@@ -145,10 +145,39 @@ def test_aggregate_llm_topics_validated():
 #======================================================================
 
 def test_check_calc():
-    assert check_calc("500,000 + 200,000 = 700,000") == (True, 700000.0)
-    assert check_calc("15 × 2 = 25 (틀림)") == (False, 30.0)
-    assert check_calc("근속 가산 없음") == (None, None)
-    assert check_calc("__import__('os') = 1") == (None, None)       # 사칙연산이 아니면 계산하지 않음
+    assert check_calc("500,000 + 200,000 = 700,000")[:2] == (True, 700000.0)
+    assert check_calc("15 × 2 = 25 (틀림)")[:2] == (False, 30.0)
+    assert check_calc("근속 가산 없음")[:2] == (None, None)
+    assert check_calc("__import__('os') = 1")[:2] == (None, None)        # 사칙연산이 아니면 계산하지 않음
+
+
+# [bong][2026-12-01] 이어진 식 — 마디마다 확인, 천 단위 쉼표는 자르지 않음, 앞 결과가 다음 식 첫 숫자로 이어짐 (A026)
+def test_check_calc_chains():
+    assert check_calc("20*2=40, 40/8=5, 5*1600=8000, 8000*22=176000")[:2] == (True, 176000.0)
+    assert check_calc("40km ÷ 8km = 5L × 1,600원 = 8,000원")[:2] == (True, 8000.0)
+    assert check_calc("20*2=40, 40/8=6, 6*1600=9600")[0] is False          # 가운데 마디가 틀림
+
+
+# [bong][2026-12-01] 식은 맞는데 결론 문장에 다른 값을 쓰면 틀림 (A026: 식 176,000 · 결론 17,600)
+def test_reason_flags_claim_value_mismatch():
+    llm_answer = json.dumps({"answerable": True, "conclusions": [
+        {"claim": "월 유류비는 17,600원이다", "because": ["E1"], "calc": "20*2=40, 40/8=5, 5*1600=8000, 8000*22=176000"}]},
+        ensure_ascii=False)
+    output = asyncio.run(Reason(decider=FakeDecider(p_values=[0.8]), llm=FakeLLM([llm_answer])).run(ReasonInput(
+        question="q", evidence=[make_evidence("E1", TABLE_TEXT)])))
+    conclusion = output.reasoning.conclusions[0]
+    assert conclusion["calc_ok"] is False and conclusion["calc_value"] == 176000.0
+
+
+# [bong][2026-12-01] J6 입력에 모든 근거의 앞부분이 들어간다 (앞 근거가 길어도 — B019)
+def test_reason_judge_sees_every_evidence():
+    long_first = make_evidence("E1", "가" * 5000)
+    gold_last = make_evidence("E2", "별표5 전무이상 임원 C(이등석)")
+    decider = FakeDecider(p_values=[0.7])
+    asyncio.run(Reason(decider=decider, llm=None, cfg=ReasonConfig(balanced_judge_context=True)).run(
+        ReasonInput(question="q", evidence=[long_first, gold_last])))
+    j6_state = decider.items_seen[0][0]
+    assert "별표5 전무이상 임원" in j6_state
 
 
 # J6 높음 + LLM 이 missing 을 말했지만 J7 이 근거에 있다고 하면 충분

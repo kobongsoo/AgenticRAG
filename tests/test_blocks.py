@@ -202,3 +202,17 @@ def test_is_refusal_only_when_refusal_alone():
     assert is_refusal("제공된 문서에서 해당 내용을 찾을 수 없습니다. [E1]")
     assert not is_refusal("침구류 구매 한도는 25만원입니다. [E1]\n제공된 문서에서 숙소 비품의 다른 항목은 찾을 수 없습니다.")
     assert not is_refusal("휴가는 5일입니다.")
+
+
+# [bong][2026-12-01] 토큰 상한에 걸려도 포기하지 않고 남은 자리에 맞게 부모 절을 줄여 넣는다 (C003)
+def test_analyze_shrinks_window_to_remaining_budget():
+    big_a = [make_chunk(no, section_id=1, tokens=450, doc_id="d_a") for no in [1, 2]]         # 절 1: 900토큰
+    gold_section = [make_chunk(no, section_id=2, tokens=300, doc_id="d_b") for no in [5, 6, 7]]  # 절 2: 900토큰
+    hits = [big_a[0], gold_section[1]]
+    decider = FakeDecider(p_by_text={"1": 0.9, "6": 0.5})
+    block = Analyze(decider=decider, chunks=FakeChunkStore(big_a + gold_section),
+                    cfg=AnalyzeConfig(parent_max_tokens=1200, total_max_tokens=1300, use_target_check=False))
+    output = asyncio.run(block.run(AnalyzeInput(question="q", hits=hits)))
+    assert len(output.evidence) == 2                                     # 예전에는 상한에 걸려 1개로 끝났다
+    assert "d_b:6" in output.evidence[1].chunk_ids                       # 검색된 정답 청크는 들어감
+    assert output.evidence_tokens <= 1300
