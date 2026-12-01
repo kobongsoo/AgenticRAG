@@ -8,7 +8,7 @@
 import asyncio
 import json
 
-from arag_aggregate import Aggregate, AggregateInput
+from arag_aggregate import Aggregate, AggregateInput, claim_overlap
 from arag_core import Decision, Evidence, Fact, LLMResult, Note, PortError
 from arag_reason import Reason, ReasonInput, check_calc
 from arag_replan import Replan, ReplanInput
@@ -166,3 +166,13 @@ def test_replan_queries_and_doc_filter():
     output = asyncio.run(Replan(decider=decider).run(ReplanInput(query="q", missing=["회갑"], doc_cards=cards)))
     assert output.queries == ["q 회갑"]
     assert output.doc_filter == ["d_2", "d_1"]           # 1위 B, 2위 A (0.1 ≥ 0.05)
+
+
+# [bong][2026-12-01] J5 후보 좁히기 — 같은 항목(낱말 겹침)만 판단, 엉뚱한 쌍은 Jev 에 보내지 않음
+def test_aggregate_conflict_needs_same_item():
+    assert claim_overlap("본인 결혼 휴가 5일", "본인 결혼 휴가 7일") == 1.0
+    notes = [make_note("E1", [("본인 결혼 경조금 500,000원", "본인 결혼 500,000")]),
+             make_note("E2", [("음식물 선물 합산 한도 100,000원", "합산 10만원")])]
+    decider = FakeDecider(p_values=[])
+    output = asyncio.run(Aggregate(decider=decider, llm=None).run(AggregateInput(question="q", notes=notes)))
+    assert output.conflicts == [] and decider.items_seen == []

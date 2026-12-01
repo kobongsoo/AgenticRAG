@@ -22,6 +22,7 @@ from arag_adapters import (BgeEmbedder, JevHttpDecider, MongoChunkStore, MongoSe
                            VllmReranker)
 from arag_aggregate import Aggregate, AggregateConfig, AggregateInput
 from arag_analyze import Analyze, AnalyzeConfig, AnalyzeInput
+from arag_core.contracts import Note
 from arag_core.recorder import NOOP_RECORDER
 from arag_generate import Generate, GenerateConfig, GenerateInput, REFUSAL_TEXT
 from arag_query import QueryAnalyze, QueryAnalyzeConfig, QueryAnalyzeInput     # [bong][2026-12-01] 4단계
@@ -154,7 +155,9 @@ class Pipeline:
                                                       target_threshold=analyze_config["target"],
                                                       max_evidence=analyze_config["max_evidence"],
                                                       parent_max_tokens=analyze_config["parent_max_tokens"],
-                                                      total_max_tokens=analyze_config["total_max_tokens"]))
+                                                      total_max_tokens=analyze_config["total_max_tokens"],
+                                                      j2_question=analyze_config.get("j2_question",
+                                                                                     AnalyzeConfig.j2_question)))
         generate_config = sections["generate"]
         blocks["generate"] = Generate(llm=qwen_large, recorder=recorder,
                                       cfg=GenerateConfig(max_tokens=generate_config["max_tokens"],
@@ -167,7 +170,8 @@ class Pipeline:
                                                             use_json_schema=small_config["json_schema"]))
         blocks["aggregate"] = Aggregate(decider=jev, llm=qwen_small, recorder=recorder,
                                         cfg=AggregateConfig(conflict_threshold=config["jev"]["thresholds"]["conflict"],
-                                                            max_tokens=small_config["max_tokens_aggregate"]))
+                                                            max_tokens=small_config["max_tokens_aggregate"],
+                                                            min_claim_overlap=sections["agent"].get("min_claim_overlap", 0.3)))
         reason_config = sections["reason"]
         blocks["reason"] = Reason(decider=jev, llm=qwen_large, recorder=recorder,
                                   cfg=ReasonConfig(sufficient_threshold=config["jev"]["thresholds"]["sufficient"],
@@ -411,8 +415,12 @@ class Pipeline:
                 break
 
             # 3) Summarize — 새 근거만 (4B, 동시에)
+            #    [bong][2026-12-01] ablation: agent.use_summarize = false 면 모두 원문 통과
             stage_start = time.perf_counter()
-            if len(new_evidence) > 0:
+            if len(new_evidence) > 0 and not agent.get("use_summarize", True):
+                for item in new_evidence:
+                    notes_all.append(Note(eid=item.eid, passthrough=True))
+            elif len(new_evidence) > 0:
                 summarize_output = await self.summarize.run(SummarizeInput(question=query_text, evidence=new_evidence))
                 notes_all.extend(summarize_output.notes)
                 counts["qwen_small"] += summarize_output.llm_calls
@@ -422,8 +430,13 @@ class Pipeline:
             timings["summarize"] += (time.perf_counter() - stage_start) * 1000
 
             # 4) Aggregate — 노트 전체
+            #    [bong][2026-12-01] ablation: agent.use_aggregate = false 면 사실을 합치지 않고 노트 사실 그대로 (상충 판정 없음)
             stage_start = time.perf_counter()
-            aggregate_output = await self.aggregate.run(AggregateInput(question=query_text, notes=notes_all))
+            if agent.get("use_aggregate", True):
+                aggregate_output = await self.aggregate.run(AggregateInput(question=query_text, notes=notes_all))
+            else:
+                aggregate_output = await Aggregate(decider=None, llm=None).run(AggregateInput(question=query_text,
+                                                                                               notes=notes_all))
             timings["aggregate"] += (time.perf_counter() - stage_start) * 1000
             counts["jev"] += aggregate_output.jev_calls
             counts["qwen_small"] += aggregate_output.llm_calls

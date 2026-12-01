@@ -104,6 +104,7 @@ target = 0.3                   # J3 미만 감점
 max_evidence = 4               # [bong][2026-12-01] 3 → 4 : 보정용 30% 로 고름 (정답 근거 포함 0.889 → 0.926, doc/기본선_2단계_20261201.md)
 parent_max_tokens = 1200
 total_max_tokens = 3000        # [bong][2026-12-01] 2000 → 3000 : 근거 4개가 들어가게 (6.7 complex 상한과 같음)
+j2_question = "이 문서 조각이 질문과 관련된 규정이나 내용을 담고 있는가?"   # [bong][2026-12-01] 5단계 보정 — "답이 들어 있는가?" 보다 단어 불일치 정답 포함 0.792 → 0.875 (보정용 30%), 누출 0
 
 [llm]                          # 4.5 — Mac mlx_vlm.server (~/mlx/start-server-qwen38.sh)
 url = "http://127.0.0.1:8080/v1/chat/completions"
@@ -153,13 +154,18 @@ complex_total_max_tokens = 3000   # complex 근거 합 토큰 상한 (Generate �
 max_jev_calls = 60
 max_qwen_calls = 12
 time_budget_complex = 25       # 초 — 라운드 시작 전 확인, 넘으면 바로 Generate
+min_claim_overlap = 0.3        # [bong][2026-12-01] J5 상충 후보: 숫자 뺀 낱말 겹침 이 이상인 쌍만
+use_summarize = true           # [bong][2026-12-01] 단계 제거 실험(11.3-2)용 — false 면 Summarize 없이 원문
+use_aggregate = true           # false 면 사실 합치기 · 주제 묶기 · 상충 판정 없이
 
 #======================================================================
 # [bong][2026-12-01] 4단계 — Adaptive 경로 (J0 · J1 · J4) · Verify (J9)
 #======================================================================
 [routing]                      # 5장
 simple_types = ["single", "procedure"]   # J1 이 이 유형이면 simple 후보 (단일사실 · 절차·방법)
-reason_types = ["calc", "compare"]       # complex 에서 27B 추론을 부를 유형 (6.6-2) — 나머지는 J6 만
+# [bong][2026-12-01] 운영 결정: 27B 추론은 계산 유형(calc)만 — 비교 유형은 끔 (속도와 계산 질문 정확도 절충)
+#                     모두 끄면 조건을 합쳐 계산하는 질문을 거절함 (doc/보정_5단계_20261201.md 4.4). 전부 켜려면 ["calc", "compare"]
+reason_types = ["calc"]                  # complex 에서 27B 추론을 부를 유형 (6.6-2) — 나머지는 J6 · J7 만
 simple_threshold = 0.3         # J4 이상이어야 simple — [bong][2026-12-01] 0.6 → 0.3 : J4 중앙값 0.41 · 0.6 이상 12/90 이라 거의 다 complex 가 됨. 보정용 30% 로 고름
 simple_max_evidence = 4        # 근거가 이보다 많으면 complex (2단계에서 고른 simple 근거 수)
 simple_max_tokens = 3000

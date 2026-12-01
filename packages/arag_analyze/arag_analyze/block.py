@@ -54,6 +54,7 @@ class AnalyzeConfig:
     total_max_tokens:int = 2000         # 근거 합 토큰 상한 (simple 경로 조건 — 5장)
     neighbor_window:int = 2             # 절 없는 청크는 앞뒤 몇 개까지
     state_max_chars:int = 1200          # 판단 입력에 넣을 청크 글 상한 (4.4.2)
+    j2_question:str = J2_QUESTION       # [bong][2026-12-01] J2 문구 — 5단계 보정으로 바꿀 수 있게 (doc/보정_5단계)
 
 
 #######################################################################################################
@@ -144,7 +145,7 @@ class Analyze:
             try:
                 if self.decider is None:
                     raise PortError("jev", "Decider 없음")
-                j2_items = [(self._make_state(inp.question, hit), J2_QUESTION) for hit in inp.hits]   # 청크마다 (state, 질문)
+                j2_items = [(self._make_state(inp.question, hit), self.cfg.j2_question) for hit in inp.hits]   # 청크마다 (state, 질문)
                 j2_decisions = await self.decider.yesno_many(j2_items)
                 jev_calls += len(j2_items)
                 for row, decision in zip(judged, j2_decisions):

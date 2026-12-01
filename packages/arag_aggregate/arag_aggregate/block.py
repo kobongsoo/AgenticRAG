@@ -27,7 +27,7 @@ from arag_core.errors import PortError
 from arag_core.recorder import NOOP_RECORDER
 from arag_core.textutil import extract_json, extract_numbers, normalize_for_match
 
-__all__ = ["AggregateConfig", "AggregateInput", "AggregateOutput", "Aggregate"]
+__all__ = ["AggregateConfig", "AggregateInput", "AggregateOutput", "Aggregate", "claim_overlap"]
 
 BLOCK_VERSION = "0.1.0"
 PROMPT_VERSION = "a1"
@@ -55,6 +55,7 @@ class AggregateConfig:
     conflict_threshold:float = 0.6      # J5 이 값 이상이면 상충
     max_conflict_pairs:int = 6          # J5 상한 (4.4.3)
     max_tokens:int = 400                # 주제 묶기 출력 상한 (9장 [llm_small.max_tokens] aggregate)
+    min_claim_overlap:float = 0.3       # [bong][2026-12-01] J5 후보: 숫자를 뺀 낱말이 이만큼 겹치는 쌍만 (같은 항목 이야기인지)
 
 
 #######################################################################################################
@@ -77,6 +78,27 @@ class AggregateOutput(Contract):
     jev_calls: int = 0
     llm_calls: int = 0
     timings_ms: dict[str, float] = {}
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] 두 사실 글의 낱말 겹침 (Jaccard) — 숫자 · 기호는 빼고 2글자 이상 낱말만
+# -in : claim_a = '본인 결혼 휴가 5일', claim_b = '본인 결혼 휴가 7일'
+# -out: overlap:float = 0~1 (위 예는 1.0)
+#----------------------------------------------------------------------
+def claim_overlap(claim_a:str, claim_b:str)->float:
+    def words_of(text:str)->set:
+        words:set = set()
+        for raw_word in text.split():
+            word = "".join(char for char in raw_word if char.isalpha())     # 숫자 · 기호 지움
+            if len(word) >= 2:
+                words.add(word)
+        return words
+
+    words_a = words_of(claim_a)
+    words_b = words_of(claim_b)
+    if len(words_a) == 0 or len(words_b) == 0:
+        return 0.0
+    return len(words_a & words_b) / len(words_a | words_b)
 
 
 #######################################################################################################
@@ -259,7 +281,9 @@ class Aggregate:
                 numbers_b = set(extract_numbers(fact_b.claim))
                 is_number_pair = len(numbers_a) > 0 and len(numbers_b) > 0 and numbers_a != numbers_b
                 is_other_source = set(fact_a.eids) != set(fact_b.eids)    # 같은 근거 안의 표 칸끼리는 상충이 아님
-                if is_number_pair and is_other_source:
+                # [bong][2026-12-01] 같은 항목을 말하는지 — 숫자를 뺀 낱말 겹침 (경조금 ↔ 청탁금지법 한도 같은 엉뚱한 쌍을 거름)
+                is_same_item = claim_overlap(fact_a.claim, fact_b.claim) >= self.cfg.min_claim_overlap
+                if is_number_pair and is_other_source and is_same_item:
                     pairs.append((topic.name, fact_a, fact_b))
         pairs = pairs[:self.cfg.max_conflict_pairs]
         if len(pairs) == 0:
