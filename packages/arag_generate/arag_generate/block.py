@@ -102,6 +102,12 @@ SYSTEM_PROMPT_G4 = (
     "- 5문장 이내, 필요하면 번호 목록."
 )
 
+# [bong][2026-12-01] 계산 결론이 있을 때만 덧붙이는 지시 (정답률 개선 마무리 — A026)
+CALC_INSTRUCTION = (
+    "- 질문에 나온 값을 근거의 공식·기준에 넣어 계산한 결과는 근거로 확인된 답이다. "
+    "이 경우 거절하지 말고 [계산 확인]이나 [추론 결과]의 계산 값과 쓰인 공식으로 답하라."
+)
+
 # 프롬프트 판 → (지시, complex 덧붙임) — 설정 [generate].prompt 로 고른다 (비교 · 되돌리기용)
 PROMPTS = {
     "g2": (SYSTEM_PROMPT, COMPLEX_INSTRUCTION),
@@ -242,6 +248,22 @@ class Generate:
         return "\n\n".join(parts)
 
     #------------------------------------------------------------------
+    # [bong][2026-12-01] 계산이 들어간 결론이 있는지 (calc 글이 있고 다시 계산이 됨)
+    # -in : reasoning = Reasoning 또는 None
+    # -out: True/False
+    #------------------------------------------------------------------
+    @staticmethod
+    def _has_calc(reasoning)->bool:
+        if reasoning is None:
+            return False
+        for conclusion in reasoning.conclusions:
+            has_calc_text = bool(conclusion.get("calc"))
+            was_checked = conclusion.get("calc_ok") is not None
+            if has_calc_text and was_checked:
+                return True
+        return False
+
+    #------------------------------------------------------------------
     # [bong][2026-12-01] 추론 결과 글 => [추론 결과] 결론 · 근거 번호 · 계획 · 상충 안내 + [계산 확인]
     # -in : reasoning = Reasoning
     # -out: text:str
@@ -302,6 +324,10 @@ class Generate:
         system_prompt = base_prompt
         if is_complex:
             system_prompt = base_prompt + "\n" + complex_instruction
+        # [bong][2026-12-01] 계산 결론이 있으면 — 공식에 질문의 값을 넣은 계산은 근거로 확인된 답 (A026 거절)
+        #   => 문서에는 산정 공식만 있고 질문의 값(20km · 1,600원)이 없어 27B 가 "문서에 없다" 며 거절했다
+        if self._has_calc(inp.reasoning):
+            system_prompt = system_prompt + "\n" + CALC_INSTRUCTION
         messages = [{"role": "system", "content": system_prompt},
                     {"role": "user", "content": self._make_user_content(inp)}]
 

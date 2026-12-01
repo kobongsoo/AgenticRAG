@@ -70,6 +70,7 @@ class AnalyzeInput(Contract):
     used_chunk_ids: list[str] = []          # [bong][2026-12-01] 앞 라운드 근거에 이미 들어간 청크 (다시 넣지 않음)
     round: int = 0                          # [bong][2026-12-01] 검색 라운드 번호 (Evidence.round 에 적음)
     drop_threshold: float | None = None     # [bong][2026-12-01] 이번만 J2 버림 문턱 바꾸기 (거절 재시도 — 정답률 개선 4회차)
+    order: Literal["rel", "rank"] = "rel"   # [bong][2026-12-01] 근거 고르는 순서 — rel(J2, 기본) | rank(리랭커 순위, 거절 재시도용 — C003)
 
 
 class AnalyzeOutput(Contract):
@@ -173,7 +174,13 @@ class Analyze:
             for hit, row in zip(inp.hits, judged):
                 if row["keep"]:
                     kept_pairs.append((hit, row))
-            kept_pairs = sorted(kept_pairs, key=lambda pair: self._sort_key(pair[1]))
+            #-------------------------------------------------------------------
+            if inp.order == "rank":
+                # [bong][2026-12-01] 리랭커 순위대로 (J2 순서로 실패한 뒤 다른 각도로 — 거절 재시도)
+                kept_pairs = sorted(kept_pairs, key=lambda pair: pair[1]["rank"] if pair[1]["rank"] is not None else 9999)
+            #-------------------------------------------------------------------
+            else:
+                kept_pairs = sorted(kept_pairs, key=lambda pair: self._sort_key(pair[1]))
 
             # 4) 부모 절로 넓히기
             start_time = time.perf_counter()

@@ -683,6 +683,7 @@ class Pipeline:
                                                                 top_k=routing.get("retry_top", 15)))
         analyze_output = await self.analyze.run(AnalyzeInput(
             question=query_text, hits=retrieve_output.hits, drop_threshold=routing.get("retry_drop", 0.05),
+            order=routing.get("retry_order", "rel"),            # [bong][2026-12-01] 재시도 근거 순서 (C003)
             max_evidence=self.agent_config["complex_max_evidence"],
             total_max_tokens=self.agent_config["complex_total_max_tokens"]))
         counts["jev"] += analyze_output.jev_calls

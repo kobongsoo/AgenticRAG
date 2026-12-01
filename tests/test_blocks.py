@@ -216,3 +216,15 @@ def test_analyze_shrinks_window_to_remaining_budget():
     assert len(output.evidence) == 2                                     # 예전에는 상한에 걸려 1개로 끝났다
     assert "d_b:6" in output.evidence[1].chunk_ids                       # 검색된 정답 청크는 들어감
     assert output.evidence_tokens <= 1300
+
+
+# [bong][2026-12-01] order="rank" 면 J2 대신 리랭커 순위대로 근거를 고른다 (거절 재시도 — C003)
+def test_analyze_rank_order():
+    hits = [make_chunk(1, section_id=1, doc_id="d_a"), make_chunk(2, section_id=2, doc_id="d_b")]
+    for position, hit in enumerate(hits):
+        hit.rank = position + 1
+    decider = FakeDecider(p_by_text={"1": 0.3, "2": 0.9})                    # J2 는 2번이 높음
+    block = Analyze(decider=decider, chunks=None, cfg=AnalyzeConfig(use_target_check=False))
+    by_rel = asyncio.run(block.run(AnalyzeInput(question="q", hits=hits)))
+    by_rank = asyncio.run(block.run(AnalyzeInput(question="q", hits=[h.model_copy() for h in hits], order="rank")))
+    assert by_rel.evidence[0].chunk_ids == ["d_b:2"] and by_rank.evidence[0].chunk_ids == ["d_a:1"]

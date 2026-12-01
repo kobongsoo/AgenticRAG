@@ -236,3 +236,12 @@ def test_generate_drops_wrong_calc_in_g3():
     g2_text = Generate._format_reasoning(reasoning, drop_wrong_calc=False)
     assert "12,320" not in g3_text and "176000" in g3_text
     assert "12,320" in g2_text
+
+
+# [bong][2026-12-01] 계산 결론이 있을 때만 계산 지시를 덧붙인다 (A026)
+def test_generate_adds_calc_instruction_only_with_calc():
+    from arag_core import Reasoning
+    from arag_generate import Generate, GenerateInput
+    with_calc = Reasoning(conclusions=[{"claim": "월 176,000원", "because": ["E1"], "calc": "8000*22=176000", "calc_ok": True}])
+    without_calc = Reasoning(conclusions=[{"claim": "위임할 수 없다", "because": ["E1"], "calc": "", "calc_ok": None}])
+    assert Generate._has_calc(with_calc) and not Generate._has_calc(without_calc) and not Generate._has_calc(None)
