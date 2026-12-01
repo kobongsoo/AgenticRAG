@@ -23,6 +23,7 @@ from pydantic import Field   # pip install pydantic
 from arag_core.contracts import Contract, Evidence
 from arag_core.errors import PortError
 from arag_core.recorder import NOOP_RECORDER
+from arag_core.textutil import is_refusal_text
 
 __all__ = ["VerifyConfig", "VerifyInput", "VerifyOutput", "Verify", "split_sentences"]
 
@@ -34,19 +35,60 @@ J9_QUESTION = "이 문장은 근거로 뒷받침되는가?"
 SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?])\s+|\n+")
 CITATION_PATTERN = re.compile(r"E\d+")
 CITATION_BLOCK_PATTERN = re.compile(r"\[E[^\]]*\]")
+# [bong][2026-12-01] 조각 맨 앞의 인용 묶음 — "[E3]" · "[E3][E5]" · "[E2, E4] " (뒤 공백까지)
+LEADING_CITATIONS_PATTERN = re.compile(r"^(?:\s*\[E[^\]]*\])+\s*")
+
+
+#----------------------------------------------------------------------
+# 답변을 조각(앞뒤 위치)으로 자르기 => 문장부호 뒤 공백 · 줄바꿈 기준
+# -in : answer = '지급됩니다. [E3]\n국내는 …'
+# -out: spans:list = [(시작, 끝), …] — answer[시작:끝] 이 조각 하나 (자른 공백은 빠짐)
+#----------------------------------------------------------------------
+def split_spans(answer:str)->list:
+    spans:list = []
+    piece_start = 0
+    for separator in SENTENCE_SPLIT_PATTERN.finditer(answer):
+        spans.append((piece_start, separator.start()))
+        piece_start = separator.end()
+    spans.append((piece_start, len(answer)))
+    return spans
 
 
 #----------------------------------------------------------------------
 # 답변 → 문장 목록 (너무 짧은 조각은 뺌)
 # -in : answer = '휴가는 5일이다 [E1]. 경조금은 50만원이다 [E1].'
+# -option : min_chars = 이보다 짧은 조각은 문장으로 보지 않음 (default=5)
 # -out: sentences:list
+# [bong][2026-12-01] 마침표 뒤에 단 인용을 앞 문장에 붙임
+#   => 답이 "…지급됩니다. [E3]\n…" 처럼 인용을 마침표 뒤에 달면, 예전에는 "[E3]" 이 따로 잘려(4자 < 5) 버려졌고
+#      "…지급됩니다. [E3] 다음 문장." 이면 인용이 다음 문장 앞에 붙었다
+#      → 문장이 인용을 잃어 근거 전체 앞부분(2,400자)으로 J9 를 판단함 (report/질문흐름도_예시_20261201.md 4장-2)
+#   => 문장 글은 answer 의 원래 부분 문자열 그대로 둔다 (조립기가 걸린 문장을 answer 에서 replace 로 지우므로)
 #----------------------------------------------------------------------
 def split_sentences(answer:str, min_chars:int=5)->list:
+    answer = answer or ""
+    sentence_spans:list = []        # [[시작, 끝], …] — 문장마다 answer 안 위치
+
+    for piece_start, piece_end in split_spans(answer):
+        piece_text = answer[piece_start:piece_end]
+
+        # 1) 조각 맨 앞의 인용 묶음 → 앞 문장 끝으로 넓힘 (앞 문장이 없으면 이 조각에 그대로 둠)
+        leading_match = LEADING_CITATIONS_PATTERN.match(piece_text)
+        has_previous = len(sentence_spans) > 0
+        if leading_match and has_previous:
+            citations_end = piece_start + len(leading_match.group(0).rstrip())   # 인용 끝 (뒤 공백 제외)
+            sentence_spans[-1][1] = citations_end
+            piece_start = piece_start + leading_match.end()                      # 남은 글은 인용 뒤부터
+
+        # 2) 남은 글이 충분히 길면 새 문장
+        remaining_text = answer[piece_start:piece_end].strip()
+        if len(remaining_text) >= min_chars:
+            sentence_spans.append([piece_start, piece_end])
+
+    # 3) 위치 → 글 (앞뒤 공백만 정리)
     sentences:list = []
-    for part in SENTENCE_SPLIT_PATTERN.split(answer or ""):
-        part = part.strip()
-        if len(part) >= min_chars:
-            sentences.append(part)
+    for sentence_start, sentence_end in sentence_spans:
+        sentences.append(answer[sentence_start:sentence_end].strip())
     return sentences
 
 
@@ -111,7 +153,7 @@ class Verify:
     #------------------------------------------------------------------
     async def run(self, inp:VerifyInput)->VerifyOutput:
         output = VerifyOutput()
-        is_refusal = "찾을 수 없습니다" in inp.answer
+        is_refusal = is_refusal_text(inp.answer)     # [bong][2026-12-01] 부분 답은 검증한다
         if self.decider is None or is_refusal or len(inp.evidence) == 0:
             return output
 

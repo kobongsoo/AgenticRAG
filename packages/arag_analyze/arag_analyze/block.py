@@ -69,6 +69,7 @@ class AnalyzeInput(Contract):
     eid_start: int = 1                      # [bong][2026-12-01] 근거 번호 시작 (재검색 라운드는 앞 라운드 뒤 번호부터)
     used_chunk_ids: list[str] = []          # [bong][2026-12-01] 앞 라운드 근거에 이미 들어간 청크 (다시 넣지 않음)
     round: int = 0                          # [bong][2026-12-01] 검색 라운드 번호 (Evidence.round 에 적음)
+    drop_threshold: float | None = None     # [bong][2026-12-01] 이번만 J2 버림 문턱 바꾸기 (거절 재시도 — 정답률 개선 4회차)
 
 
 class AnalyzeOutput(Contract):
@@ -160,7 +161,8 @@ class Analyze:
             # 2) 버리기 · J3
             has_decisions = "jev" not in degraded
             if has_decisions:
-                self._apply_drop(judged=judged)
+                drop_threshold = inp.drop_threshold if inp.drop_threshold is not None else self.cfg.drop_threshold
+                self._apply_drop(judged=judged, drop_threshold=drop_threshold)
                 start_time = time.perf_counter()
                 if self.cfg.use_target_check:
                     jev_calls += await self._apply_target_check(question=inp.question, hits=inp.hits, judged=judged)
@@ -209,10 +211,12 @@ class Analyze:
     # J2 낮은 청크 버리기 => 다 버려지면 min_keep 개는 살린다
     # -in : judged = 판단 행 목록 (keep 을 바꿈)
     #------------------------------------------------------------------
-    def _apply_drop(self, judged:list):
+    def _apply_drop(self, judged:list, drop_threshold:float|None=None):
+        if drop_threshold is None:
+            drop_threshold = self.cfg.drop_threshold
         for row in judged:
             p_j2 = row["p_j2"]
-            if p_j2 is None or p_j2 < self.cfg.drop_threshold:
+            if p_j2 is None or p_j2 < drop_threshold:
                 row["keep"] = False
 
         kept_count = 0

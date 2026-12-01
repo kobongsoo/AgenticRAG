@@ -88,6 +88,27 @@ def test_split_sentences():
         ["휴가는 5일이다 [E1].", "경조금은 50만원이다 [E2].", "- 신청서 제출"]
 
 
+# [bong][2026-12-01] 마침표 뒤에 단 인용은 앞 문장에 붙는다 (줄 끝 · 같은 줄 · 여러 개) — 문장 글은 answer 의 부분 문자열
+def test_split_sentences_citation_after_period():
+    answer = "숙박비는 1박분만 지급됩니다. [E3]\n부장 이하는 서울 70,000원입니다. [E5][E2] 초과분은 사전 승인을 받습니다. [E4, E1]"
+    sentences = split_sentences(answer)
+    assert sentences == ["숙박비는 1박분만 지급됩니다. [E3]", "부장 이하는 서울 70,000원입니다. [E5][E2]",
+                         "초과분은 사전 승인을 받습니다. [E4, E1]"]
+    for sentence in sentences:
+        assert sentence in answer                                   # 조립기가 replace 로 지울 수 있게
+
+
+# 마침표 뒤 인용도 그 근거로 판단한다 (근거 전체로 가지 않음)
+def test_verify_citation_after_period():
+    decider = FakeDecider(p_values=[0.9, 0.9])
+    evidence = [make_evidence("E1", "출장 정의"), make_evidence("E3", "1박분만 지급"), make_evidence("E5", "서울 70,000원")]
+    output = asyncio.run(Verify(decider=decider).run(VerifyInput(
+        answer="숙박비는 1박분만 지급됩니다. [E3]\n부장 이하는 서울 70,000원입니다. [E5]", evidence=evidence)))
+    assert [row["cited"] for row in output.sentences] == [["E3"], ["E5"]]
+    assert "1박분만 지급" in decider.items_seen[0][0] and "출장 정의" not in decider.items_seen[0][0]
+    assert "[E3]" not in decider.items_seen[0][0]
+
+
 # 문장마다 인용한 근거로 판단, 낮은 문장은 failed
 def test_verify_uses_cited_evidence():
     decider = FakeDecider(p_values=[0.9, 0.2])

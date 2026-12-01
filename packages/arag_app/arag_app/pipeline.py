@@ -161,7 +161,8 @@ class Pipeline:
         generate_config = sections["generate"]
         blocks["generate"] = Generate(llm=qwen_large, recorder=recorder,
                                       cfg=GenerateConfig(max_tokens=generate_config["max_tokens"],
-                                                         history_turns=generate_config["history_turns"]))
+                                                         history_turns=generate_config["history_turns"],
+                                                         prompt=generate_config.get("prompt", "g3")))
         summarize_config = sections["summarize"]
         blocks["summarize"] = Summarize(llm=qwen_small, recorder=recorder,
                                         cfg=SummarizeConfig(passthrough_tokens=summarize_config["passthrough_tokens"],
@@ -205,7 +206,7 @@ class Pipeline:
         return {
             "app": APP_VERSION,
             "config_hash": self.config.get("_hash", ""),
-            "prompts": {"generate": self.generate.info()["prompt"], "summarize": self.summarize.info()["prompt"],
+            "prompts": {"generate": self.generate.cfg.prompt, "summarize": self.summarize.info()["prompt"],
                         "aggregate": self.aggregate.info()["prompt"], "reason": self.reason.info()["prompt"]},
             "models": {"jev": self.config["jev"]["model"], "large": self.config["llm"]["model"] + "+MTP",
                        "small": self.config["llm_small"]["model"],
@@ -610,8 +611,12 @@ class Pipeline:
                     result["sufficient"] = True
                     result["p_sufficient"] = reason_output.p_sufficient
                     result["counts"]["evidence_tokens"] = evidence_tokens
+                    # [bong][2026-12-01] 거절이면 1회 다시 (정답률 개선 4회차) → 검증
+                    result, evidence_for_verify = await self._retry_refusal(
+                        result=result, question=question, history=history, groups=groups, query_text=query_text,
+                        evidence=evidence, counts=counts)
                     return await self._apply_verify(result=result, question=question, history=history,
-                                                    evidence=evidence, extra_input=None, counts=counts)
+                                                    evidence=evidence_for_verify, extra_input=None, counts=counts)
                 route_info["upgrade_reason"] = "refused_with_high_j6"
                 counts["qwen_large"] += generate_output.llm_calls       # 버린 simple 답의 호출도 센다
                 counts["tokens_in_large"] += generate_output.tokens_in
@@ -628,8 +633,120 @@ class Pipeline:
         result["timings_ms"]["analyze_query"] = round(timings["analyze_query"], 1)
         extra_input = result.pop("_generate_extra")
         evidence_objects = result.pop("_evidence_objects")
-        return await self._apply_verify(result=result, question=question, history=history, evidence=evidence_objects,
-                                        extra_input=extra_input, counts=result["counts"])
+        # [bong][2026-12-01] 거절이면 1회 다시 (정답률 개선 4회차) — 다시 답했으면 검증은 새 근거로, complex 입력 없이
+        retried_result, evidence_for_verify = await self._retry_refusal(
+            result=result, question=question, history=history, groups=groups, query_text=query_text,
+            evidence=evidence_objects, counts=result["counts"])
+        if retried_result.get("refusal_retry", {}).get("answered"):
+            extra_input = None
+        return await self._apply_verify(result=retried_result, question=question, history=history,
+                                        evidence=evidence_for_verify, extra_input=extra_input,
+                                        counts=retried_result["counts"])
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-01] 거절 재시도 — 정답률 개선 4회차 (Plan/AgenticRAG_정답률개선_설계서 B3 · B4)
+    # => 답이 거절로 끝났을 때만 1회:
+    #    1) 4B 로 질의를 규정 용어로 다시 쓴다 (구어체 · 단어 불일치 — C004 · B019)
+    #    2) 원 질의 + 새 질의로 검색 (상위 retry_top 개)
+    #    3) J2 버림 문턱을 낮춰(retry_drop) 근거를 다시 고른다 (J2 가 정답 청크를 버린 A003 · B019)
+    #    4) J6 가 retry_j6 이상일 때만 다시 생성 — 문서에 없는 질문에 답하게 되는 누출을 막는 장치
+    #    5) 다시 생성한 답도 거절이면 원래 거절을 그대로 둔다
+    # -in : result = 지금 결과 (거절이 아니면 그대로 돌려줌), question · history · groups · query_text
+    # -in : evidence = 지금 근거 (Evidence 목록), counts = 호출 수 (더함)
+    # -out: (result, evidence) = 다시 답했으면 새 결과 · 새 근거, 아니면 그대로 (+ result["refusal_retry"] 기록)
+    #------------------------------------------------------------------
+    async def _retry_refusal(self, result:dict, question:str, history:list, groups:list, query_text:str,
+                             evidence:list, counts:dict):
+        routing = self.routing_config
+        if not result.get("refused") or not routing.get("refusal_retry", False):
+            return result, evidence
+
+        stage_start = time.perf_counter()
+        trace:dict = {"answered": False}
+
+        # 1) 질의 다시 쓰기 (4B) — 실패하면 원 질의만
+        rewritten = await self._rewrite_query(question=question, history=history, counts=counts)
+        trace["rewritten"] = rewritten
+        queries = [query_text]
+        if rewritten and rewritten != query_text:
+            queries.append(rewritten)
+
+        # 2) 검색 · 3) 낮은 문턱으로 근거 고르기
+        retrieve_output = await self.retrieve.run(RetrieveInput(queries=queries, groups=groups,
+                                                                top_k=routing.get("retry_top", 15)))
+        analyze_output = await self.analyze.run(AnalyzeInput(
+            question=query_text, hits=retrieve_output.hits, drop_threshold=routing.get("retry_drop", 0.05),
+            max_evidence=self.agent_config["complex_max_evidence"],
+            total_max_tokens=self.agent_config["complex_total_max_tokens"]))
+        counts["jev"] += analyze_output.jev_calls
+        new_evidence = list(analyze_output.evidence)
+        trace["evidence"] = len(new_evidence)
+
+        # 4) J6 로 충분한지 — 부족하면 거절 그대로
+        p_sufficient = None
+        if len(new_evidence) > 0:
+            reason_output = await self.reason.run(ReasonInput(question=query_text, evidence=new_evidence, use_llm=False))
+            counts["jev"] += reason_output.jev_calls
+            p_sufficient = reason_output.p_sufficient
+        trace["p_sufficient"] = p_sufficient
+        is_enough = p_sufficient is not None and p_sufficient >= routing.get("retry_j6", 0.5)
+
+        if is_enough:
+            generate_output = await self.generate.run(GenerateInput(question=question, history=history,
+                                                                    evidence=new_evidence))
+            counts["qwen_large"] += generate_output.llm_calls
+            counts["tokens_in_large"] += generate_output.tokens_in
+            counts["tokens_out_large"] += generate_output.tokens_out
+            # 5) 새 답도 거절이면 원래 결과 그대로
+            if not generate_output.refused and generate_output.status != "error":
+                trace["answered"] = True
+                new_result = dict(result)
+                new_result["answer"] = generate_output.answer
+                new_result["refused"] = False
+                new_result["citations"] = generate_output.citations
+                base = self._base_result(query_text=query_text, hits=retrieve_output.hits, evidence=new_evidence,
+                                         judged=analyze_output.judged, generate_output=None,
+                                         timings={}, degraded=[], counts=dict(counts))
+                new_result["evidence"] = base["evidence"]
+                new_result["counts"]["evidence_tokens"] = self._tokens_of(new_evidence)
+                retry_ms = (time.perf_counter() - stage_start) * 1000
+                new_result["timings_ms"]["refusal_retry"] = round(retry_ms, 1)
+                new_result["timings_ms"]["total"] = round(new_result["timings_ms"].get("total", 0) + retry_ms, 1)
+                new_result["refusal_retry"] = trace
+                return new_result, new_evidence
+
+        retry_ms = (time.perf_counter() - stage_start) * 1000
+        result["timings_ms"]["refusal_retry"] = round(retry_ms, 1)
+        result["timings_ms"]["total"] = round(result["timings_ms"].get("total", 0) + retry_ms, 1)
+        result["refusal_retry"] = trace
+        return result, evidence
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-01] 질의를 규정 용어로 다시 쓰기 (4B, 설계서 6.1-3 · 정답률 개선 B4)
+    # -in : question, history, counts
+    # -out: rewritten:str (실패하면 '')
+    #------------------------------------------------------------------
+    async def _rewrite_query(self, question:str, history:list, counts:dict)->str:
+        llm = self.summarize.llm                    # 4B (Summarize 와 같은 포트)
+        if llm is None:
+            return ""
+        previous = " / ".join(turn.get("q", "") for turn in history[-2:])     # 최근 이전 질문들
+        user_content = (
+            "다음 질문을 회사 규정 문서에서 찾기 좋은 검색 질의 한 줄로 바꿔라.\n"
+            # [bong][2026-12-01] 예시를 넣었더니 4B 가 질문과 상관없는 예시 말(항공운임 · 접대)을 끌어 씀 → 뺌
+            "- 구어체 · 일상어는 회사 규정에 쓰일 말로 바꾼다. 질문에 없는 내용은 더하지 않는다.\n"
+            "- 이전 질문이 있으면 생략된 대상을 채운다.\n"
+            "- 질의 한 줄만 답한다.\n"
+            f'[이전 질문] {previous if previous else "(없음)"}\n[질문] {question}'
+        )
+        try:
+            result = await llm.chat([{"role": "user", "content": user_content}], max_tokens=60, thinking=False)
+        except Exception as e:
+            print(f'[error]Pipeline._rewrite_query=>{e}')
+            return ""
+        counts["qwen_small"] += 1
+        rewritten = result.text.strip().splitlines()[0] if result.text.strip() else ""
+        return rewritten.strip().strip('"')
 
     #------------------------------------------------------------------
     # J4 "남은 근거를 그대로 주면 짧게 정확히 답할 수 있는가?" — state = 질문 + 근거 제목 · 길이

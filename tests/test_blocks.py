@@ -193,3 +193,12 @@ def test_generate_retries_on_cjk():
     llm = FakeLLM(["休假는 5일 [E1]", "휴가는 5일 [E1]"])
     output = asyncio.run(Generate(llm=llm).run(GenerateInput(question="q", evidence=[make_evidence("E1")])))
     assert output.retried and llm.calls == 2 and output.answer == "휴가는 5일 [E1]"
+
+
+# [bong][2026-12-01] 부분 답은 거절이 아니다 (정답률 개선 2회차 A009)
+def test_is_refusal_only_when_refusal_alone():
+    from arag_generate import is_refusal
+    assert is_refusal("제공된 문서에서 해당 내용을 찾을 수 없습니다.")
+    assert is_refusal("제공된 문서에서 해당 내용을 찾을 수 없습니다. [E1]")
+    assert not is_refusal("침구류 구매 한도는 25만원입니다. [E1]\n제공된 문서에서 숙소 비품의 다른 항목은 찾을 수 없습니다.")
+    assert not is_refusal("휴가는 5일입니다.")

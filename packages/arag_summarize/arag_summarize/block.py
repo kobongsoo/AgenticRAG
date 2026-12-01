@@ -29,16 +29,19 @@ from arag_core.textutil import extract_json, extract_numbers, normalize_for_matc
 __all__ = ["SummarizeConfig", "SummarizeInput", "SummarizeOutput", "Summarize", "NOTE_JSON_SCHEMA"]
 
 BLOCK_VERSION = "0.1.0"
-PROMPT_VERSION = "s1"
+PROMPT_VERSION = "s2"          # [bong][2026-12-01] s1 → s2 : facts 에서 page 를 뺌 (아래 스키마 주석)
 
 # 노트 JSON 모양 (4B 는 vLLM json_schema 로 강제 — A30 측정에서 동작 확인)
+# [bong][2026-12-01] facts.page(정수 칸)를 뺌
+#   => 4B 가 "page": 25 숫자 뒤에서 공백만 이어 쓰다 max_tokens(400)에서 잘림 — 근거 5건 중 2~3건 (report/질문흐름도_예시_20261201.md 4장-1)
+#   => page 를 빼거나 문자열 칸으로 바꾸면 10/10 정상 종료 (요청마다 disable_any_whitespace 는 서버가 무시함)
+#   => 근거에 쪽 번호가 없어도 모델이 지어냈고(25), 뒤 단계에서 쓰지 않음 → 사실의 page 는 근거의 page_from 으로 채움
 NOTE_JSON_SCHEMA:dict = {
     "type": "object",
     "properties": {
         "facts": {"type": "array", "items": {
             "type": "object",
-            "properties": {"claim": {"type": "string"}, "quote": {"type": "string"},
-                           "page": {"type": ["integer", "null"]}},
+            "properties": {"claim": {"type": "string"}, "quote": {"type": "string"}},
             "required": ["claim", "quote"]}},
         "conditions": {"type": "array", "items": {"type": "string"}},
         "numbers": {"type": "array", "items": {"type": "string"}},
@@ -49,7 +52,7 @@ NOTE_JSON_SCHEMA:dict = {
 # 지시문 (설계서 6.4) — 질문 · 근거는 뒤에 붙인다
 INSTRUCTION = (
     "아래 JSON 하나로만 답하라. 근거에 없는 내용은 쓰지 마라.\n"
-    "- facts: 질문과 관련된 사실. claim(한 문장), quote(근거 원문 그대로, 40자 이내), page\n"
+    "- facts: 질문과 관련된 사실. claim(한 문장), quote(근거 원문 그대로, 40자 이내)\n"   # [bong][2026-12-01] page 뺌
     "- conditions: 예외·적용 대상·기간·승인 조건 (원문 표현 유지)\n"
     "- numbers: 금액·일수·비율 등 숫자는 단위까지 원문 그대로\n"
     '- 관련 사실이 없으면 {"facts": []}'
@@ -222,9 +225,8 @@ class Summarize:
             if normalized_quote == "" or normalized_quote not in normalized_source:
                 rejected.append({"claim": claim, "quote": quote, "reason": "quote 가 원문에 없음"})
                 continue
-            page = raw_fact.get("page")
-            if not isinstance(page, int):
-                page = None
+            # [bong][2026-12-01] 쪽 번호는 LLM 에 묻지 않고 근거의 시작 쪽을 씀 (없으면 None)
+            page = item.page_from
             facts.append(Fact(claim=claim, quote=quote, page=page, eids=[item.eid]))
 
         # 숫자 — 원문에 있는 것만

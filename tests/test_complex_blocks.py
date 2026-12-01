@@ -84,6 +84,25 @@ def test_summarize_verifies_quote_and_numbers():
     assert len(note.rejected) == 2
 
 
+# [bong][2026-12-01] 쪽 번호는 LLM 에 묻지 않는다 — 스키마에 page 가 없고, LLM 이 써도 무시하고 근거의 page_from 을 씀
+def test_summarize_page_from_evidence():
+    from arag_summarize import NOTE_JSON_SCHEMA
+    assert "page" not in NOTE_JSON_SCHEMA["properties"]["facts"]["items"]["properties"]
+
+    llm_answer = json.dumps({"facts": [{"claim": "본인 결혼 경조금은 50만원", "quote": "본인 결혼 | 5 | 500,000",
+                                        "page": 25}]}, ensure_ascii=False)       # 지어낸 쪽 번호
+    evidence = make_evidence("E1", TABLE_TEXT)
+    evidence.page_from = 3
+    evidence.page_to = 4
+    output = asyncio.run(Summarize(llm=FakeLLM([llm_answer])).run(SummarizeInput(question="q", evidence=[evidence])))
+    assert output.notes[0].facts[0].page == 3
+
+    no_page_evidence = make_evidence("E2", TABLE_TEXT)                          # 쪽 번호 없는 문서 (docx · hwp …)
+    output = asyncio.run(Summarize(llm=FakeLLM([llm_answer])).run(SummarizeInput(question="q",
+                                                                                evidence=[no_page_evidence])))
+    assert output.notes[0].facts[0].page is None
+
+
 # 요약기가 죽으면 원문 통과 + degraded
 def test_summarize_failure_passthrough():
     output = asyncio.run(Summarize(llm=FakeLLM([], fail=True)).run(SummarizeInput(
@@ -176,3 +195,15 @@ def test_aggregate_conflict_needs_same_item():
     decider = FakeDecider(p_values=[])
     output = asyncio.run(Aggregate(decider=decider, llm=None).run(AggregateInput(question="q", notes=notes)))
     assert output.conflicts == [] and decider.items_seen == []
+
+
+# [bong][2026-12-01] A6 — 계산이 틀린 결론은 g3 에서 틀린 값을 빼고 계산 확인 값으로
+def test_generate_drops_wrong_calc_in_g3():
+    from arag_core import Reasoning
+    from arag_generate import Generate
+    reasoning = Reasoning(conclusions=[{"claim": "월 유류비는 12,320원", "because": ["E1"],
+                                        "calc": "20*2/8*1600*22=12320", "calc_ok": False, "calc_value": 176000.0}])
+    g3_text = Generate._format_reasoning(reasoning, drop_wrong_calc=True)
+    g2_text = Generate._format_reasoning(reasoning, drop_wrong_calc=False)
+    assert "12,320" not in g3_text and "176000" in g3_text
+    assert "12,320" in g2_text

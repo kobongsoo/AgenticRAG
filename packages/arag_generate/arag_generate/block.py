@@ -25,12 +25,13 @@ from arag_core.contracts import Conflict, Contract, Evidence, Fact, Reasoning, T
 from arag_core.errors import PortError
 from arag_core.formatting import format_evidence, format_facts   # [bong][2026-12-01] 공용 서식
 from arag_core.recorder import NOOP_RECORDER
-from arag_core.textutil import has_cjk_ideograph
+from arag_core.textutil import has_cjk_ideograph, is_refusal_text
 
 __all__ = ["GenerateConfig", "GenerateInput", "GenerateOutput", "Generate", "REFUSAL_TEXT", "is_refusal"]
 
 BLOCK_VERSION = "0.1.0"
-PROMPT_VERSION = "g2"           # 프롬프트를 바꾸면 올린다 (실행 기록 versions.prompts) — [bong][2026-12-01] g2: complex 입력
+PROMPT_VERSION = "g3"           # 기본 프롬프트 판 — 바꾸면 올린다 (실행 기록 versions.prompts)
+                                # [bong][2026-12-01] g2: complex 입력 / g3: 정답률 개선 3회차 (아래 SYSTEM_PROMPT_G3)
 
 REFUSAL_TEXT = "제공된 문서에서 해당 내용을 찾을 수 없습니다."
 CITATION_PATTERN = re.compile(r"\[(E\d+(?:\s*,\s*E\d+)*)\]")     # [E1] 또는 [E1, E2]
@@ -57,6 +58,58 @@ COMPLEX_INSTRUCTION = (
     "- [계산 확인]에 맞는 값이 있으면 그 값을 써라."
 )
 
+#==============================================================
+# [bong][2026-12-01] g3 — 정답률 개선 3회차 (Plan/AgenticRAG_정답률개선_설계서 3장 A1 · A2 · A3 · B2)
+# => 손실의 62% 가 "근거를 다 받고도 묻지 않은 것을 덧붙이거나(fp) 필수 조건을 빠뜨림(fn)" 이라
+#    ① 물은 것에 대한 답을 먼저 짧게 ② 필수 조건 · 예외는 빠짐없이 목록 ③ 묻지 않은 것은 쓰지 않기
+#    ④ 근거를 이어 붙이거나 계산해 답할 수 있으면 거절하지 않기 (B006 같은 거절) ⑤ 일부만 확인되면 그 부분만
+#==============================================================
+SYSTEM_PROMPT_G3 = (
+    "너는 회사 문서 기반 질의응답 도우미다. 아래 [근거]만 사용해 [질문]에 한국어로 답하라.\n"
+    "- 먼저 질문이 물은 것에 대한 답을 1~2문장으로 쓴다. 숫자·금액·기간·대상은 근거 표현 그대로 쓴다.\n"
+    "- 그 답에 꼭 붙는 조건·예외·필수 요건(반드시 ~해야 함, ~는 제외 등)이 근거에 있으면 빠짐없이 짧은 목록으로 덧붙인다.\n"
+    "- 질문이 묻지 않은 절차·다른 제도·해석·부연 설명은 쓰지 않는다.\n"
+    "- 근거 여러 곳을 이어 붙이거나 조건을 적용하거나 계산해서 답할 수 있으면 그렇게 답한다.\n"
+    "- 근거로 일부만 확인되면 확인된 부분만 답하고, 확인되지 않은 부분은 쓰지 않는다.\n"
+    "- 근거끼리 내용이 다르면 둘 다 조건과 함께 밝힌다.\n"
+    "- 각 문장 끝에 근거 번호를 [E1]처럼 붙인다.\n"
+    f'- 근거 어디에도 질문의 대상이 없으면 추측하지 말고 정확히 "{REFUSAL_TEXT}" 라고만 답한다.\n'
+    "- 조건 목록을 빼고 3문장 이내."
+)
+COMPLEX_INSTRUCTION_G3 = (
+    "- [추론 결과]와 [통합 근거]는 정리를 돕는 참고다. 질문이 물은 것과 직접 이어진 결론만 쓰고, 중간 계산 과정은 쓰지 않는다.\n"
+    "- 원문 [근거]와 어긋나면 원문을 따른다.\n"
+    "- [계산 확인]에 값이 있으면 그 값을 쓴다."
+)
+
+#==============================================================
+# [bong][2026-12-01] g4 — 정답률 개선 3회차 뒤 (g3 는 짧게 쓰라는 제한 때문에 정답 사실을 빠뜨려 채택 안 함)
+# => g2 그대로 두고 g3 에서 효과가 확인된 것만 더한다
+#    + 근거를 이어 붙이거나 조건을 적용 · 계산해 답할 수 있으면 거절하지 않기 (B2 — B006 · A026)
+#    + 필수 조건 · 예외는 빠짐없이 (A1 의 fn 쪽 절반)
+#    + 일부만 확인되면 확인된 부분은 답하기
+#    (길이 제한 · "묻지 않은 것은 쓰지 않는다" 는 넣지 않음)
+#==============================================================
+SYSTEM_PROMPT_G4 = (
+    "너는 회사 문서 기반 질의응답 도우미다. 아래 [근거]만 사용해 [질문]에 한국어로 답하라.\n"
+    "- 질문과 관련 없는 근거는 무시하라.\n"
+    "- 근거에 있는 숫자·조건·기간·적용 대상을 정확히 옮기고, 문장 끝에 근거 번호를 [E1]처럼 붙여라.\n"
+    "- 답에 붙는 필수 조건·예외·구성 요건(반드시 ~해야 함, ~는 제외 등)이 근거에 있으면 빠뜨리지 마라.\n"
+    "- 근거 여러 곳을 이어 붙이거나 조건을 적용하거나 계산해서 답할 수 있으면 그렇게 답하라.\n"
+    "- 근거로 일부만 확인되면 확인된 부분은 답하라.\n"
+    "- 근거끼리 내용이 다르면 둘 다 조건과 함께 밝혀라.\n"
+    f'- 근거 어디에도 질문의 대상이 없으면 추측하지 말고 정확히 "{REFUSAL_TEXT}" 라고만 답하라.\n'
+    "- 5문장 이내, 필요하면 번호 목록."
+)
+
+# 프롬프트 판 → (지시, complex 덧붙임) — 설정 [generate].prompt 로 고른다 (비교 · 되돌리기용)
+PROMPTS = {
+    "g2": (SYSTEM_PROMPT, COMPLEX_INSTRUCTION),
+    "g3": (SYSTEM_PROMPT_G3, COMPLEX_INSTRUCTION_G3),
+    "g4": (SYSTEM_PROMPT_G4, COMPLEX_INSTRUCTION),      # complex 덧붙임은 g2 와 같게 (A3 의 "중간 계산 쓰지 않기" 도 빼서)
+}
+#==============================================================
+
 
 #----------------------------------------------------------------------
 # 거절 답인지
@@ -64,7 +117,8 @@ COMPLEX_INSTRUCTION = (
 # -out: True/False
 #----------------------------------------------------------------------
 def is_refusal(answer:str)->bool:
-    return "찾을 수 없습니다" in answer
+    # [bong][2026-12-01] 거절 문장만 있을 때만 거절 — 일부만 못 찾았다고 덧붙인 답은 거절이 아님 (arag_core.textutil)
+    return is_refusal_text(answer)
 
 
 #######################################################################################################
@@ -73,6 +127,7 @@ def is_refusal(answer:str)->bool:
 @dataclass
 class GenerateConfig:
     max_tokens:int = 600            # 답 상한 (설계서 9장 [llm.max_tokens] generate)
+    prompt:str = PROMPT_VERSION     # [bong][2026-12-01] 프롬프트 판 'g2' | 'g3'
     thinking:bool = False           # simple 은 thinking 끔 (4.5.1)
     retry_on_cjk:bool = True        # 한자 섞이면 1회 재생성
     history_turns:int = 2           # 이전 대화 몇 턴까지 넣을지
@@ -136,7 +191,7 @@ class Generate:
     #------------------------------------------------------------------
     @staticmethod
     def info()->dict:
-        return {"block": "generate", "version": BLOCK_VERSION, "prompt": PROMPT_VERSION,
+        return {"block": "generate", "version": BLOCK_VERSION, "prompt": PROMPT_VERSION,   # 기본 판 (실제 쓰는 판은 cfg.prompt)
                 "input": "arag.generate_in/0", "output": "arag.generate_out/0",
                 "ports": {"required": ["LLM"], "optional": ["Recorder"]}}
 
@@ -170,7 +225,8 @@ class Generate:
             conflict_lines = [f'- {conflict.note}' for conflict in inp.conflicts]   # 상충 한 줄씩
             parts.append("[상충]\n" + "\n".join(conflict_lines))
         if inp.reasoning is not None and len(inp.reasoning.conclusions) > 0:
-            parts.append(self._format_reasoning(inp.reasoning))
+            # [bong][2026-12-01] g3 부터 A6: 계산이 틀린 결론은 틀린 값을 빼고 넘긴다
+            parts.append(self._format_reasoning(inp.reasoning, drop_wrong_calc=self.cfg.prompt != "g2"))
         #==============================================================
 
         # [bong][2026-12-01] Verify 에서 걸린 문장 — 빼고 다시 쓰라는 지시
@@ -188,14 +244,24 @@ class Generate:
     # -in : reasoning = Reasoning
     # -out: text:str
     #------------------------------------------------------------------
+    # -option : drop_wrong_calc = True 면 계산이 틀린 결론의 글(틀린 값)을 빼고 "계산 확인 값" 으로 바꿔 넣는다
+    #           [bong][2026-12-01] A6 — 틀린 값과 맞는 값이 둘 다 들어가 Generate 가 거절하던 것(A026) 막음
+    #------------------------------------------------------------------
     @staticmethod
-    def _format_reasoning(reasoning:Reasoning)->str:
+    def _format_reasoning(reasoning:Reasoning, drop_wrong_calc:bool=False)->str:
         lines:list = ["[추론 결과]"]
         calc_lines:list = []
         for conclusion in reasoning.conclusions:
             because = ",".join(conclusion.get("because") or [])
-            lines.append(f'- {conclusion.get("claim", "")} [{because}]')
             calc = conclusion.get("calc") or ""
+            is_wrong_calc = conclusion.get("calc_ok") is False
+            #-------------------------------------------------------------------
+            if is_wrong_calc and drop_wrong_calc:
+                expression = calc.split("=")[0].strip()
+                lines.append(f'- 계산 결론: {expression} = {conclusion.get("calc_value"):g} [{because}]')
+            #-------------------------------------------------------------------
+            else:
+                lines.append(f'- {conclusion.get("claim", "")} [{because}]')
             #-------------------------------------------------------------------
             if conclusion.get("calc_ok") is False:
                 calc_lines.append(f'- 식 {calc.split("=")[0].strip()} = {conclusion.get("calc_value"):g} (추론 결과의 값은 틀림)')
@@ -229,14 +295,15 @@ class Generate:
 
         # [bong][2026-12-01] complex 입력이 있으면 지시를 더한다
         is_complex = len(inp.facts) > 0 or inp.reasoning is not None
-        system_prompt = SYSTEM_PROMPT
+        base_prompt, complex_instruction = PROMPTS[self.cfg.prompt]     # [bong][2026-12-01] 설정한 판
+        system_prompt = base_prompt
         if is_complex:
-            system_prompt = SYSTEM_PROMPT + "\n" + COMPLEX_INSTRUCTION
+            system_prompt = base_prompt + "\n" + complex_instruction
         messages = [{"role": "system", "content": system_prompt},
                     {"role": "user", "content": self._make_user_content(inp)}]
 
         with self.recorder.span("generate", stage="generate", kind="stage") as span:
-            output = GenerateOutput()
+            output = GenerateOutput(prompt_version=self.cfg.prompt)     # [bong][2026-12-01] 실제 쓴 판
             try:
                 # 2) 생성 (한자가 섞이면 1회 더)
                 result = await self._chat(messages=messages, output=output)

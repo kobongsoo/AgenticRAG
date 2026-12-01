@@ -294,6 +294,7 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
         "route": result.get("route"), "qtype": result.get("qtype"), "chitchat_p": result.get("chitchat_p"),
         "p_j4": result.get("p_j4"), "route_upgraded": result.get("route_upgraded", False),
         "upgrade_reason": result.get("upgrade_reason"), "verify": result.get("verify"),
+        "refusal_retry": result.get("refusal_retry"),          # [bong][2026-12-01] 4회차
     })
     return row
 

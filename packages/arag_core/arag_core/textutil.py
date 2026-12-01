@@ -6,7 +6,7 @@ import json
 import re
 import unicodedata
 
-__all__ = ["strip_prefix_line", "normalize_for_match", "has_cjk_ideograph", "extract_json", "extract_numbers"]
+__all__ = ["strip_prefix_line", "normalize_for_match", "has_cjk_ideograph", "extract_json", "extract_numbers", "is_refusal_text"]
 
 #----------------------------------------------------------------------
 # 전역 변수들 선언
@@ -107,3 +107,24 @@ def extract_numbers(text:str)->list:
     for match in NUMBER_PATTERN.finditer(text or ""):
         numbers.append(match.group(0).replace(",", ""))
     return numbers
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] 거절 답인지 — 거절 문장 말고 다른 내용이 거의 없을 때만 거절
+# => "…25만원입니다 [E1]. 제공된 문서에서 … 찾을 수 없습니다." 처럼 답한 뒤 일부만 못 찾았다고 덧붙인 것은 거절이 아니다
+#    (정답률 개선 2회차: A009 가 이 경우인데 거절로 세져 거절률 · 거절 재시도가 틀어졌다)
+# -in : answer = 답 글
+# -option : min_other_chars = 거절 문장 · 인용 번호를 뺀 나머지가 이 글자 수보다 적으면 거절 (default=8 — 진짜 거절은 거의 0자)
+# -out: True/False
+#----------------------------------------------------------------------
+REFUSAL_SENTENCE_PATTERN = re.compile(r"[^.!?\n]*찾을 수 없습니다[^.!?\n]*[.!?]?")
+CITATION_MARK_PATTERN = re.compile(r"\[E[^\]]*\]")
+
+
+def is_refusal_text(answer:str, min_other_chars:int=8)->bool:
+    if "찾을 수 없습니다" not in (answer or ""):
+        return False
+    without_refusal = REFUSAL_SENTENCE_PATTERN.sub("", answer)       # 거절 문장 지움
+    without_citations = CITATION_MARK_PATTERN.sub("", without_refusal)  # 인용 번호 지움
+    other_text = re.sub(r"\s", "", without_citations)                 # 공백 지움
+    return len(other_text) < min_other_chars
