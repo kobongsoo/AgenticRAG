@@ -1,0 +1,109 @@
+#----------------------------------------------------------------------
+# 여러 블록 · 색인기가 함께 쓰는 글 도우미 (표준 라이브러리만)
+# - 블록은 arag_core 밖을 import 하지 않으므로(16.5) 공용 글 처리는 여기에 둔다
+#----------------------------------------------------------------------
+import json
+import re
+import unicodedata
+
+__all__ = ["strip_prefix_line", "normalize_for_match", "has_cjk_ideograph", "extract_json", "extract_numbers"]
+
+#----------------------------------------------------------------------
+# 전역 변수들 선언
+#----------------------------------------------------------------------
+# 인용문 비교에 방해되는 기호 · 공백 (MD 표 칸 '|' · 제목 '#' · 목록 '-' 포함)
+MATCH_NOISE_PATTERN = re.compile(r"[\s|#>*`·\-–—_:;,.()\[\]【】「」『』\"'“”‘’]")
+# 한자(중국어) — 답에 섞이면 다시 생성 (DecideRAG [측정] 실패 유형, 설계서 6.7)
+CJK_IDEOGRAPH_PATTERN = re.compile(r"[一-鿿]")
+# [bong][2026-12-01] 숫자 (쉼표 · 소수점 포함) — '500,000' · '1.5' · '30'
+NUMBER_PATTERN = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+#----------------------------------------------------------------------
+# 청크 글 맨 앞의 접두 줄 '[문서 > 절]' 떼기 => 부모 절을 이을 때 맨 앞 한 줄만 남기려고 (4.2.4)
+# -in : text = '[인사규정 > 제9조]\n③ …'
+# -out: 접두 줄을 뗀 글 = '③ …'  (접두 줄이 없으면 그대로)
+#----------------------------------------------------------------------
+def strip_prefix_line(text:str)->str:
+    first_line, separator, rest = text.partition("\n")
+    is_prefix_line = first_line.startswith("[") and first_line.endswith("]")
+    if is_prefix_line and separator:
+        return rest.lstrip("\n")
+    return text
+
+
+#----------------------------------------------------------------------
+# 비교용 글 정리 => 공백 · MD 기호 · 문장부호를 지워 인용문이 근거 안에 있는지 비교할 수 있게
+# -in : text = '| 경 사 | 본인 결혼 | 5 |'
+# -out: '경사본인결혼5'
+#----------------------------------------------------------------------
+def normalize_for_match(text:str)->str:
+    nfc_text = unicodedata.normalize("NFC", text)
+    return MATCH_NOISE_PATTERN.sub("", nfc_text)
+
+
+#----------------------------------------------------------------------
+# 한자가 들어 있는지
+# -in : text = '경조휴가는 5日'
+# -out: True/False
+#----------------------------------------------------------------------
+def has_cjk_ideograph(text:str)->bool:
+    return CJK_IDEOGRAPH_PATTERN.search(text) is not None
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] LLM 답에서 JSON 객체 하나 꺼내기
+# => 27B(MTP 켬)는 JSON 형식 강제를 못 쓰므로(4.5.1) 프롬프트로 요구하고 여기서 꺼낸다
+#    ```json … ``` 울타리 · 앞뒤 설명 글이 있어도 첫 { 부터 짝이 맞는 } 까지를 읽는다
+# -in : text = '결과:\n```json\n{"a": 1}\n```'
+# -out: obj:dict 또는 None (못 꺼냄)
+#----------------------------------------------------------------------
+def extract_json(text:str):
+    if not text:
+        return None
+    start = text.find("{")
+    while start >= 0:
+        depth = 0
+        in_string = False
+        escaped = False
+        for position in range(start, len(text)):
+            char = text[position]
+            #-------------------------------------------------------------------
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            #-------------------------------------------------------------------
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start:position + 1]
+                    try:
+                        obj = json.loads(candidate)
+                        if isinstance(obj, dict):
+                            return obj
+                    except json.JSONDecodeError:
+                        pass
+                    break
+        start = text.find("{", start + 1)       # 이 { 로는 안 되면 다음 { 부터
+    return None
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] 글 속 숫자 목록 (쉼표 뺀 모양)
+# -in : text = '경조금 500,000원, 휴가 5일'
+# -out: ['500000', '5']
+#----------------------------------------------------------------------
+def extract_numbers(text:str)->list:
+    numbers:list = []
+    for match in NUMBER_PATTERN.finditer(text or ""):
+        numbers.append(match.group(0).replace(",", ""))
+    return numbers

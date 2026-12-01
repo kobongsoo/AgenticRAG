@@ -1,0 +1,195 @@
+#----------------------------------------------------------------------
+# 블록 단위 시험 (설계서 16.7) — 가짜 포트로 블록만 돌린다 (모델 서버 · DB 없이)
+# - Retrieve : 후보 합치기 · 리랭커 순서 · body_hash 중복 합치기 · 리랭커 실패 시 degraded
+# - Analyze  : J2 버리기 · J3 감점 · 부모 절 넓히기 · 같은 절 한 번 · Jev 실패 시 degraded
+# - Generate : 근거 없으면 LLM 없이 거절 · 없는 인용 번호 지움 · 한자 섞이면 1회 재생성
+#----------------------------------------------------------------------
+import asyncio
+
+from arag_analyze import Analyze, AnalyzeConfig, AnalyzeInput
+from arag_core import ChunkRef, Decision, Evidence, LLMResult, PortError
+from arag_generate import REFUSAL_TEXT, Generate, GenerateInput
+from arag_retrieve import Retrieve, RetrieveConfig, RetrieveInput
+
+
+#----------------------------------------------------------------------
+# 시험용 청크 만들기
+#----------------------------------------------------------------------
+def make_chunk(no:int, section_id=1, body_hash:str="", tokens:int=100, doc_id:str="d_a")->ChunkRef:
+    return ChunkRef(chunk_id=f'{doc_id}:{no}', doc_id=doc_id, doc_title="규정", no=no, section_id=section_id,
+                    path=["제1조"], tokens=tokens, hash=f'h{no}', body_hash=body_hash or f'b{no}',
+                    text=f'[규정 > 제1조]\n본문{no}')
+
+
+#######################################################################################################
+# 가짜 포트들
+#######################################################################################################
+class FakeEmbedder:
+    model_name = "fake"
+    dim = 2
+
+    async def embed(self, texts):
+        return [[1.0, 0.0] for _ in texts]
+
+
+class FakeSearch:
+    def __init__(self, hits):
+        self.hits = hits
+
+    async def search(self, query_text, query_vector, groups, *, doc_ids=None, limit=30, mode=None):
+        return [hit.model_copy() for hit in self.hits[:limit]]
+
+
+class FakeReranker:
+    model_name = "fake"
+
+    def __init__(self, fail:bool=False):
+        self.fail = fail
+
+    async def rerank(self, query, texts):
+        if self.fail:
+            raise PortError("rerank", "down")
+        # 글 끝 번호가 클수록 높은 점수 → 순서가 뒤집힌다
+        return [float(text[-1]) for text in texts]
+
+
+class FakeDecider:
+    model_name = "fake"
+
+    def __init__(self, p_by_text:dict, j3:float=0.9, fail:bool=False):
+        self.p_by_text = p_by_text      # 청크 글 끝 번호 → J2 확률
+        self.j3 = j3
+        self.fail = fail
+        self.calls = 0
+
+    async def yesno_many(self, items):
+        if self.fail:
+            raise PortError("jev", "down")
+        self.calls += 1
+        decisions = []
+        for state, question in items:
+            if "같은 대상" in question:
+                decisions.append(Decision(p_true=self.j3))
+            else:
+                decisions.append(Decision(p_true=self.p_by_text[state[-1]]))
+        return decisions
+
+
+class FakeChunkStore:
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+    async def section_chunks(self, doc_id, section_id):
+        return [chunk for chunk in self.chunks if chunk.section_id == section_id]
+
+    async def neighbor_chunks(self, doc_id, no, before, after):
+        return [chunk for chunk in self.chunks if no - before <= chunk.no <= no + after]
+
+
+class FakeLLM:
+    model_name = "fake"
+
+    def __init__(self, texts):
+        self.texts = list(texts)        # 차례로 돌려줄 답
+        self.calls = 0
+
+    async def chat(self, messages, *, max_tokens, json_schema=None, thinking=False):
+        self.calls += 1
+        return LLMResult(text=self.texts.pop(0), tokens_in=10, tokens_out=5)
+
+
+#======================================================================
+# Retrieve
+#======================================================================
+
+# 리랭커가 순서를 정하고, 같은 본문은 하나만 남는다
+def test_retrieve_rerank_and_dedupe():
+    hits = [make_chunk(1), make_chunk(2, body_hash="same"), make_chunk(3, body_hash="same")]
+    block = Retrieve(embedder=FakeEmbedder(), search=FakeSearch(hits), reranker=FakeReranker(),
+                     cfg=RetrieveConfig(top_k=10))
+    output = asyncio.run(block.run(RetrieveInput(queries=["q"])))
+    assert output.status == "ok"
+    assert [hit.chunk_id for hit in output.hits] == ["d_a:3", "d_a:1"]     # 3(점수 3) → 2 는 3과 같은 본문 → 1
+    assert output.duplicates == [{"chunk_id": "d_a:2", "same_as": "d_a:3"}]
+    assert output.hits[0].rank == 1
+
+
+# 리랭커가 죽으면 검색 순서로, degraded 표시
+def test_retrieve_rerank_failure_degrades():
+    hits = [make_chunk(1), make_chunk(2)]
+    block = Retrieve(embedder=FakeEmbedder(), search=FakeSearch(hits), reranker=FakeReranker(fail=True))
+    output = asyncio.run(block.run(RetrieveInput(queries=["q"])))
+    assert output.status == "degraded" and output.degraded == ["rerank"]
+    assert [hit.chunk_id for hit in output.hits] == ["d_a:1", "d_a:2"]
+
+
+#======================================================================
+# Analyze
+#======================================================================
+
+# J2 낮은 청크는 버리고, 남은 것을 절로 넓히되 같은 절은 한 번만
+def test_analyze_drop_and_expand():
+    section_chunks = [make_chunk(1), make_chunk(2), make_chunk(3)]
+    other = make_chunk(9, section_id=2)
+    hits = [section_chunks[1], other, section_chunks[0]]
+    decider = FakeDecider(p_by_text={"2": 0.9, "9": 0.1, "1": 0.6})
+    block = Analyze(decider=decider, chunks=FakeChunkStore(section_chunks + [other]),
+                    cfg=AnalyzeConfig(parent_max_tokens=1000))
+    output = asyncio.run(block.run(AnalyzeInput(question="q", hits=hits)))
+
+    kept = {row["chunk_id"]: row["keep"] for row in output.judged}
+    assert kept == {"d_a:2": True, "d_a:9": False, "d_a:1": True}
+    assert len(output.evidence) == 1                                    # 청크 1 · 2 는 같은 절 → 근거 하나
+    assert output.evidence[0].chunk_ids == ["d_a:1", "d_a:2", "d_a:3"]
+    assert output.evidence[0].text.count("[규정 > 제1조]") == 1          # 접두 줄 한 번
+    assert output.evidence_tokens == 300
+    assert decider.calls == 2                                           # J2 묶음 1번 + J3 묶음 1번
+
+
+# J3 이 낮으면 rel 이 반으로
+def test_analyze_target_penalty():
+    hits = [make_chunk(1, section_id=None)]
+    block = Analyze(decider=FakeDecider(p_by_text={"1": 0.8}, j3=0.1), chunks=None)
+    output = asyncio.run(block.run(AnalyzeInput(question="q", hits=hits)))
+    assert abs(output.judged[0]["rel"] - 0.4) < 1e-9
+    assert output.evidence[0].chunk_ids == ["d_a:1"]                    # ChunkStore 없으면 청크 그대로
+
+
+# Jev 가 죽으면 판단 없이 검색 순서로
+def test_analyze_decider_failure_degrades():
+    hits = [make_chunk(1, section_id=None), make_chunk(2, section_id=None)]
+    block = Analyze(decider=FakeDecider(p_by_text={}, fail=True), chunks=None, cfg=AnalyzeConfig(max_evidence=3))
+    output = asyncio.run(block.run(AnalyzeInput(question="q", hits=hits)))
+    assert output.status == "degraded" and output.degraded == ["jev"]
+    assert [item.chunk_ids[0] for item in output.evidence] == ["d_a:1", "d_a:2"]
+
+
+#======================================================================
+# Generate
+#======================================================================
+
+def make_evidence(eid:str)->Evidence:
+    return Evidence(eid=eid, doc_id="d_a", doc_title="규정", chunk_ids=["d_a:1"], text="본문")
+
+
+# 근거가 없으면 LLM 을 부르지 않고 거절
+def test_generate_no_evidence_refuses_without_llm():
+    llm = FakeLLM([])
+    output = asyncio.run(Generate(llm=llm).run(GenerateInput(question="q", evidence=[])))
+    assert output.answer == REFUSAL_TEXT and output.refused and llm.calls == 0
+
+
+# 없는 인용 번호는 지우고, 있는 것만 citations 로
+def test_generate_cleans_citations():
+    llm = FakeLLM(["휴가는 5일이다 [E1][E7]. 경조금은 50만원이다 [E1, E9]."])
+    output = asyncio.run(Generate(llm=llm).run(GenerateInput(question="q", evidence=[make_evidence("E1")])))
+    assert output.answer == "휴가는 5일이다 [E1]. 경조금은 50만원이다 [E1]."
+    assert output.removed_citations == ["E7", "E9"]
+    assert [citation["eid"] for citation in output.citations] == ["E1"]
+
+
+# 한자가 섞이면 한 번 다시 생성
+def test_generate_retries_on_cjk():
+    llm = FakeLLM(["休假는 5일 [E1]", "휴가는 5일 [E1]"])
+    output = asyncio.run(Generate(llm=llm).run(GenerateInput(question="q", evidence=[make_evidence("E1")])))
+    assert output.retried and llm.calls == 2 and output.answer == "휴가는 5일 [E1]"

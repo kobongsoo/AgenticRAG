@@ -1,0 +1,18 @@
+#----------------------------------------------------------------------
+# arag_aggregate — Aggregate 블록 (설계서 6.5) — 사실 합치기 · 주제 묶기(4B) · 상충 판정(Jev J5)
+# - 설치 : uv pip install -e packages/arag_aggregate
+# - 의존 : arag_core 만
+#----------------------------------------------------------------------
+[project]
+name = "arag_aggregate"
+version = "0.1.0"
+description = "AgenticRAG aggregate 블록"
+requires-python = ">=3.11"
+dependencies = ["arag_core"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_aggregate"]

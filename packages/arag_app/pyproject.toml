@@ -1,0 +1,23 @@
+#----------------------------------------------------------------------
+# arag_app — 조립기 · 설정 읽기 · CLI (설계서 16.5)
+# - 설치 : uv pip install -e packages/arag_app
+# - 실행 : python -m arag_app index          (증분 색인)
+#          python -m arag_app status         (색인 현황)
+#          python -m arag_app obs replay-spool
+#----------------------------------------------------------------------
+[project]
+name = "arag_app"
+version = "0.1.0"
+description = "AgenticRAG 조립기 · CLI"
+requires-python = ">=3.11"
+dependencies = ["arag_core", "arag_adapters", "arag_parse"]
+
+[project.scripts]
+agentic-rag = "arag_app.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_app"]

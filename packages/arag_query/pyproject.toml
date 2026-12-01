@@ -1,0 +1,18 @@
+#----------------------------------------------------------------------
+# arag_query — QueryAnalyze 블록 (설계서 6.1) — J0 잡담 판정 · J1 질문 유형 · 검색 질의
+# - 설치 : uv pip install -e packages/arag_query
+# - 의존 : arag_core 만
+#----------------------------------------------------------------------
+[project]
+name = "arag_query"
+version = "0.1.0"
+description = "AgenticRAG query 블록"
+requires-python = ">=3.11"
+dependencies = ["arag_core"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_query"]

@@ -1,0 +1,173 @@
+#----------------------------------------------------------------------
+# AgenticRAG 계약(contracts) — 블록 사이 · 포트 사이에 오가는 JSON 모양 (설계서 16.3)
+# - pydantic v2 모델 → JSON 으로 직렬화되므로 다른 언어 · HTTP 로도 그대로 주고받을 수 있다.
+# - 모든 계약은 schema 필드에 "이름/판" 을 단다. 1~3단계 동안은 /0 판(바뀔 수 있음) — 4단계 끝에 /1 로 고정(16.8).
+# - 필드를 더하는 것은 같은 판, 빼거나 뜻을 바꾸면 판을 올린다.
+# - 설치 : pip install pydantic
+#----------------------------------------------------------------------
+
+#--------------------------------------------------------------------------------
+# 호출 예시
+# from arag_core.contracts import ChunkRef, Evidence
+# hit = ChunkRef(chunk_id="d_3f2a:12", doc_id="d_3f2a", text="…", hash="ea50b4…")
+# hit.model_dump(by_alias=True)   # => {"schema":"arag.chunk_ref/0", "chunk_id":…}
+#--------------------------------------------------------------------------------
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field   # pip install pydantic
+
+
+#######################################################################################################
+# 공통 바탕 — 모르는 키는 거절, schema 는 별칭으로 주고받음
+#######################################################################################################
+class Contract(BaseModel):
+    # extra="forbid" : 모르는 필드가 오면 오류 (오타를 바로 잡기 위해 — 설계서 16.4 "모르는 키는 거절")
+    # populate_by_name : 파이썬에서는 schema_ 로, JSON 에서는 schema 로 둘 다 받게
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+#######################################################################################################
+# 검색 결과 청크 하나 (Retrieve 블록의 출력 hits[])
+#######################################################################################################
+class ChunkRef(Contract):
+    schema_: Literal["arag.chunk_ref/0"] = Field("arag.chunk_ref/0", alias="schema")
+    chunk_id: str                           # "d_3f2a…:12" = 문서 id : 청크 번호
+    doc_id: str                             # "d_3f2a…"
+    doc_title: str = ""                     # 문서 제목 (파일 이름에서 확장자 뺀 것)
+    no: int = 0                             # 문서 안 청크 순번 (0부터)
+    section_id: int | None = None           # 같은 절 = 같은 값 (부모 넓히기용). 평문 폴백(hwp 등)은 None
+    path: list[str] = []                    # 절 경로 ["제2장 복무", "제9조 안전사고 예방조치"]
+    page_from: int | None = None            # 시작 쪽 (PDF 만, 1부터)
+    page_to: int | None = None              # 끝 쪽
+    tokens: int = 0                         # 청크 토큰 수 (BGE-m3-ko 토크나이저)
+    hash: str = ""                          # 청크 글 지문 — 재색인해도 같은 글인지 알 수 있다
+    body_hash: str = ""                     # 접두 줄을 뺀 본문 지문 — 중복 합치기 키
+    text: str = ""                          # 청크 글 (MD, 접두 [문서 > 절] 포함)
+    text_format: Literal["md", "text"] = "md"
+    score: float | None = None              # 검색 · 리랭커 점수 (클수록 관련)
+    rank: int | None = None                 # 최종 순위 (1부터)
+
+
+#######################################################################################################
+# 근거 하나 (Analyze 블록이 부모 절로 넓힌 결과, 설계서 16.3 예시와 같은 필드)
+#######################################################################################################
+class Evidence(Contract):
+    schema_: Literal["arag.evidence/0"] = Field("arag.evidence/0", alias="schema")
+    eid: str                                # "E1" — 답변 인용 번호와 이어진다
+    doc_id: str
+    doc_title: str = ""
+    section_id: int | None = None
+    path: list[str] = []
+    page_from: int | None = None
+    page_to: int | None = None
+    chunk_ids: list[str] = []               # 이 근거를 이루는 청크 id (no 순서)
+    text: str = ""
+    text_format: Literal["md", "text"] = "md"
+    rel: float | None = None                # 관련도 (Jev J2 확률 등)
+    tokens: int = 0                         # [bong][2026-12-01] 근거 토큰 수 (청크 토큰 합) — Summarize 원문 통과 · 토큰 상한용
+    round: int = 0                          # [bong][2026-12-01] 몇 번째 검색 라운드에서 나왔는지 (0부터)
+
+
+#######################################################################################################
+# LLM 응답 하나 (LLM 포트의 출력)
+#######################################################################################################
+class LLMResult(Contract):
+    schema_: Literal["arag.llm_result/0"] = Field("arag.llm_result/0", alias="schema")
+    text: str = ""                          # 답 글 (thinking 글은 빠진 것)
+    thinking: str = ""                      # thinking 글 (켰을 때만)
+    finish_reason: str = ""                 # "stop" | "length" …
+    tokens_in: int = 0                      # 입력 토큰
+    tokens_out: int = 0                     # 출력 토큰
+    cached_tokens: int = 0                  # 접두 캐시로 처리된 입력 토큰
+    service_ms: float = 0.0                 # 요청 ~ 응답 시간
+    raw_timings: dict = {}                  # 서버가 알려 준 timings 그대로 (MLX · vLLM)
+
+
+#######################################################################################################
+# 판단 하나 (Decider 포트의 출력) — yes/no 면 p_true, 다중선택이면 options 별 확률
+#######################################################################################################
+class Decision(Contract):
+    schema_: Literal["arag.decision/0"] = Field("arag.decision/0", alias="schema")
+    p_true: float | None = None             # yes 확률 (yes/no 판단)
+    probs: dict[str, float] = {}            # 선택지 → 확률 (다중선택 판단)
+    service_ms: float = 0.0                 # 서버 계산 시간
+
+
+#######################################################################################################
+# 색인 결과 — 문서 하나 (indexer 출력, 기록 index_events 와 같은 모양)
+#######################################################################################################
+class IndexDocResult(Contract):
+    schema_: Literal["arag.index_doc/0"] = Field("arag.index_doc/0", alias="schema")
+    doc_id: str
+    path: str                               # 색인 루트 기준 상대경로 "dataset/doc/03.경조사지원규정_12.01.01.doc"
+    status: Literal["ok", "failed", "partial", "skipped", "removed"] = "ok"
+    format: str = ""                        # "pdf" | "docx" | "legacy" …
+    pages: int | None = None
+    ocr_pages: int = 0                      # OCR 로 읽은 쪽 수
+    blocks: int = 0
+    chunks: int = 0
+    sections: int = 0
+    embed_new: int = 0                      # 새로 임베딩한 청크 수
+    embed_cache_hits: int = 0               # 캐시에서 가져온 청크 수
+    sdp_rc: int = 0                         # 파서 반환 코드 (0=성공)
+    error: str | None = None
+    timings_ms: dict[str, float] = {}       # {"parse":…, "embed":…, "write":…}
+
+
+#######################################################################################################
+# [bong][2026-12-01] 3단계 complex 경로 계약 — Summarize · Aggregate · Reason (설계서 6.4 ~ 6.6)
+#######################################################################################################
+
+#----------------------------------------------------------------------
+# 사실 하나 (근거 노트 안)
+#----------------------------------------------------------------------
+class Fact(Contract):
+    schema_: Literal["arag.fact/0"] = Field("arag.fact/0", alias="schema")
+    fid: str = ""                           # "F1" — Aggregate 가 붙인다
+    claim: str                              # 사실 한 문장
+    quote: str = ""                         # 근거 원문 그대로 (검증됨)
+    page: int | None = None
+    eids: list[str] = []                    # 출처 근거 번호 (합쳐지면 여러 개)
+
+
+#----------------------------------------------------------------------
+# 근거 노트 하나 (Summarize 출력) — 근거(Evidence) 하나에 하나
+#----------------------------------------------------------------------
+class Note(Contract):
+    schema_: Literal["arag.note/0"] = Field("arag.note/0", alias="schema")
+    eid: str                                # 출처 근거
+    facts: list[Fact] = []                  # 검증을 통과한 사실
+    conditions: list[str] = []              # 예외 · 적용 대상 · 기간 (원문 표현)
+    numbers: list[str] = []                 # 원문에 있는 숫자만
+    passthrough: bool = False               # True 면 요약 없이 원문 근거를 그대로 쓴다 (짧고 확실한 절 · 요약기 장애)
+    rejected: list[dict] = []               # 검증에서 버린 사실 [{"claim","quote","reason"}]
+
+
+#----------------------------------------------------------------------
+# 주제 하나 · 상충 하나 (Aggregate 출력)
+#----------------------------------------------------------------------
+class Topic(Contract):
+    schema_: Literal["arag.topic/0"] = Field("arag.topic/0", alias="schema")
+    name: str
+    fact_ids: list[str] = []                # ["F1", "F4"]
+
+
+class Conflict(Contract):
+    schema_: Literal["arag.conflict/0"] = Field("arag.conflict/0", alias="schema")
+    topic: str
+    a: str                                  # fact id
+    b: str
+    p: float                                # J5 확률
+    note: str = ""
+
+
+#----------------------------------------------------------------------
+# 추론 결과 (Reason 출력)
+#----------------------------------------------------------------------
+class Reasoning(Contract):
+    schema_: Literal["arag.reasoning/0"] = Field("arag.reasoning/0", alias="schema")
+    answerable: bool | None = None          # LLM 판단 (부르지 않았으면 None)
+    conclusions: list[dict] = []            # [{"claim","because":[eid],"calc","calc_ok","calc_value"}]
+    missing: list[str] = []                 # 근거에서 확인되지 않은 항목 (J7 로 거른 뒤)
+    plan: str = ""                          # 답변 구성 방향
+    conflict_policy: str = ""

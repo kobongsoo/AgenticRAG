@@ -1,0 +1,18 @@
+#----------------------------------------------------------------------
+# arag_verify — Verify 블록 (설계서 6.8) — 답변 문장마다 J9 근거 뒷받침 판정
+# - 설치 : uv pip install -e packages/arag_verify
+# - 의존 : arag_core 만
+#----------------------------------------------------------------------
+[project]
+name = "arag_verify"
+version = "0.1.0"
+description = "AgenticRAG verify 블록"
+requires-python = ">=3.11"
+dependencies = ["arag_core"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_verify"]

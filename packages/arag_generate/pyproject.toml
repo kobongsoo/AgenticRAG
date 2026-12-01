@@ -1,0 +1,19 @@
+#----------------------------------------------------------------------
+# arag_generate — Generate 블록 (설계서 6.7 · 16.3)
+# - 근거 → 27B 답변 → 인용 번호 후처리 · 한자 섞이면 1회 재생성
+# - 설치 : uv pip install -e packages/arag_generate
+# - 의존 : arag_core 만
+#----------------------------------------------------------------------
+[project]
+name = "arag_generate"
+version = "0.1.0"
+description = "AgenticRAG Generate 블록"
+requires-python = ">=3.11"
+dependencies = ["arag_core"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_generate"]

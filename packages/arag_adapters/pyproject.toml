@@ -1,0 +1,19 @@
+#----------------------------------------------------------------------
+# arag_adapters — arag_core 포트의 실제 구현 (설계서 16.5)
+# - BgeEmbedder(A30 vLLM 임베딩) · MongoIndexStore · MongoRecorder(15장 실행 기록) …
+# - 설치 : uv pip install -e packages/arag_adapters
+# - 바깥 라이브러리(httpx · pymongo)는 이 패키지만 안다.
+#----------------------------------------------------------------------
+[project]
+name = "arag_adapters"
+version = "0.1.0"
+description = "AgenticRAG 포트 구현 (모델 서버 · MongoDB · 기록)"
+requires-python = ">=3.11"
+dependencies = ["arag_core", "httpx>=0.27", "pymongo>=4.13"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_adapters"]

@@ -1,0 +1,19 @@
+#----------------------------------------------------------------------
+# arag_retrieve — Retrieve 블록 (설계서 6.2 · 16.3)
+# - 질의 임베딩 → 혼합 검색 → 리랭커 → body_hash 중복 합치기
+# - 설치 : uv pip install -e packages/arag_retrieve
+# - 의존 : arag_core 만
+#----------------------------------------------------------------------
+[project]
+name = "arag_retrieve"
+version = "0.1.0"
+description = "AgenticRAG Retrieve 블록"
+requires-python = ">=3.11"
+dependencies = ["arag_core"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_retrieve"]

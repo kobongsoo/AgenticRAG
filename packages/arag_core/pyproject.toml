@@ -1,0 +1,18 @@
+#----------------------------------------------------------------------
+# arag_core — AgenticRAG 블록들이 함께 쓰는 계약(contracts) · 포트(ports) · 오류 · NoopRecorder
+# - 설치 : uv pip install -e packages/arag_core
+# - 의존 : pydantic 만 (설계서 16.5 — 블록은 이 패키지 하나에만 의존한다)
+#----------------------------------------------------------------------
+[project]
+name = "arag_core"
+version = "0.1.0"
+description = "AgenticRAG 공통 계약 · 포트"
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.9"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_core"]

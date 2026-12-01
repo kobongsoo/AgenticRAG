@@ -1,0 +1,18 @@
+#----------------------------------------------------------------------
+# arag_replan — Replan 블록 (설계서 6.6-3) — 빠진 항목 → 하위 질의, J8 문서 좁히기
+# - 설치 : uv pip install -e packages/arag_replan
+# - 의존 : arag_core 만
+#----------------------------------------------------------------------
+[project]
+name = "arag_replan"
+version = "0.1.0"
+description = "AgenticRAG replan 블록"
+requires-python = ">=3.11"
+dependencies = ["arag_core"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_replan"]

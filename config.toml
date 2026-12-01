@@ -1,0 +1,171 @@
+#----------------------------------------------------------------------
+# AgenticRAG 설정 (설계서 9장) — arag_app 이 읽는다
+# - 상대경로는 이 파일이 있는 폴더(AgenticRAG) 기준
+# - "env:이름" 은 환경변수 값으로 바꾼다 (비밀값은 여기 쓰지 않는다)
+# - 이 컴퓨터에서만 바꿀 값은 config.local.toml 에 같은 모양으로 쓴다 (git 제외, 이 파일 위에 덮어씀)
+# - 1단계(색인)에 필요한 절만 채웠다. 나머지 절은 2단계부터 더한다.
+#----------------------------------------------------------------------
+
+[parser]
+lib_path    = "../Struct-DocParse-OCR-rust/target/release/libstruct_docparse.dylib"  # macOS: .dylib, Linux: .so, Windows: .dll
+binding_dir = "../Struct-DocParse-OCR-rust/bindings/python"                         # struct_docparse.py (ctypes 바인딩)
+min_version = "0.5.0"          # MD 청크(chunk.format) 가 0.5.0 부터
+ocr_mode    = "inline"
+
+[parser.chunk]                 # 설계서 4.1 SDP_OPEN.chunk
+tokenizer = "models/bge-m3-ko/tokenizer.json"   # 임베딩 모델의 토크나이저로 토큰 수를 잰다
+unit = "tokens"
+mode = "structured"
+tokens = 256                   # 청크 크기 (검색은 작은 청크, LLM 에는 부모 절 — 4.2.4)
+overlap = 32                   # 긴 줄을 자를 때 겹침
+min_tokens = 16
+table_whole = 384              # 이보다 작은 표는 통째로
+hard_max = 1024                # 넘으면 다시 자르는 절대 상한
+prefix = true                  # 청크 맨 앞에 '[문서 > 절]' 한 줄
+prefix_max_chars = 80
+heading_level_by_number = true
+demote_sentence_headings = true
+short = "merge"                # 너무 짧은 청크는 앞뒤에 붙이기
+sentence_endings = "ko"
+format = "md"                  # 청크 text 를 마크다운으로 (4.1 "청크 출력 형식")
+
+[index]                        # 색인 (4.2) — 평가 색인 = 평가 문서 18 + 방해 문서 9 (11.1)
+roots = ["dataset/doc", "dataset/doc1"]
+card_chars = 300               # 문서 요약 카드 글자 수
+prune = true                   # 폴더에서 사라진 문서를 색인에서 지움
+default_groups = ["all"]       # ACL 규칙에 안 걸리는 문서의 그룹
+
+[index.acl]                    # 폴더(앞부분) → 볼 수 있는 그룹 (가장 길게 맞는 규칙)
+"dataset/doc"  = ["all"]
+"dataset/doc1" = ["all"]
+
+[embed]                        # 4.2.2 — A30 vLLM
+url = "http://10.10.4.10:18002/v1/embeddings"
+model = "bge-m3-ko"
+dim = 1024
+batch = 32
+timeout_sec = 120
+
+[mongo]
+uri = "mongodb://127.0.0.1:27017/?directConnection=true"   # 운영은 "env:MONGO_URI"
+db  = "agentic_rag"
+vector_index = "chunks_vec"
+text_index   = "chunks_text"
+text_analyzer = "lucene.korean"
+
+[obs]                          # 15장
+uri = ""                       # 비우면 [mongo].uri
+db = "agentic_rag_obs"
+level = "summary"              # off | summary | full
+retention_days = 180
+metrics_retention_days = 400
+flush_sec = 1
+flush_batch = 200
+queue_max = 10000
+spool_dir = "logs"             # MongoDB 장애 시 obs-YYYYMMDD.jsonl
+
+#======================================================================
+# [bong][2026-12-01] 2단계 — 질문 답하기 (simple 경로: Retrieve → Analyze → Generate)
+#======================================================================
+[retrieve]                     # 6.2 · 4.3.4
+mode = "hybrid"                # hybrid | vector | text
+weights = { vec = 1.0, txt = 1.0 }   # RRF 가중치 (혼합)
+num_candidates = 300           # $vectorSearch 탐색 폭
+branch_limit = 30              # 혼합 때 갈래마다 후보 수
+candidates = 30                # 리랭커에 넣을 후보 수
+rerank_top = 10                # 리랭커 뒤 남길 수
+use_rerank = true
+history_queries = 2            # 검색 질의에 붙일 이전 사용자 질문 수 (6.1)
+
+[rerank]                       # 4.2.3 — A30 vLLM
+url = "http://10.10.4.10:18003/v1/rerank"
+model = "bge-reranker-v2-m3-ko"
+
+[jev]                          # 4.4 — A30 jev_server
+url = "http://10.10.4.10:18012"
+model = "jev-v4-q4_k_m"
+timeout_sec = 30
+[jev.thresholds]               # [bong][2026-12-01] 3단계 — 9장 [제안] 값 그대로 (11장 보정 전)
+chitchat = 0.8                 # J0 이상이면 잡담 → direct (평가 질문 최대 0.558, 인사말 0.88~0.95 — 4단계 측정)
+simple = 0.6                   # J4 이상이면 simple 후보
+verify = 0.4                   # J9 미만이면 뒷받침 안 됨
+conflict = 0.6                 # J5 이상이면 상충
+sufficient = 0.5               # J6 이상이면 충분
+missing = 0.5                  # J7 미만이면 진짜 빠짐
+route_second = 0.05            # J8 2위 문서도 넣는 확률
+
+[analyze]                      # 6.3 — 문턱값은 [제안], 11장 보정 전
+drop = 0.2                     # J2 미만 버림
+min_keep = 0
+target_check = true            # J3
+target_min = 0.5
+target_top = 5
+target = 0.3                   # J3 미만 감점
+max_evidence = 4               # [bong][2026-12-01] 3 → 4 : 보정용 30% 로 고름 (정답 근거 포함 0.889 → 0.926, doc/기본선_2단계_20261201.md)
+parent_max_tokens = 1200
+total_max_tokens = 3000        # [bong][2026-12-01] 2000 → 3000 : 근거 4개가 들어가게 (6.7 complex 상한과 같음)
+
+[llm]                          # 4.5 — Mac mlx_vlm.server (~/mlx/start-server-qwen38.sh)
+url = "http://127.0.0.1:8080/v1/chat/completions"
+model = "mlx-community/Qwen3.8-27B-4bit"            # + MTP 보조 모델 (서버 쪽 --draft-model)
+concurrency = 2
+temperature = 0
+json_schema = false            # MTP 켠 서버는 response_format 을 못 받는다 (4.5.1)
+timeout_sec = 300
+
+[generate]                     # 6.7
+max_tokens = 600
+history_turns = 2
+
+[eval]
+evalset_v2 = "dataset/eval/evalset_v2.jsonl"
+evalset_mismatch = "dataset/eval/evalset_mismatch.jsonl"
+runs_dir = "eval/runs"         # 결과 (평가셋 질문 · 답이 들어 있어 git 제외)
+doc_prefix = "dataset/"        # 평가셋 doc_paths 앞에 붙여 색인 path 와 맞춤
+distractor_prefix = "dataset/doc1/"   # 방해 문서 폴더
+
+#======================================================================
+# [bong][2026-12-01] 3단계 — complex 경로 (Summarize · Aggregate · Reason · 되돌이)
+#======================================================================
+[llm_small]                    # 4.6 — A30 vLLM Qwen3.5-4B W4A16 (Summarize · Aggregate)
+url = "http://10.10.4.10:18011/v1/chat/completions"
+model = "qwen3.5-4b-w4a16"
+concurrency = 8
+temperature = 0
+json_schema = true             # vLLM 은 response_format json_schema 를 받는다 (A30 측정)
+timeout_sec = 60
+max_tokens_summarize = 400     # 250 에서 8건 중 1건 잘림 → 400 (A30 측정 5.3)
+max_tokens_aggregate = 400
+
+[summarize]                    # 6.4
+passthrough_tokens = 400       # 이 이하이고
+passthrough_rel = 0.8          # J2 가 이 이상이면 요약 없이 원문 통과
+
+[reason]                       # 6.6
+thinking = false               # 켜면 45~72초 (4.5.1)
+max_tokens = 1024
+
+[agent]                        # 7장 상한
+max_rounds = 3                 # 첫 검색 + 재검색 2
+research_new_max = 10          # 재검색 라운드 새 청크 상한
+complex_max_evidence = 6       # complex 근거 수 상한 (라운드 합)
+complex_total_max_tokens = 3000   # complex 근거 합 토큰 상한 (Generate 원문 근거 ≤ 3,000 — 6.7)
+max_jev_calls = 60
+max_qwen_calls = 12
+time_budget_complex = 25       # 초 — 라운드 시작 전 확인, 넘으면 바로 Generate
+
+#======================================================================
+# [bong][2026-12-01] 4단계 — Adaptive 경로 (J0 · J1 · J4) · Verify (J9)
+#======================================================================
+[routing]                      # 5장
+simple_types = ["single", "procedure"]   # J1 이 이 유형이면 simple 후보 (단일사실 · 절차·방법)
+reason_types = ["calc", "compare"]       # complex 에서 27B 추론을 부를 유형 (6.6-2) — 나머지는 J6 만
+simple_threshold = 0.3         # J4 이상이어야 simple — [bong][2026-12-01] 0.6 → 0.3 : J4 중앙값 0.41 · 0.6 이상 12/90 이라 거의 다 complex 가 됨. 보정용 30% 로 고름
+simple_max_evidence = 4        # 근거가 이보다 많으면 complex (2단계에서 고른 simple 근거 수)
+simple_max_tokens = 3000
+refusal_retry_j6 = 0.8         # simple 에서 거절했는데 J6 가 이 이상이면 complex 로 1회 다시 (6.8)
+
+[verify]                       # 6.8
+enabled = true
+action = "mark"                # mark(기록만) | regenerate(걸린 문장 빼고 1회 다시) | delete(그래도 걸리면 지움)
+                               # => J9 가 맞는 답의 문장도 8% 를 걸러 내서 기본은 mark (5단계에서 보정)

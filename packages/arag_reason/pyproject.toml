@@ -1,0 +1,18 @@
+#----------------------------------------------------------------------
+# arag_reason — Reason 블록 (설계서 6.6) — J6 충분성 · 27B 추론 JSON · 계산 재확인 · J7 빠진 항목
+# - 설치 : uv pip install -e packages/arag_reason
+# - 의존 : arag_core 만
+#----------------------------------------------------------------------
+[project]
+name = "arag_reason"
+version = "0.1.0"
+description = "AgenticRAG reason 블록"
+requires-python = ">=3.11"
+dependencies = ["arag_core"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_reason"]

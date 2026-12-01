@@ -1,0 +1,777 @@
+#----------------------------------------------------------------------
+# 조립기 — 포트를 만들어 블록에 넣고 경로대로 잇는다 (설계서 16.6 · 7장)
+# - simple  : Retrieve → Analyze → Generate                                      (2단계 기본선)
+# - complex : Retrieve → Analyze → Summarize → Aggregate → Reason ↺ Replan → Generate  (3단계)
+#             되돌이 상한 — 라운드 · Jev 호출 · Qwen 호출 · 시간 (7장)
+# - auto    : [bong][2026-12-01] QueryAnalyze(J0 · J1) → direct | Retrieve → Analyze → J4 → simple | complex
+#             simple 은 J6 이 부족하면 complex 로 올리고, 거절했는데 J6 가 높으면 complex 로 1회 다시 (6.8)
+#             끝에 Verify(J9) — 걸린 문장 처리는 [verify].action (mark | regenerate | delete)
+# - 질문 하나 = run 하나 (실행 기록 runs · spans, 15장)
+# - 경로 선택 · 상한 같은 규칙은 블록이 아니라 여기에만 둔다 (16.8)
+#----------------------------------------------------------------------
+
+#--------------------------------------------------------------------------------
+# 호출 예시
+# pipeline = Pipeline.from_config(config, recorder)
+# result = await pipeline.ask("부장 출장 숙박비 한도는?", history=[], groups=["all"], mode="complex")
+# await pipeline.aclose()
+#--------------------------------------------------------------------------------
+import time
+
+from arag_adapters import (BgeEmbedder, JevHttpDecider, MongoChunkStore, MongoSearchStore, OpenAICompatLLM,
+                           VllmReranker)
+from arag_aggregate import Aggregate, AggregateConfig, AggregateInput
+from arag_analyze import Analyze, AnalyzeConfig, AnalyzeInput
+from arag_core.recorder import NOOP_RECORDER
+from arag_generate import Generate, GenerateConfig, GenerateInput, REFUSAL_TEXT
+from arag_query import QueryAnalyze, QueryAnalyzeConfig, QueryAnalyzeInput     # [bong][2026-12-01] 4단계
+from arag_reason import Reason, ReasonConfig, ReasonInput
+from arag_replan import Replan, ReplanConfig, ReplanInput
+from arag_retrieve import Retrieve, RetrieveConfig, RetrieveInput
+from arag_summarize import Summarize, SummarizeConfig, SummarizeInput
+from arag_verify import Verify, VerifyConfig, VerifyInput                      # [bong][2026-12-01] 4단계
+
+__all__ = ["Pipeline", "make_query_text", "MODES"]
+
+APP_VERSION = "0.4.0"
+MODES = ["simple", "complex", "auto"]      # [bong][2026-12-01] auto = 4단계 Adaptive (J0 · J1 · J4)
+J4_QUESTION = "남은 근거를 그대로 주면 짧게 정확히 답할 수 있는가?"
+VERIFY_ACTIONS = ["mark", "regenerate", "delete"]
+UNVERIFIED_NOTE = "일부 내용은 문서에서 확인되지 않았습니다."
+
+
+#----------------------------------------------------------------------
+# 검색 질의 만들기 => 이전 사용자 질문 N개 + 현재 질문 (설계서 6.1, DecideRAG 규칙)
+# -in : question = '그럼 배우자 부모님은?'
+# -in : history = [{"q": "…", "a": "…"}]
+# -in : history_count = 2
+# -out: query_text:str
+#----------------------------------------------------------------------
+def make_query_text(question:str, history:list, history_count:int)->str:
+    previous_questions:list = []
+    for turn in history:
+        previous_questions.append(turn.get("q", ""))
+
+    recent_questions:list = []
+    if history_count > 0:
+        recent_questions = previous_questions[-history_count:]
+
+    parts = recent_questions + [question]
+    return " ".join(parts)
+
+
+#######################################################################################################
+# 조립기
+#######################################################################################################
+class Pipeline:
+
+    #------------------------------------------------------------------
+    # 클래스 초기화 => 블록 · 포트는 from_config 가 만들어 넣는다
+    # -in : blocks = {"retrieve","analyze","generate","summarize","aggregate","reason","replan"}
+    # -in : chunks = ChunkStore 포트 (재검색 문서 카드)
+    # -in : closers = 끝날 때 닫을 어댑터 목록
+    # -in : config = 설정 dict
+    # -option : recorder
+    #------------------------------------------------------------------
+    def __init__(self, blocks:dict, chunks, closers:list, config:dict, recorder=NOOP_RECORDER):
+        self.retrieve = blocks["retrieve"]
+        self.analyze = blocks["analyze"]
+        self.generate = blocks["generate"]
+        self.summarize = blocks["summarize"]
+        self.aggregate = blocks["aggregate"]
+        self.reason = blocks["reason"]
+        self.replan = blocks["replan"]
+        self.query = blocks["query"]            # [bong][2026-12-01]
+        self.verify = blocks["verify"]
+        self.routing_config = dict(config.get("routing", {}))
+        self.verify_config = dict(config.get("verify", {}))
+        self.chunks = chunks
+        self.closers = closers
+        self.config = config
+        self.recorder = recorder
+        self.history_queries = config["retrieve"].get("history_queries", 2)
+        self.retrieve_config = dict(config["retrieve"])    # 실행 기록용 (from_config 가 덮어쓴 값으로 바꿈)
+        self.analyze_config = dict(config["analyze"])
+        self.agent_config = dict(config["agent"])
+
+    #------------------------------------------------------------------
+    # 설정으로 조립
+    # -in : config = load_config 결과
+    # -option : recorder = Recorder 포트
+    # -option : overrides = 비교 실험용 덮어쓰기 {"retrieve": {"mode": "vector"}, "analyze": {…}, "agent": {…}}
+    # -out: Pipeline
+    #------------------------------------------------------------------
+    @staticmethod
+    def from_config(config:dict, recorder=NOOP_RECORDER, overrides:dict|None=None)->"Pipeline":
+        if overrides is None:
+            overrides = {}
+
+        # 절마다 설정 + 덮어쓰기
+        sections:dict = {}
+        for section_name in ["retrieve", "analyze", "agent", "summarize", "reason", "llm_small", "generate",
+                             "routing", "verify"]:
+            section = dict(config.get(section_name, {}))
+            section.update(overrides.get(section_name, {}))
+            sections[section_name] = section
+        retrieve_config = sections["retrieve"]
+        analyze_config = sections["analyze"]
+        mongo_config = config["mongo"]
+
+        # 1) 포트 (어댑터)
+        embedder = BgeEmbedder(url=config["embed"]["url"], model=config["embed"]["model"], dim=config["embed"]["dim"],
+                               batch=config["embed"]["batch"], recorder=recorder)
+        search = MongoSearchStore(uri=mongo_config["uri"], db=mongo_config["db"], mode=retrieve_config["mode"],
+                                  weights=retrieve_config["weights"], num_candidates=retrieve_config["num_candidates"],
+                                  branch_limit=retrieve_config["branch_limit"],
+                                  vector_index=mongo_config["vector_index"], text_index=mongo_config["text_index"])
+        reranker = VllmReranker(url=config["rerank"]["url"], model=config["rerank"]["model"], recorder=recorder)
+        chunks = MongoChunkStore(uri=mongo_config["uri"], db=mongo_config["db"])
+        jev = JevHttpDecider(url=config["jev"]["url"], model=config["jev"]["model"],
+                             timeout_sec=config["jev"]["timeout_sec"], recorder=recorder)
+        llm_config = config["llm"]
+        qwen_large = OpenAICompatLLM(url=llm_config["url"], model=llm_config["model"],
+                                     concurrency=llm_config["concurrency"], temperature=llm_config["temperature"],
+                                     supports_json_schema=llm_config["json_schema"],
+                                     timeout_sec=llm_config["timeout_sec"], name="qwen_large", recorder=recorder)
+        small_config = sections["llm_small"]
+        qwen_small = OpenAICompatLLM(url=small_config["url"], model=small_config["model"],
+                                     concurrency=small_config["concurrency"], temperature=small_config["temperature"],
+                                     supports_json_schema=small_config["json_schema"],
+                                     timeout_sec=small_config["timeout_sec"], name="qwen_small", recorder=recorder)
+
+        # 2) 블록
+        blocks:dict = {}
+        blocks["retrieve"] = Retrieve(embedder=embedder, search=search, reranker=reranker, recorder=recorder,
+                                      cfg=RetrieveConfig(candidates=retrieve_config["candidates"],
+                                                         top_k=retrieve_config["rerank_top"],
+                                                         use_rerank=retrieve_config["use_rerank"]))
+        blocks["analyze"] = Analyze(decider=jev, chunks=chunks, recorder=recorder,
+                                    cfg=AnalyzeConfig(drop_threshold=analyze_config["drop"],
+                                                      min_keep=analyze_config["min_keep"],
+                                                      use_target_check=analyze_config["target_check"],
+                                                      target_check_min=analyze_config["target_min"],
+                                                      target_check_top=analyze_config["target_top"],
+                                                      target_threshold=analyze_config["target"],
+                                                      max_evidence=analyze_config["max_evidence"],
+                                                      parent_max_tokens=analyze_config["parent_max_tokens"],
+                                                      total_max_tokens=analyze_config["total_max_tokens"]))
+        generate_config = sections["generate"]
+        blocks["generate"] = Generate(llm=qwen_large, recorder=recorder,
+                                      cfg=GenerateConfig(max_tokens=generate_config["max_tokens"],
+                                                         history_turns=generate_config["history_turns"]))
+        summarize_config = sections["summarize"]
+        blocks["summarize"] = Summarize(llm=qwen_small, recorder=recorder,
+                                        cfg=SummarizeConfig(passthrough_tokens=summarize_config["passthrough_tokens"],
+                                                            passthrough_rel=summarize_config["passthrough_rel"],
+                                                            max_tokens=small_config["max_tokens_summarize"],
+                                                            use_json_schema=small_config["json_schema"]))
+        blocks["aggregate"] = Aggregate(decider=jev, llm=qwen_small, recorder=recorder,
+                                        cfg=AggregateConfig(conflict_threshold=config["jev"]["thresholds"]["conflict"],
+                                                            max_tokens=small_config["max_tokens_aggregate"]))
+        reason_config = sections["reason"]
+        blocks["reason"] = Reason(decider=jev, llm=qwen_large, recorder=recorder,
+                                  cfg=ReasonConfig(sufficient_threshold=config["jev"]["thresholds"]["sufficient"],
+                                                   missing_threshold=config["jev"]["thresholds"]["missing"],
+                                                   thinking=reason_config["thinking"],
+                                                   max_tokens=reason_config["max_tokens"]))
+        blocks["replan"] = Replan(decider=jev, recorder=recorder,
+                                  cfg=ReplanConfig(second_threshold=config["jev"]["thresholds"]["route_second"]))
+
+        # [bong][2026-12-01] 4단계 블록
+        blocks["query"] = QueryAnalyze(decider=jev, recorder=recorder,
+                                       cfg=QueryAnalyzeConfig(chitchat_threshold=config["jev"]["thresholds"]["chitchat"],
+                                                              history_queries=retrieve_config.get("history_queries", 2)))
+        blocks["verify"] = Verify(decider=jev, recorder=recorder,
+                                  cfg=VerifyConfig(fail_threshold=config["jev"]["thresholds"]["verify"]))
+
+        closers = [embedder, search, reranker, chunks, jev, qwen_large, qwen_small]
+        pipeline = Pipeline(blocks=blocks, chunks=chunks, closers=closers, config=config, recorder=recorder)
+        pipeline.retrieve_config = retrieve_config
+        pipeline.analyze_config = analyze_config
+        pipeline.agent_config = sections["agent"]
+        pipeline.routing_config = sections["routing"]
+        pipeline.verify_config = sections["verify"]
+        return pipeline
+
+    #------------------------------------------------------------------
+    # 실행 기록에 남길 판 정보 (15.3 versions)
+    # -out: versions:dict
+    #------------------------------------------------------------------
+    def versions(self)->dict:
+        return {
+            "app": APP_VERSION,
+            "config_hash": self.config.get("_hash", ""),
+            "prompts": {"generate": self.generate.info()["prompt"], "summarize": self.summarize.info()["prompt"],
+                        "aggregate": self.aggregate.info()["prompt"], "reason": self.reason.info()["prompt"]},
+            "models": {"jev": self.config["jev"]["model"], "large": self.config["llm"]["model"] + "+MTP",
+                       "small": self.config["llm_small"]["model"],
+                       "embed": self.config["embed"]["model"], "rerank": self.config["rerank"]["model"]},
+            "retrieve": {"mode": self.retrieve_config["mode"], "weights": self.retrieve_config["weights"],
+                         "use_rerank": self.retrieve_config["use_rerank"]},
+            "analyze": {"drop": self.analyze_config["drop"], "max_evidence": self.analyze_config["max_evidence"]},
+        }
+
+    #------------------------------------------------------------------
+    # 질문 하나 답하기
+    # -in : question = '부장 출장 숙박비 한도는?'
+    # -option : history = [{"q","a"}] (default=[]), groups = ['all']
+    # -option : mode = 'simple' | 'complex' (default='simple' — 자동 선택은 4단계)
+    # -option : kind = 'ask' | 'eval' (실행 기록 종류), run_fields = runs 에 더 넣을 값
+    # -option : generate = False 면 검색 · 판단까지만 (simple 검색 비교용)
+    # -out: result:dict = {"run_id","answer","refused","hits","evidence","judged","timings_ms","counts",…}
+    #------------------------------------------------------------------
+    async def ask(self, question:str, history:list|None=None, groups:list|None=None, mode:str="simple",
+                  kind:str="ask", run_fields:dict|None=None, generate:bool=True)->dict:
+        assert question, f'question is empty'
+        assert mode in MODES, f'mode is wrong:{mode}'
+        if history is None:
+            history = []
+        if groups is None:
+            groups = ["all"]
+        if run_fields is None:
+            run_fields = {}
+
+        query_text = make_query_text(question=question, history=history, history_count=self.history_queries)
+        fields = {"question": question, "query": query_text, "mode": mode, "route": mode,
+                  "turn": len(history) + 1, "user": {"id": "", "groups": groups}, "versions": self.versions()}
+        fields.update(run_fields)
+        run_id = self.recorder.start_run(kind, fields)
+
+        #-------------------------------------------------------------------
+        if mode == "auto":
+            result = await self._ask_auto(question=question, history=history, groups=groups)
+        #-------------------------------------------------------------------
+        elif mode == "complex":
+            result = await self._ask_complex(question=question, history=history, groups=groups, query_text=query_text)
+        #-------------------------------------------------------------------
+        else:
+            result = await self._ask_simple(question=question, history=history, groups=groups, query_text=query_text,
+                                            generate=generate)
+        result["run_id"] = run_id
+        result.pop("_evidence_objects", None)     # 내부 전달용 (complex 강제 때 남아 있음)
+        result.pop("_generate_extra", None)
+        if "route" not in result:
+            result["route"] = mode
+
+        status = "error" if result.get("error") else "ok"
+        self.recorder.end_run(run_id, status, {
+            "answer": result["answer"], "refused": result["refused"], "sufficient": result.get("sufficient"),
+            "route": result["route"], "route_upgraded": result.get("route_upgraded", False),
+            "qtype": result.get("qtype"),
+            "degraded": result["degraded"], "rounds": result.get("rounds", 1),
+            "citations": result["citations"], "timings_ms": dict(result["timings_ms"]), "counts": result["counts"],
+        })
+        return result
+
+    #==================================================================
+    # simple 경로 (2단계)
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # simple => Retrieve → Analyze → Generate
+    #------------------------------------------------------------------
+    async def _ask_simple(self, question:str, history:list, groups:list, query_text:str, generate:bool)->dict:
+        start_time = time.perf_counter()
+        timings:dict = {}
+        degraded:list = []
+
+        # 1) Retrieve
+        retrieve_output = await self.retrieve.run(RetrieveInput(queries=[query_text], groups=groups))
+        timings["retrieve"] = round(sum(retrieve_output.timings_ms.values()), 1)
+        degraded.extend(retrieve_output.degraded)
+
+        # 2) Analyze — 판단 기준 질문은 검색 질의와 같게 (멀티턴 생략 질문을 이전 질문으로 보충)
+        start_stage = time.perf_counter()
+        analyze_output = await self.analyze.run(AnalyzeInput(question=query_text, hits=retrieve_output.hits))
+        timings["analyze"] = round((time.perf_counter() - start_stage) * 1000, 1)
+        degraded.extend(analyze_output.degraded)
+
+        # 3) Generate
+        generate_output = None
+        if generate:
+            start_stage = time.perf_counter()
+            generate_output = await self.generate.run(GenerateInput(question=question, history=history,
+                                                                    evidence=analyze_output.evidence))
+            timings["generate"] = round((time.perf_counter() - start_stage) * 1000, 1)
+        timings["total"] = round((time.perf_counter() - start_time) * 1000, 1)
+
+        counts = self._empty_counts()
+        counts["jev"] = analyze_output.jev_calls
+        result = self._base_result(query_text=query_text, hits=retrieve_output.hits, evidence=analyze_output.evidence,
+                                   judged=analyze_output.judged, generate_output=generate_output, timings=timings,
+                                   degraded=degraded, counts=counts)
+        result["stage_timings_ms"] = {"retrieve": retrieve_output.timings_ms, "analyze": analyze_output.timings_ms}
+        result["counts"]["evidence_tokens"] = analyze_output.evidence_tokens
+        result["error"] = result["error"] or retrieve_output.error
+        return result
+
+    #==================================================================
+    # complex 경로 (3단계, 7장 루프)
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # complex => 라운드마다 Retrieve → Analyze → Summarize(새 근거) → Aggregate → Reason
+    #            충분하거나 상한에 걸리면 멈추고, 아니면 Replan → 다음 라운드. 끝에 Generate
+    #------------------------------------------------------------------
+    async def _ask_complex(self, question:str, history:list, groups:list, query_text:str,
+                           first_round:dict|None=None, reason_llm:bool=True)->dict:
+        # [bong][2026-12-01] first_round = auto 경로가 이미 한 첫 라운드 (검색 · 판단 결과, 시작 시각, 호출 수, 시간)
+        start_time = first_round["start_time"] if first_round else time.perf_counter()
+        agent = self.agent_config
+        timings = {"retrieve": 0.0, "analyze": 0.0, "summarize": 0.0, "aggregate": 0.0, "reason": 0.0,
+                   "replan": 0.0, "generate": 0.0}
+        counts = self._empty_counts()
+        degraded:list = []
+        if first_round:
+            timings.update(first_round["timings"])
+            counts = first_round["counts"]
+            degraded = list(first_round["degraded"])
+
+        seen_chunk_ids:set = set()          # 이미 판정한 청크 (재판정하지 않음)
+        evidence_all:list = []
+        notes_all:list = []
+        first_hits:list = []
+        judged_all:list = []
+        queries = [query_text]
+        doc_filter = None
+        aggregate_output = None
+        reason_output = None
+        rounds_trace:list = []
+        rounds_done = 0
+
+        for round_no in range(agent["max_rounds"]):
+            round_trace = {"round": round_no, "queries": list(queries), "doc_filter": doc_filter}
+
+            # 0) 상한 — 둘째 라운드부터 시간 · 호출 수 확인 (7장)
+            elapsed_sec = time.perf_counter() - start_time
+            used_qwen = counts["qwen_large"] + counts["qwen_small"]
+            remaining_evidence = agent["complex_max_evidence"] - len(evidence_all)
+            remaining_tokens = agent["complex_total_max_tokens"] - self._tokens_of(evidence_all)
+            over_budget = (elapsed_sec > agent["time_budget_complex"] or counts["jev"] >= agent["max_jev_calls"]
+                           or used_qwen >= agent["max_qwen_calls"] or remaining_evidence <= 0 or remaining_tokens <= 0)
+            if round_no > 0 and over_budget:
+                round_trace["stopped"] = "budget"
+                rounds_trace.append(round_trace)
+                break
+            rounds_done = round_no + 1
+
+            # 1) Retrieve — 재검색은 새 청크만, 상한 research_new_max
+            #    [bong][2026-12-01] auto 가 넘긴 첫 라운드는 다시 하지 않는다
+            reuse_first = first_round is not None and round_no == 0
+            stage_start = time.perf_counter()
+            #-------------------------------------------------------------------
+            if reuse_first:
+                retrieve_output = first_round["retrieve_output"]
+            #-------------------------------------------------------------------
+            else:
+                top_k = self.retrieve_config["rerank_top"] if round_no == 0 else agent["research_new_max"]
+                retrieve_output = await self.retrieve.run(RetrieveInput(queries=queries, groups=groups,
+                                                                        doc_ids=doc_filter,
+                                                                        exclude_chunk_ids=sorted(seen_chunk_ids),
+                                                                        top_k=top_k))
+                timings["retrieve"] += (time.perf_counter() - stage_start) * 1000
+                degraded.extend(retrieve_output.degraded)
+            if round_no == 0:
+                first_hits = list(retrieve_output.hits)
+            for hit in retrieve_output.hits:
+                seen_chunk_ids.add(hit.chunk_id)
+            round_trace["hits"] = len(retrieve_output.hits)
+
+            # 2) Analyze — 새 근거만 (앞 라운드 근거 뒤 번호, 남은 근거 수 · 토큰)
+            stage_start = time.perf_counter()
+            used_chunk_ids:list = []
+            for item in evidence_all:
+                used_chunk_ids.extend(item.chunk_ids)
+            #-------------------------------------------------------------------
+            if reuse_first:
+                analyze_output = first_round["analyze_output"]       # 호출 수 · 시간은 이미 counts · timings 에
+            #-------------------------------------------------------------------
+            else:
+                analyze_output = await self.analyze.run(AnalyzeInput(
+                    question=query_text, hits=retrieve_output.hits, max_evidence=max(remaining_evidence, 1),
+                    total_max_tokens=max(remaining_tokens, 1), eid_start=len(evidence_all) + 1,
+                    used_chunk_ids=used_chunk_ids, round=round_no))
+                timings["analyze"] += (time.perf_counter() - stage_start) * 1000
+                counts["jev"] += analyze_output.jev_calls
+                degraded.extend(analyze_output.degraded)
+            judged_all.extend(analyze_output.judged)
+            new_evidence = list(analyze_output.evidence)
+            evidence_all.extend(new_evidence)
+            round_trace["new_evidence"] = [item.eid for item in new_evidence]
+
+            # 근거가 하나도 없으면 더 볼 것이 없다 (첫 라운드) → 거절로
+            if len(evidence_all) == 0:
+                round_trace["stopped"] = "no_evidence"
+                rounds_trace.append(round_trace)
+                break
+            # 재검색에서 새 근거가 없으면 앞 라운드 추론 그대로 (27B 를 다시 부르지 않음)
+            if round_no > 0 and len(new_evidence) == 0:
+                round_trace["stopped"] = "no_new_evidence"
+                rounds_trace.append(round_trace)
+                break
+
+            # 3) Summarize — 새 근거만 (4B, 동시에)
+            stage_start = time.perf_counter()
+            if len(new_evidence) > 0:
+                summarize_output = await self.summarize.run(SummarizeInput(question=query_text, evidence=new_evidence))
+                notes_all.extend(summarize_output.notes)
+                counts["qwen_small"] += summarize_output.llm_calls
+                counts["tokens_in_small"] += summarize_output.tokens_in
+                counts["tokens_out_small"] += summarize_output.tokens_out
+                degraded.extend(summarize_output.degraded)
+            timings["summarize"] += (time.perf_counter() - stage_start) * 1000
+
+            # 4) Aggregate — 노트 전체
+            stage_start = time.perf_counter()
+            aggregate_output = await self.aggregate.run(AggregateInput(question=query_text, notes=notes_all))
+            timings["aggregate"] += (time.perf_counter() - stage_start) * 1000
+            counts["jev"] += aggregate_output.jev_calls
+            counts["qwen_small"] += aggregate_output.llm_calls
+            degraded.extend(aggregate_output.degraded)
+
+            # 5) Reason
+            stage_start = time.perf_counter()
+            reason_output = await self.reason.run(ReasonInput(
+                question=query_text, evidence=evidence_all, notes=notes_all, facts=aggregate_output.facts,
+                topics=aggregate_output.topics, conflicts=aggregate_output.conflicts, use_llm=reason_llm))
+            timings["reason"] += (time.perf_counter() - stage_start) * 1000
+            counts["jev"] += reason_output.jev_calls
+            counts["qwen_large"] += reason_output.llm_calls
+            counts["tokens_in_large"] += reason_output.tokens_in
+            counts["tokens_out_large"] += reason_output.tokens_out
+            degraded.extend(reason_output.degraded)
+            round_trace["p_sufficient"] = reason_output.p_sufficient
+            round_trace["missing"] = list(reason_output.reasoning.missing)
+
+            # 6) 충분하면 멈춤, 마지막 라운드면 멈춤
+            is_last_round = round_no == agent["max_rounds"] - 1
+            if reason_output.sufficient or is_last_round:
+                round_trace["stopped"] = "sufficient" if reason_output.sufficient else "max_rounds"
+                rounds_trace.append(round_trace)
+                break
+
+            # 7) Replan — 후보 문서 = 이번 검색 결과 · 근거에 나온 문서 (순서 유지, ≤ 8)
+            stage_start = time.perf_counter()
+            candidate_doc_ids:list = []
+            for hit in list(retrieve_output.hits) + list(evidence_all):
+                if hit.doc_id not in candidate_doc_ids:
+                    candidate_doc_ids.append(hit.doc_id)
+            doc_cards = await self.chunks.doc_cards(candidate_doc_ids[:8])
+            replan_output = await self.replan.run(ReplanInput(query=query_text, missing=reason_output.reasoning.missing,
+                                                              doc_cards=doc_cards))
+            timings["replan"] += (time.perf_counter() - stage_start) * 1000
+            counts["jev"] += replan_output.jev_calls
+            degraded.extend(replan_output.degraded)
+            queries = replan_output.queries
+            doc_filter = replan_output.doc_filter
+            round_trace["stopped"] = "replan"
+            rounds_trace.append(round_trace)
+
+        # 8) Generate — 원문 근거 + 통합 근거 + 추론 결과
+        stage_start = time.perf_counter()
+        generate_input = GenerateInput(question=question, history=history, evidence=evidence_all)
+        if aggregate_output is not None:
+            generate_input.facts = aggregate_output.facts
+            generate_input.topics = aggregate_output.topics
+            generate_input.conflicts = aggregate_output.conflicts
+        if reason_output is not None:
+            generate_input.reasoning = reason_output.reasoning
+        generate_output = await self.generate.run(generate_input)
+        timings["generate"] = (time.perf_counter() - stage_start) * 1000
+        timings["total"] = (time.perf_counter() - start_time) * 1000
+        # [bong][2026-12-01] auto 의 Verify 뒤 다시 생성용 (결과 dict 에 담아 넘김 — 동시 요청에도 안 섞이게)
+        generate_extra = {"facts": generate_input.facts, "topics": generate_input.topics,
+                          "conflicts": generate_input.conflicts, "reasoning": generate_input.reasoning}
+        for stage_name in timings:
+            timings[stage_name] = round(timings[stage_name], 1)
+
+        result = self._base_result(query_text=query_text, hits=first_hits, evidence=evidence_all, judged=judged_all,
+                                   generate_output=generate_output, timings=timings, degraded=degraded, counts=counts)
+        result["counts"]["evidence_tokens"] = self._tokens_of(evidence_all)
+        result["rounds"] = rounds_done
+        result["rounds_trace"] = rounds_trace
+        result["sufficient"] = reason_output.sufficient if reason_output is not None else None
+        result["p_sufficient"] = reason_output.p_sufficient if reason_output is not None else None
+        result["reasoning"] = reason_output.reasoning.model_dump(by_alias=True) if reason_output is not None else None
+        result["calc_warnings"] = reason_output.calc_warnings if reason_output is not None else []
+        result["notes"] = [note.model_dump(by_alias=True) for note in notes_all]
+        result["conflicts"] = ([conflict.model_dump(by_alias=True) for conflict in aggregate_output.conflicts]
+                               if aggregate_output is not None else [])
+        result["stage_timings_ms"] = {}
+        result["_evidence_objects"] = list(evidence_all)      # auto 가 꺼내 쓰고 지운다
+        result["_generate_extra"] = generate_extra
+        return result
+
+    #==================================================================
+    # [bong][2026-12-01] auto 경로 (4단계 Adaptive, 설계서 5장)
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # auto => QueryAnalyze → (direct) | Retrieve → Analyze → J4 → simple | complex → Verify
+    # -out: result:dict (route = 'direct' | 'simple' | 'complex', route_upgraded, qtype …)
+    #------------------------------------------------------------------
+    async def _ask_auto(self, question:str, history:list, groups:list)->dict:
+        start_time = time.perf_counter()
+        routing = self.routing_config
+        agent = self.agent_config
+        counts = self._empty_counts()
+        timings = {"analyze_query": 0.0, "retrieve": 0.0, "analyze": 0.0, "route": 0.0}
+        degraded:list = []
+
+        # 1) QueryAnalyze — J0 · J1 · 검색 질의
+        stage_start = time.perf_counter()
+        query_output = await self.query.run(QueryAnalyzeInput(question=question, history=history))
+        timings["analyze_query"] = (time.perf_counter() - stage_start) * 1000
+        counts["jev"] += query_output.jev_calls
+        degraded.extend(query_output.degraded)
+        query_text = query_output.query
+        route_info = {"qtype": query_output.qtype, "qtype_probs": query_output.qtype_probs,
+                      "chitchat_p": query_output.chitchat_p, "p_j4": None, "route_upgraded": False,
+                      "upgrade_reason": None}
+
+        # 2) direct — 잡담이면 검색 없이
+        if query_output.is_chitchat:
+            stage_start = time.perf_counter()
+            generate_output = await self.generate.run(GenerateInput(question=question, history=history, direct=True))
+            timings["generate"] = (time.perf_counter() - stage_start) * 1000
+            timings["total"] = (time.perf_counter() - start_time) * 1000
+            result = self._base_result(query_text=query_text, hits=[], evidence=[], judged=[],
+                                       generate_output=generate_output, timings=self._round_timings(timings),
+                                       degraded=degraded, counts=counts)
+            result.update(route_info)
+            result["route"] = "direct"
+            return result
+
+        # 3) 첫 라운드 Retrieve → Analyze (complex 상한으로 — simple 로 가면 그대로 씀)
+        stage_start = time.perf_counter()
+        retrieve_output = await self.retrieve.run(RetrieveInput(queries=[query_text], groups=groups))
+        timings["retrieve"] = (time.perf_counter() - stage_start) * 1000
+        degraded.extend(retrieve_output.degraded)
+        stage_start = time.perf_counter()
+        analyze_output = await self.analyze.run(AnalyzeInput(question=query_text, hits=retrieve_output.hits,
+                                                             max_evidence=agent["complex_max_evidence"],
+                                                             total_max_tokens=agent["complex_total_max_tokens"]))
+        timings["analyze"] = (time.perf_counter() - stage_start) * 1000
+        counts["jev"] += analyze_output.jev_calls
+        degraded.extend(analyze_output.degraded)
+        evidence = list(analyze_output.evidence)
+
+        # 4) 경로 — J1 유형 · J4 · 근거 양 (5장 simple 조건)
+        stage_start = time.perf_counter()
+        p_j4 = await self._judge_j4(question=query_text, evidence=evidence, counts=counts, degraded=degraded)
+        route_info["p_j4"] = p_j4
+        evidence_tokens = self._tokens_of(evidence)
+        is_simple_type = query_output.qtype is None or query_output.qtype in routing["simple_types"]
+        is_short = len(evidence) <= routing["simple_max_evidence"] and evidence_tokens <= routing["simple_max_tokens"]
+        is_easy = p_j4 is not None and p_j4 >= routing["simple_threshold"]
+        route = "simple" if (is_simple_type and is_short and is_easy) else "complex"
+        reason_llm = query_output.qtype in routing["reason_types"]       # 27B 추론은 계산 · 비교 유형만 (6.6-2)
+        timings["route"] = (time.perf_counter() - stage_start) * 1000
+
+        first_round = {"start_time": start_time, "retrieve_output": retrieve_output, "analyze_output": analyze_output,
+                       "counts": counts, "timings": timings, "degraded": degraded}
+
+        # 5) simple — J6 확인 → 충분하면 Generate, 부족하면 complex 로 올림
+        if route == "simple" and len(evidence) > 0:
+            stage_start = time.perf_counter()
+            reason_output = await self.reason.run(ReasonInput(question=query_text, evidence=evidence, use_llm=False))
+            timings["reason"] = (time.perf_counter() - stage_start) * 1000
+            counts["jev"] += reason_output.jev_calls
+
+            if reason_output.sufficient:
+                stage_start = time.perf_counter()
+                generate_output = await self.generate.run(GenerateInput(question=question, history=history,
+                                                                        evidence=evidence))
+                timings["generate"] = (time.perf_counter() - stage_start) * 1000
+
+                # 거절했는데 J6 가 높으면 → complex 로 1회 다시 (6.8, DecideRAG A3 재시도 자리)
+                p_sufficient = reason_output.p_sufficient or 0.0
+                retry_refusal = generate_output.refused and p_sufficient >= routing["refusal_retry_j6"]
+                if not retry_refusal:
+                    timings["total"] = (time.perf_counter() - start_time) * 1000
+                    result = self._base_result(query_text=query_text, hits=retrieve_output.hits, evidence=evidence,
+                                               judged=analyze_output.judged, generate_output=generate_output,
+                                               timings=self._round_timings(timings), degraded=degraded, counts=counts)
+                    result.update(route_info)
+                    result["route"] = "simple"
+                    result["sufficient"] = True
+                    result["p_sufficient"] = reason_output.p_sufficient
+                    result["counts"]["evidence_tokens"] = evidence_tokens
+                    return await self._apply_verify(result=result, question=question, history=history,
+                                                    evidence=evidence, extra_input=None, counts=counts)
+                route_info["upgrade_reason"] = "refused_with_high_j6"
+                counts["qwen_large"] += generate_output.llm_calls       # 버린 simple 답의 호출도 센다
+                counts["tokens_in_large"] += generate_output.tokens_in
+                counts["tokens_out_large"] += generate_output.tokens_out
+            else:
+                route_info["upgrade_reason"] = "j6_insufficient"
+            route_info["route_upgraded"] = True
+
+        # 6) complex (처음부터 또는 올림) — 첫 라운드를 이어받는다
+        result = await self._ask_complex(question=question, history=history, groups=groups, query_text=query_text,
+                                         first_round=first_round, reason_llm=reason_llm)
+        result.update(route_info)
+        result["route"] = "complex"
+        result["timings_ms"]["analyze_query"] = round(timings["analyze_query"], 1)
+        extra_input = result.pop("_generate_extra")
+        evidence_objects = result.pop("_evidence_objects")
+        return await self._apply_verify(result=result, question=question, history=history, evidence=evidence_objects,
+                                        extra_input=extra_input, counts=result["counts"])
+
+    #------------------------------------------------------------------
+    # J4 "남은 근거를 그대로 주면 짧게 정확히 답할 수 있는가?" — state = 질문 + 근거 제목 · 길이
+    # -out: p:float 또는 None (근거 없음 · 실패)
+    #------------------------------------------------------------------
+    async def _judge_j4(self, question:str, evidence:list, counts:dict, degraded:list):
+        if len(evidence) == 0:
+            return None
+        lines:list = []
+        for item in evidence:
+            header = " > ".join([item.doc_title] + list(item.path))
+            lines.append(f'- [{item.eid}] {header} ({item.tokens}토큰)')
+        state = f'질문: {question}\n\n근거 목록:\n' + "\n".join(lines)
+        try:
+            decisions = await self.analyze.decider.yesno_many([(state, J4_QUESTION)])
+            counts["jev"] += 1
+            return decisions[0].p_true
+        except Exception as e:
+            print(f'[error]Pipeline._judge_j4=>{e}')
+            degraded.append("jev")
+            return None
+
+    #------------------------------------------------------------------
+    # Verify(J9) + [verify].action 처리
+    #   mark       : 기록만 (답은 그대로) — 4단계 기본, J9 가 맞는 문장도 8% 걸러 내서 (doc/adaptive_4단계 측정)
+    #   regenerate : 걸린 문장을 빼라고 하고 1회 다시 생성 → 다시 검증
+    #   delete     : regenerate 뒤에도 걸리면 그 문장을 지우고 안내 문장을 붙임 (6.8 원래 설계)
+    # -out: result (answer · verify 갱신)
+    #------------------------------------------------------------------
+    async def _apply_verify(self, result:dict, question:str, history:list, evidence:list, extra_input:dict|None,
+                            counts:dict)->dict:
+        if not self.verify_config.get("enabled", True) or result.get("refused"):
+            result["verify"] = {"verdict": "skipped"}
+            return result
+
+        stage_start = time.perf_counter()
+        verify_output = await self.verify.run(VerifyInput(answer=result["answer"], evidence=evidence))
+        counts["jev"] += verify_output.jev_calls
+        action = self.verify_config.get("action", "mark")
+        result["verify"] = {"verdict": verify_output.verdict, "failed": verify_output.failed,
+                            "sentences": verify_output.sentences, "action": action, "regenerated": False}
+
+        should_regenerate = verify_output.verdict == "fail" and action in ["regenerate", "delete"]
+        if should_regenerate:
+            generate_input = GenerateInput(question=question, history=history, evidence=evidence,
+                                           avoid_sentences=verify_output.failed)
+            if extra_input:
+                generate_input.facts = extra_input.get("facts", [])
+                generate_input.topics = extra_input.get("topics", [])
+                generate_input.conflicts = extra_input.get("conflicts", [])
+                generate_input.reasoning = extra_input.get("reasoning")
+            generate_output = await self.generate.run(generate_input)
+            counts["qwen_large"] += generate_output.llm_calls
+            counts["tokens_in_large"] += generate_output.tokens_in
+            counts["tokens_out_large"] += generate_output.tokens_out
+            new_answer = generate_output.answer
+            second_output = await self.verify.run(VerifyInput(answer=new_answer, evidence=evidence))
+            counts["jev"] += second_output.jev_calls
+            if action == "delete" and second_output.verdict == "fail":
+                for sentence in second_output.failed:
+                    new_answer = new_answer.replace(sentence, "").strip()
+                new_answer = (new_answer + "\n" + UNVERIFIED_NOTE).strip()
+            result["answer"] = new_answer
+            result["refused"] = generate_output.refused
+            result["citations"] = generate_output.citations
+            result["verify"]["regenerated"] = True
+            result["verify"]["second_verdict"] = second_output.verdict
+
+        result["timings_ms"]["verify"] = round((time.perf_counter() - stage_start) * 1000, 1)
+        result["timings_ms"]["total"] = round(result["timings_ms"].get("total", 0) + result["timings_ms"]["verify"], 1)
+        return result
+
+    #------------------------------------------------------------------
+    # 시간 dict 소수점 정리
+    #------------------------------------------------------------------
+    @staticmethod
+    def _round_timings(timings:dict)->dict:
+        rounded:dict = {}
+        for key, value in timings.items():
+            rounded[key] = round(value, 1)
+        return rounded
+
+    #==================================================================
+    # 공통
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # 근거 토큰 합
+    #------------------------------------------------------------------
+    @staticmethod
+    def _tokens_of(evidence:list)->int:
+        total = 0
+        for item in evidence:
+            total += item.tokens
+        return total
+
+    #------------------------------------------------------------------
+    # 호출 수 빈 틀
+    #------------------------------------------------------------------
+    @staticmethod
+    def _empty_counts()->dict:
+        return {"jev": 0, "qwen_large": 0, "qwen_small": 0, "embed": 1, "rerank": 1, "mongo": 1,
+                "tokens_in_large": 0, "tokens_out_large": 0, "cached_large": 0,
+                "tokens_in_small": 0, "tokens_out_small": 0, "evidence": 0, "evidence_tokens": 0}
+
+    #------------------------------------------------------------------
+    # 블록 출력들 → 결과 dict (simple · complex 공통 부분)
+    #------------------------------------------------------------------
+    @staticmethod
+    def _base_result(query_text:str, hits:list, evidence:list, judged:list, generate_output, timings:dict,
+                     degraded:list, counts:dict)->dict:
+        hit_rows:list = []
+        for hit in hits:
+            hit_rows.append({"chunk_id": hit.chunk_id, "doc_id": hit.doc_id, "doc_title": hit.doc_title,
+                             "score": hit.score, "rank": hit.rank, "text": hit.text})
+
+        evidence_rows:list = []
+        for item in evidence:
+            evidence_rows.append({"eid": item.eid, "doc_id": item.doc_id, "doc_title": item.doc_title,
+                                  "chunk_ids": item.chunk_ids, "rel": item.rel, "round": item.round,
+                                  "tokens": item.tokens, "text": item.text})
+
+        answer = ""
+        refused = None
+        citations:list = []
+        error = None
+        counts["evidence"] = len(evidence_rows)
+        if generate_output is not None:
+            answer = generate_output.answer
+            refused = generate_output.refused
+            citations = generate_output.citations
+            counts["qwen_large"] += generate_output.llm_calls
+            counts["tokens_in_large"] += generate_output.tokens_in
+            counts["tokens_out_large"] += generate_output.tokens_out
+            counts["cached_large"] += generate_output.cached_tokens
+            if generate_output.status == "error":
+                degraded = degraded + ["generate"]
+                error = generate_output.error
+
+        # 빠진 기능 이름은 한 번씩만
+        unique_degraded:list = []
+        for name in degraded:
+            if name not in unique_degraded:
+                unique_degraded.append(name)
+
+        return {"query": query_text, "answer": answer, "refused": refused, "citations": citations,
+                "hits": hit_rows, "evidence": evidence_rows, "judged": judged, "timings_ms": timings,
+                "counts": counts, "degraded": unique_degraded, "error": error}
+
+    #------------------------------------------------------------------
+    # 어댑터 연결 모두 닫기
+    #------------------------------------------------------------------
+    async def aclose(self):
+        for closer in self.closers:
+            try:
+                await closer.aclose()
+            except Exception as e:
+                print(f'[error]Pipeline.aclose=>{type(closer).__name__}:{e}')
