@@ -66,6 +66,7 @@ class Evidence(Contract):
     rel: float | None = None                # 관련도 (Jev J2 확률 등)
     tokens: int = 0                         # [bong][2026-12-01] 근거 토큰 수 (청크 토큰 합) — Summarize 원문 통과 · 토큰 상한용
     round: int = 0                          # [bong][2026-12-01] 몇 번째 검색 라운드에서 나왔는지 (0부터)
+    source: Literal["search", "graph"] = "search"   # [bong][2026-12-02] 그래프가 끌어온 근거인지 (온톨로지통합 설계서 4.2)
 
 
 #######################################################################################################
@@ -207,3 +208,20 @@ class KgRelation(Contract):
     quote: str = ""                         # 원문 근거 (청크 글 안에 있어야 저장됨)
     confidence: float | None = None
     source: Literal["llm", "rule", "derived"] = "llm"   # derived = 버전 연결 · 상충처럼 후처리로 만든 것
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-02] 그래프에서 찾은 사실 하나 (GraphExpand 출력 — 렌더링 전, 설계서 4.2)
+#----------------------------------------------------------------------
+class GraphFact(Contract):
+    schema_: Literal["arag.graph_fact/0"] = Field("arag.graph_fact/0", alias="schema")
+    text: str                               # "경조사지원규정(2012-01-01 시행 · 현행) 본인 결혼 → 경조휴가 5일, 경조금 500,000원"
+    entity_ids: list[str] = []
+    doc_id: str = ""
+    chunk_id: str = ""                      # 근거 청크 (출처 근거로 더할 때 씀)
+    quote: str = ""
+    reg_id: str = ""
+    valid_from: str | None = None
+    valid_to: str | None = None
+    status: Literal["current", "superseded", "future", "unknown"] = "current"   # 기준일에 대한 상태
+    kind: Literal["fact", "version", "conflict"] = "fact"

@@ -304,3 +304,17 @@ class GraphStore(Protocol):
     #------------------------------------------------------------------
     async def neighbors(self, entity_ids:list[str], *, predicates:list[str]|None=None, direction:str="both",
                         limit:int=200) -> list[dict]: ...
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-02] 검색된 청크에서 추출된 관계 (그래프 입구 ② — 설계서 6.2)
+    # -in : chunk_ids = ['d_…:6', …]
+    # -out: relations:list = [관계 dict, …]
+    #------------------------------------------------------------------
+    async def relations_by_chunks(self, chunk_ids:list[str], *, limit:int=200) -> list[dict]: ...
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-02] 질문 글에 이름 · 별칭이 나오는 엔티티 (그래프 입구 ① — 설계서 6.2)
+    # -in : text = 질문, types = ['Event', 'Role', …] (None 이면 모두)
+    # -out: entities:list = [엔티티 dict, …] (긴 이름 먼저)
+    #------------------------------------------------------------------
+    async def find_entities_in_text(self, text:str, *, types:list[str]|None=None, limit:int=10) -> list[dict]: ...

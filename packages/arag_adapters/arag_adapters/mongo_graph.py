@@ -14,6 +14,7 @@
 # await store.replace_doc_graph(doc_id, entities, relations, state)
 # await store.aclose()
 #--------------------------------------------------------------------------------
+import re
 from datetime import datetime, timezone
 
 from pymongo import AsyncMongoClient, ASCENDING   # pip install pymongo
@@ -295,6 +296,53 @@ class MongoGraphStore:
         async for row in self.relations_col.find(query, {"_id": 0}).limit(limit):
             rows.append(row)
         return rows
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-02] 검색된 청크에서 추출된 관계 (그래프 입구 ② — 온톨로지통합 설계서 6.2)
+    # -in : chunk_ids = ['d_…:6', …]
+    # -out: relations:list = [관계 dict, …]
+    #------------------------------------------------------------------
+    async def relations_by_chunks(self, chunk_ids:list, *, limit:int=200)->list:
+        rows:list = []
+        if len(chunk_ids) == 0:
+            return rows
+        async for row in self.relations_col.find({"chunk_id": {"$in": list(chunk_ids)}}, {"_id": 0}).limit(limit):
+            rows.append(row)
+        return rows
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-02] 질문 글에 이름 · 별칭이 나오는 엔티티 (그래프 입구 ① — 설계서 6.2)
+    # => 엔티티가 수백 개라 이름 목록을 한 번 읽어 메모리에 두고, 질문(공백 · 기호 뺀 글) 안에 들어 있는지 본다
+    #    (설계서의 전문 검색 + 벡터 RRF 대신 — 규정 16개 규모에서는 이름 포함으로 충분하고 검색 인덱스가 필요 없다)
+    # -in : text = '배우자 출산하면 휴가 며칠이야?', types = ['Event', …] (None 이면 모두)
+    # -option : limit = 돌려줄 수 (default=10), min_chars = 이보다 짧은 이름은 무시 (default=2)
+    # -out: entities:list = [엔티티 dict, …] — 긴 이름 먼저 (구체적인 것 우선)
+    #------------------------------------------------------------------
+    async def find_entities_in_text(self, text:str, *, types:list|None=None, limit:int=10, min_chars:int=2)->list:
+        # 1) 이름 목록 캐시 (처음 한 번)
+        if getattr(self, "_name_index", None) is None:
+            name_index:list = []
+            async for row in self.entities_col.find({}, {"embedding": 0}):
+                names = [row.get("name", "")] + list(row.get("aliases") or [])
+                for name in names:
+                    normalized = re.sub(r"[\s\(\)\[\]·,./\-_:'\"]", "", str(name or ""))
+                    if len(normalized) >= min_chars:
+                        name_index.append((normalized, row["_id"], row.get("type", "")))
+            self._name_index = name_index
+
+        # 2) 질문 안에 이름이 있는 엔티티
+        normalized_text = re.sub(r"[\s\(\)\[\]·,./\-_:'\"]", "", text or "")
+        matched:dict = {}                               # 엔티티 id → 맞은 이름 길이 (가장 긴 것)
+        for normalized_name, entity_id, type_name in self._name_index:
+            if types is not None and type_name not in types:
+                continue
+            if normalized_name in normalized_text:
+                if len(normalized_name) > matched.get(entity_id, 0):
+                    matched[entity_id] = len(normalized_name)
+
+        # 3) 긴 이름 먼저
+        ordered_ids = sorted(matched.keys(), key=lambda entity_id: -matched[entity_id])[:limit]
+        return await self.entities(ordered_ids)
 
     #------------------------------------------------------------------
     # 엔티티 전부 (구축 후처리 · 내보내기) — 임베딩 칸은 빼고

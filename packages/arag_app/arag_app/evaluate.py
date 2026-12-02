@@ -468,6 +468,8 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
         "p_j4": result.get("p_j4"), "route_upgraded": result.get("route_upgraded", False),
         "upgrade_reason": result.get("upgrade_reason"), "verify": result.get("verify"),
         "refusal_retry": result.get("refusal_retry"),          # [bong][2026-12-01] 4회차
+        "graph": result.get("graph"),                          # [bong][2026-12-02] 온톨로지 2단계 — 그래프 사실 수 · 신호 · 기준일 (켰을 때만)
+        "evidence_sources": [evidence.get("source", "search") for evidence in result["evidence"]],   # [bong][2026-12-02] search | graph
     })
     return row
 
