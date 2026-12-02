@@ -13,6 +13,9 @@
 #          .venv/bin/python -m arag_app eval search --set mismatch --name s_mm # 검색 방식 비교
 #          .venv/bin/python -m arag_app eval packets --name base              # AC 판정 묶음
 #          .venv/bin/python -m arag_app eval score --name base                # AC 점수
+#          [bong][2026-12-02] 온톨로지 1단계 (온톨로지통합 설계서 5.5)
+#          .venv/bin/python -m arag_app --db agentic_rag_onto onto build [--force] [--doc 경조사] [--llm small]
+#          .venv/bin/python -m arag_app --db agentic_rag_onto onto status | show 대표이사 | export --out eval/kg/kg.jsonl
 # - 공통 옵션 : --config 경로 (default=./config.toml), --db 서비스 DB 이름 바꾸기
 #----------------------------------------------------------------------
 import argparse
@@ -31,6 +34,7 @@ from arag_parse import DocParserWrapper, Indexer, IndexerConfig
 from .config import DEFAULT_CONFIG_NAME, load_config
 from .evaluate import make_packets, report, run_eval, run_search_compare, score_ac   # [bong][2026-12-01] 2단계 평가
 from .evaluate import SET_NAMES     # [bong][2026-12-01] 평가셋 이름 (온톨로지 평가셋 onto 추가)
+from .kgbuild import run_build, run_export, run_show, run_status as run_onto_status   # [bong][2026-12-02] 온톨로지 구축
 from .pipeline import Pipeline
 
 
@@ -298,6 +302,27 @@ async def run_eval_command(config:dict, args)->int:
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-02] onto 명령 => build · status · show · export (kgbuild.py)
+# -in : config, args
+# -out: exit_code:int
+#----------------------------------------------------------------------
+async def run_onto_command(config:dict, args)->int:
+    assert "graph" in config, f'config 에 [graph] 절이 없음'
+    #-------------------------------------------------------------------
+    if args.action == "build":
+        return await run_build(config=config, args=args)
+    #-------------------------------------------------------------------
+    if args.action == "status":
+        return await run_onto_status(config=config)
+    #-------------------------------------------------------------------
+    if args.action == "show":
+        return await run_show(config=config, query=args.query)
+    #-------------------------------------------------------------------
+    out_path = args.out or os.path.join(os.path.dirname(config["eval"]["runs_dir"]), "kg", "kg_export.jsonl")
+    return await run_export(config=config, out_path=out_path)
+
+
+#----------------------------------------------------------------------
 # 명령줄 인자 정의
 # -out: argparse.ArgumentParser
 #----------------------------------------------------------------------
@@ -339,6 +364,17 @@ def build_arg_parser()->argparse.ArgumentParser:
     eval_parser.add_argument("--override", action="append", default=[],
                              help="설정 덮어쓰기 '절.키=값' (예: analyze.max_evidence=4, 여러 번 가능)")
 
+    # [bong][2026-12-02] onto — 온톨로지 그래프 구축 · 현황 · 보기 · 내보내기 (온톨로지통합 설계서 5.5)
+    onto_parser = commands.add_parser("onto", help="온톨로지 그래프")
+    onto_parser.add_argument("action", choices=["build", "status", "show", "export"])
+    onto_parser.add_argument("query", nargs="?", default="", help="show 로 찾을 이름 (id · 이름 · 별칭에 들어간 글자)")
+    onto_parser.add_argument("--force", action="store_true", help="build: 해시 · 판이 같아도 모두 다시 추출")
+    onto_parser.add_argument("--doc", default="", help="build: 경로에 이 글자가 들어간 문서만")
+    onto_parser.add_argument("--limit", type=int, default=0, help="build: 추출할 문서 수 제한 (0=전부)")
+    onto_parser.add_argument("--llm", default="", choices=["", "large", "small"], help="build: 추출 모델 (비우면 설정값)")
+    onto_parser.add_argument("--no-post", action="store_true", help="build: 후처리(버전 연결 · 합치기 · 상충) 건너뜀")
+    onto_parser.add_argument("--out", default="", help="export: 저장할 jsonl 경로")
+
     # obs replay-spool
     obs_parser = commands.add_parser("obs", help="실행 기록 관리")
     obs_parser.add_argument("action", choices=["replay-spool"])
@@ -369,6 +405,9 @@ def main():
     #-------------------------------------------------------------------
     elif args.command == "eval":
         exit_code = asyncio.run(run_eval_command(config=config, args=args))
+    #-------------------------------------------------------------------
+    elif args.command == "onto":
+        exit_code = asyncio.run(run_onto_command(config=config, args=args))     # [bong][2026-12-02]
     #-------------------------------------------------------------------
     elif args.command == "obs":
         exit_code = run_replay_spool(config=config)

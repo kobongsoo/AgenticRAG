@@ -1,0 +1,18 @@
+#----------------------------------------------------------------------
+# arag_extract — Extract 블록 (온톨로지통합 설계서 5.2) — 규정 문서 → 엔티티 · 관계, quote · 금액 원문 대조
+# - 설치 : uv pip install -e packages/arag_extract
+# - 의존 : arag_core 만
+#----------------------------------------------------------------------
+[project]
+name = "arag_extract"
+version = "0.1.0"
+description = "AgenticRAG extract 블록 (온톨로지 구축)"
+requires-python = ">=3.11"
+dependencies = ["arag_core"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_extract"]

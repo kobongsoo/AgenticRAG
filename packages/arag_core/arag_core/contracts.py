@@ -171,3 +171,39 @@ class Reasoning(Contract):
     missing: list[str] = []                 # 근거에서 확인되지 않은 항목 (J7 로 거른 뒤)
     plan: str = ""                          # 답변 구성 방향
     conflict_policy: str = ""
+
+
+#######################################################################################################
+# [bong][2026-12-02] 온톨로지 그래프 계약 — 엔티티 · 관계 (온톨로지통합 설계서 3장 · 4.2)
+# - Extract 블록의 출력이자 GraphWriteStore 포트의 입력
+# - id 규칙 : "<클래스 접두사>:<정규화된 이름>" (Plan/ontology/regulation_schema.yaml classes.*.prefix)
+#######################################################################################################
+
+#----------------------------------------------------------------------
+# 엔티티 하나 (노드)
+#----------------------------------------------------------------------
+class KgEntity(Contract):
+    schema_: Literal["arag.kg_entity/0"] = Field("arag.kg_entity/0", alias="schema")
+    id: str                                 # "rule:d_4ff5…:본인결혼" · "ben:경조금" · "amt:500000KRW:once"
+    type: str                               # 스키마 클래스 이름 "BenefitRule"
+    name: str                               # 사람이 읽는 이름 (BenefitRule 은 summary)
+    props: dict = {}                        # 클래스 속성 값 (스키마 properties 에 있는 것만)
+    aliases: list[str] = []                 # 원문에 나온 다른 표기
+    doc_ids: list[str] = []                 # 이 엔티티를 언급한 문서들 (공유 엔티티는 여러 개)
+
+
+#----------------------------------------------------------------------
+# 관계 하나 (화살표) — 원문 근거(quote · chunk_id)가 반드시 있다 (source="derived" 만 예외)
+#----------------------------------------------------------------------
+class KgRelation(Contract):
+    schema_: Literal["arag.kg_relation/0"] = Field("arag.kg_relation/0", alias="schema")
+    s: str                                  # 주어 엔티티 id
+    p: str                                  # 관계 이름 "HAS_AMOUNT"
+    o: str                                  # 목적어 엔티티 id
+    q: dict = {}                            # 관계 한정자 (APPROVED_BY 의 {"type": "전결"} 등)
+    doc_id: str = ""                        # 출처 문서 (derived 는 "")
+    chunk_id: str = ""                      # 근거 청크
+    section_id: int | None = None
+    quote: str = ""                         # 원문 근거 (청크 글 안에 있어야 저장됨)
+    confidence: float | None = None
+    source: Literal["llm", "rule", "derived"] = "llm"   # derived = 버전 연결 · 상충처럼 후처리로 만든 것

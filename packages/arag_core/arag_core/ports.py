@@ -240,3 +240,67 @@ class Recorder(Protocol):
     # 쌓인 기록을 모두 내보내고 닫기 (프로그램 끝날 때)
     #------------------------------------------------------------------
     def close(self) -> None: ...
+
+
+#######################################################################################################
+# [bong][2026-12-02] 그래프 저장소 — 구축용(쓰기) · 조회용(읽기) (온톨로지통합 설계서 4.1)
+# - 구현 : arag_adapters.MongoGraphStore (kg_entities · kg_relations · kg_doc_state 컬렉션)
+# - 엔티티 · 관계는 dict 로 주고받는다 (KgEntity · KgRelation 의 model_dump 모양, 엔티티는 _id = id)
+#######################################################################################################
+@runtime_checkable
+class GraphWriteStore(Protocol):
+
+    #------------------------------------------------------------------
+    # 문서마다 그래프 상태 (증분 구축 비교용)
+    # -out: states:dict = {doc_id: {"doc_hash": …, "extract_version": …, "status": …}}
+    #------------------------------------------------------------------
+    async def doc_states(self) -> dict[str, dict]: ...
+
+    #------------------------------------------------------------------
+    # 문서 하나의 그래프를 통째로 바꾸기 (트랜잭션)
+    # => 1) 이 문서의 관계 삭제 2) 엔티티에서 이 문서를 뺌 3) 새 엔티티 합쳐 넣기(upsert) 4) 새 관계 넣기 5) 상태 기록
+    # -in : doc_id, entities = KgEntity dict 목록, relations = KgRelation dict 목록, state = {"doc_hash", "extract_version", …}
+    #------------------------------------------------------------------
+    async def replace_doc_graph(self, doc_id:str, entities:list[dict], relations:list[dict], state:dict) -> None: ...
+
+    #------------------------------------------------------------------
+    # 후처리 관계(버전 연결 · 상충) 다시 쓰기 => source="derived" 를 모두 지우고 새로 넣는다
+    # -in : relations = KgRelation dict 목록 (source="derived")
+    #------------------------------------------------------------------
+    async def replace_derived(self, relations:list[dict]) -> None: ...
+
+    #------------------------------------------------------------------
+    # 엔티티 속성 일부 바꾸기 (버전 연결 뒤 valid_to 등)
+    # -in : entity_id, props = {"valid_to": "2025-03-31"}
+    #------------------------------------------------------------------
+    async def set_entity_props(self, entity_id:str, props:dict) -> None: ...
+
+    #------------------------------------------------------------------
+    # 두 엔티티 합치기 => drop_id 를 가리키는 관계를 keep_id 로 바꾸고, 별칭 · 문서를 합친 뒤 drop_id 를 지운다
+    #------------------------------------------------------------------
+    async def merge_entities(self, keep_id:str, drop_id:str) -> None: ...
+
+    #------------------------------------------------------------------
+    # 어느 문서에도 속하지 않는 엔티티 지우기
+    # -out: removed:int
+    #------------------------------------------------------------------
+    async def prune_orphans(self) -> int: ...
+
+
+@runtime_checkable
+class GraphStore(Protocol):
+
+    #------------------------------------------------------------------
+    # 엔티티 읽기
+    # -in : entity_ids = ['ben:경조금', …]
+    # -out: entities:list = [엔티티 dict, …] (있는 것만)
+    #------------------------------------------------------------------
+    async def entities(self, entity_ids:list[str]) -> list[dict]: ...
+
+    #------------------------------------------------------------------
+    # 이웃 관계 (1홉)
+    # -in : entity_ids, predicates = None 이면 모두, direction = 'out' | 'in' | 'both'
+    # -out: relations:list = [관계 dict, …]
+    #------------------------------------------------------------------
+    async def neighbors(self, entity_ids:list[str], *, predicates:list[str]|None=None, direction:str="both",
+                        limit:int=200) -> list[dict]: ...

@@ -23,6 +23,8 @@ ALLOWED_IMPORTS = {
     # [bong][2026-12-01] 4단계 블록
     "arag_query": {"pydantic", "arag_core"},
     "arag_verify": {"pydantic", "arag_core"},
+    # [bong][2026-12-02] 온톨로지 1단계 블록
+    "arag_extract": {"pydantic", "arag_core"},
 }
 
 
