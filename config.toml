@@ -36,15 +36,15 @@ sentence_endings = "ko"        # 문장 끝 판정 — ko = 마침표 외에 마
 format = "md"                  # 청크 text 를 마크다운으로 (4.1 "청크 출력 형식") — 표가 | 표 | 로 나와 LLM 이 읽기 쉬움
 
 [index]                        # 색인 (4.2) — 평가 색인 = 평가 문서 18 + 방해 문서 9 (11.1)
-roots = ["dataset/doc", "dataset/doc1"]   # 색인할 폴더들 (doc = 평가 문서, doc1 = 방해 문서)
+roots = ["dataset/회사문서", "dataset/회사문서_방해문서"]   # 색인할 폴더들 (doc = 평가 문서, doc1 = 방해 문서)
 card_chars = 300               # 문서 요약 카드 글자 수 (문서 제목 + 앞 청크들로 만든 카드 — 재검색 때 J8 문서 고르기 보기로 씀)
 prune = true                   # 폴더에서 사라진 문서를 색인에서 지움 (false 면 남겨 둠, CLI --no-prune 로도 끔)
 default_groups = ["all"]       # 아래 ACL 규칙에 안 걸리는 문서가 받을 열람 그룹
 
 [index.acl]                    # 폴더(앞부분) → 볼 수 있는 그룹 (가장 길게 맞는 규칙 하나만 적용)
-"dataset/doc"  = ["all"]       # 평가 문서 — 모두 열람
-"dataset/doc1" = ["all"]       # 방해 문서 — 모두 열람
-"dataset/doc2" = ["all"]       # [bong][2026-12-01] 새 판 규정 4개 (온톨로지 평가 전용, --db agentic_rag_onto 에만 색인 — 온톨로지통합 설계서 9.1)
+"dataset/회사문서"  = ["all"]       # 평가 문서 — 모두 열람
+"dataset/회사문서_방해문서" = ["all"]       # 방해 문서 — 모두 열람
+"dataset/회사문서_새판" = ["all"]       # [bong][2026-12-01] 새 판 규정 4개 (온톨로지 평가 전용, --db agentic_rag_onto 에만 색인 — 온톨로지통합 설계서 9.1)
 
 [embed]                        # 4.2.2 — A30 vLLM 임베딩 서버 (OpenAI 호환 /v1/embeddings)
 url = "http://10.10.4.10:18002/v1/embeddings"   # 임베딩 API 주소
@@ -135,7 +135,7 @@ evalset_onto = "dataset/eval/evalset_ontology_v1.jsonl"
 judge_guide_onto = "eval/ac_judge_guide_onto.md"          # [bong][2026-12-01] 온톨로지 유형 판정 지침 (기본 지침 eval/ac_judge_guide.md 에 더해 읽음)
 runs_dir = "eval/runs"         # 결과 (평가셋 질문 · 답이 들어 있어 git 제외)
 doc_prefix = "dataset/"        # 평가셋 doc_paths 앞에 붙여 색인 path 와 맞춤
-distractor_prefix = "dataset/doc1/"   # 방해 문서 폴더 — 검색 결과에 이 폴더 문서가 몇 개 섞였는지 셈
+distractor_prefix = "dataset/회사문서_방해문서/"   # 방해 문서 폴더 — 검색 결과에 이 폴더 문서가 몇 개 섞였는지 셈
 
 #======================================================================
 # [bong][2026-12-01] 3단계 — complex 경로 (Summarize · Aggregate · Reason · 되돌이)
@@ -215,7 +215,7 @@ gate = true                     # [bong][2026-12-02] 신호(규정 2개 이상 �
 gate_qtypes = ["multi_doc", "compare"]   # 늘 붙일 J1 유형
 
 [graph.build]                   # 5장 — onto build
-roots = ["dataset/doc", "dataset/doc2"]   # 추출할 폴더 (doc1 방해 문서는 제외)
+roots = ["dataset/회사문서", "dataset/회사문서_새판"]   # 추출할 폴더 (doc1 방해 문서는 제외)
 formats = ["doc", "docx"]       # 규정 문서 형식만 (PDF 매뉴얼 · 청탁금지법 사례집 · pptx 는 이번 범위 밖 — 설계서 1.3)
 schema = "Plan/ontology/regulation_schema.yaml"   # 스키마 (설정 폴더 기준)
 llm = "large"                   # large = 27B(MTP 켬 → JSON 형식 강제 없이 프롬프트로) | small = 4B(json_schema)
