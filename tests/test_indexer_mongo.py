@@ -31,9 +31,9 @@ MONGO_URI = "mongodb://127.0.0.1:27017/?directConnection=true"
 
 # 형식이 다른 작은 문서 3개 (doc · hwp(평문 폴백) · pdf)
 SAMPLE_FILES = [
-    "dataset/doc/14.유형자산관리지침_19.03.29.doc",
-    "dataset/doc1/110930(개인정보보호과)개인정보보호법_전면시행.hwp",
-    "dataset/doc1/SPRI_AI_Brief_2023년12월호_F.pdf",
+    "dataset/회사문서/14.유형자산관리지침_19.03.29.doc",          # [bong][2026-12-05] 폴더 이름 doc → 회사문서
+    "dataset/회사문서_방해문서/110930(개인정보보호과)개인정보보호법_전면시행.hwp",   # [bong][2026-12-05] doc1 → 회사문서_방해문서
+    "dataset/회사문서_방해문서/SPRI_AI_Brief_2023년12월호_F.pdf",
 ]
 
 
