@@ -18,13 +18,15 @@
 #--------------------------------------------------------------------------------
 import time
 
-from arag_adapters import (BgeEmbedder, JevHttpDecider, MongoChunkStore, MongoSearchStore, OpenAICompatLLM,
-                           VllmReranker)
+from arag_adapters import (BgeEmbedder, JevHttpDecider, MongoChunkStore, MongoGraphStore, MongoSearchStore,
+                           OpenAICompatLLM, VllmReranker)
 from arag_aggregate import Aggregate, AggregateConfig, AggregateInput
 from arag_analyze import Analyze, AnalyzeConfig, AnalyzeInput
 from arag_core.contracts import Note
 from arag_core.recorder import NOOP_RECORDER
 from arag_generate import Generate, GenerateConfig, GenerateInput, REFUSAL_TEXT
+from arag_core.contracts import Evidence                                         # [bong][2026-12-02] 그래프 근거 만들기
+from arag_graph import GraphExpand, GraphExpandConfig, GraphExpandInput, graph_gate   # [bong][2026-12-02] 온톨로지 2단계
 from arag_query import QueryAnalyze, QueryAnalyzeConfig, QueryAnalyzeInput     # [bong][2026-12-01] 4단계
 from arag_reason import Reason, ReasonConfig, ReasonInput
 from arag_replan import Replan, ReplanConfig, ReplanInput
@@ -84,6 +86,8 @@ class Pipeline:
         self.replan = blocks["replan"]
         self.query = blocks["query"]            # [bong][2026-12-01]
         self.verify = blocks["verify"]
+        self.graph = blocks.get("graph")        # [bong][2026-12-02] GraphExpand — [graph] enabled 일 때만 (없으면 None)
+        self.graph_config = dict(config.get("graph", {}))
         self.routing_config = dict(config.get("routing", {}))
         self.verify_config = dict(config.get("verify", {}))
         self.chunks = chunks
@@ -190,7 +194,27 @@ class Pipeline:
                                   cfg=VerifyConfig(fail_threshold=config["jev"]["thresholds"]["verify"]))
 
         closers = [embedder, search, reranker, chunks, jev, qwen_large, qwen_small]
+
+        #==============================================================
+        # [bong][2026-12-02] 온톨로지 그래프 (온톨로지통합 설계서 6.6) — enabled 일 때만 블록을 만든다
+        #   => 꺼 두면 블록도 저장소 연결도 없어서 지금 경로와 완전히 같다 (2단계 끝 기준)
+        #==============================================================
+        graph_config = dict(config.get("graph", {}))
+        graph_config.update(overrides.get("graph", {}))
+        if graph_config.get("enabled", False):
+            graph_store = MongoGraphStore(uri=mongo_config["uri"], db=mongo_config["db"],
+                                          entities=graph_config.get("entities", "kg_entities"),
+                                          relations=graph_config.get("relations", "kg_relations"))
+            blocks["graph"] = GraphExpand(store=graph_store, recorder=recorder,
+                                          cfg=GraphExpandConfig(link_limit=graph_config.get("link_limit", 10),
+                                                                max_facts=graph_config.get("max_facts", 30),
+                                                                max_sections=graph_config.get("max_sections", 4),
+                                                                time_filter=graph_config.get("time_filter", True),
+                                                                conflict_edges=graph_config.get("conflict_edges", True)))
+            closers.append(graph_store)
+        #==============================================================
         pipeline = Pipeline(blocks=blocks, chunks=chunks, closers=closers, config=config, recorder=recorder)
+        pipeline.graph_config = graph_config
         pipeline.retrieve_config = retrieve_config
         pipeline.analyze_config = analyze_config
         pipeline.agent_config = sections["agent"]
@@ -571,6 +595,22 @@ class Pipeline:
         degraded.extend(analyze_output.degraded)
         evidence = list(analyze_output.evidence)
 
+        #==============================================================
+        # [bong][2026-12-02] 3-1) 그래프 근거 더하기 (온톨로지통합 설계서 6장) — [graph] enabled 일 때만
+        #   => 검색 근거는 그대로 두고 뒤에 [구조화 사실] 근거 하나 + 출처 청크를 더한다
+        #   => analyze_output.evidence 도 바꿔 complex 경로(첫 라운드를 이어받음)에도 들어가게 한다
+        #==============================================================
+        graph_signals:dict = {}
+        if self.graph is not None:
+            stage_start = time.perf_counter()
+            evidence, graph_info = await self._graph_expand(question=question, qtype=query_output.qtype,
+                                                            evidence=evidence, degraded=degraded)
+            timings["graph"] = (time.perf_counter() - stage_start) * 1000
+            analyze_output.evidence = evidence
+            route_info["graph"] = graph_info
+            graph_signals = graph_info.get("signals", {})
+        #==============================================================
+
         # 4) 경로 — J1 유형 · J4 · 근거 양 (5장 simple 조건)
         stage_start = time.perf_counter()
         p_j4 = await self._judge_j4(question=query_text, evidence=evidence, counts=counts, degraded=degraded)
@@ -580,6 +620,14 @@ class Pipeline:
         is_short = len(evidence) <= routing["simple_max_evidence"] and evidence_tokens <= routing["simple_max_tokens"]
         is_easy = p_j4 is not None and p_j4 >= routing["simple_threshold"]
         route = "simple" if (is_simple_type and is_short and is_easy) else "complex"
+        # [bong][2026-12-02] 그래프 신호 — 상충 · 여러 규정 · 판 비교면 complex (온톨로지통합 설계서 6.5)
+        if self.graph is not None and self.graph_config.get("route_signals", True):
+            has_conflict = graph_signals.get("conflicts", 0) > 0
+            spans_docs = graph_signals.get("docs", 0) >= 2
+            wants_history = route_info.get("graph", {}).get("want_history", False)
+            if route == "simple" and (has_conflict or spans_docs or wants_history):
+                route = "complex"
+                route_info["upgrade_reason"] = "graph_signals"
         reason_llm = query_output.qtype in routing["reason_types"]       # 27B 추론은 계산 · 비교 유형만 (6.6-2)
         # [bong][2026-12-01] 계산 유형만 다른 프롬프트 판 (config routing.calc_prompt, 비우면 그대로) — A026 처럼
         #   "규정의 공식에 질문의 값을 넣어 계산" 하는 질문을 g2 는 "문서에 없다" 며 거절한다
@@ -649,6 +697,87 @@ class Pipeline:
         return await self._apply_verify(result=retried_result, question=question, history=history,
                                         evidence=evidence_for_verify, extra_input=extra_input,
                                         counts=retried_result["counts"])
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-02] 그래프 근거 만들기 (온톨로지통합 설계서 6.4 — 조립기 몫)
+    # => 1) GraphExpand 로 사실 · 출처 청크를 받는다
+    #    2) 출처 청크를 ChunkStore 로 읽어 근거로 (검색 근거 뒤, source="graph")
+    #    3) 사실들을 [구조화 사실] 근거 하나로 — 사실마다 출처 근거 번호 [출처 En] 를 붙인다
+    #    4) 그래프 근거 합이 max_tokens 를 넘지 않게 (넘는 출처 청크 · 사실은 뺀다)
+    # -in : question, qtype, evidence = 검색 근거 (Evidence 목록), degraded = 실패 표시 (더함)
+    # -out: (evidence:list = 검색 근거 + 그래프 근거, graph_info:dict = 실행 기록용)
+    #------------------------------------------------------------------
+    async def _graph_expand(self, question:str, qtype, evidence:list, degraded:list):
+        max_tokens = self.graph_config.get("max_tokens", 1500)
+        chunk_ids:list = []
+        for evidence_item in evidence:
+            chunk_ids.extend(evidence_item.chunk_ids)
+        graph_output = await self.graph.run(GraphExpandInput(question=question, qtype=qtype, chunk_ids=chunk_ids,
+                                                             today=self.graph_config.get("today", "")))
+        degraded.extend(graph_output.degraded)
+        graph_info = {"facts": len(graph_output.facts), "extra_chunks": 0, "as_of": graph_output.as_of,
+                      "want_history": graph_output.want_history, "template": graph_output.template,
+                      "signals": graph_output.signals, "entry_ids": graph_output.entry_ids[:10],
+                      "status": graph_output.status, "used": False, "gate": None}
+        if len(graph_output.facts) == 0:
+            return evidence, graph_info
+
+        # [bong][2026-12-02] 신호가 있을 때만 붙인다 (graph.gate — 3단계 다음 회차, v2 퇴행 −0.017 대책)
+        if self.graph_config.get("gate", True):
+            gate_reason = graph_gate(question=question, qtype=qtype, signals=graph_output.signals,
+                                     qtypes=self.graph_config.get("gate_qtypes", ["multi_doc", "compare"]))
+            graph_info["gate"] = gate_reason
+            if gate_reason is None:
+                graph_info["signals"] = {}          # 붙이지 않으면 경로 신호도 쓰지 않는다
+                return evidence, graph_info
+        graph_info["used"] = True
+
+        # 1) 청크 → 근거 번호 (검색 근거에 이미 있는 청크는 그 번호)
+        eid_by_chunk:dict = {}
+        for evidence_item in evidence:
+            for chunk_id in evidence_item.chunk_ids:
+                eid_by_chunk.setdefault(chunk_id, evidence_item.eid)
+        next_no = len(evidence) + 2                     # E(n+1) 은 [구조화 사실], 출처 청크는 그 뒤
+        used_tokens = 0
+
+        # 2) 출처 청크 읽기
+        source_evidence:list = []
+        for extra in graph_output.extra_chunks:
+            doc_id = extra["doc_id"]
+            chunk_no = int(extra["chunk_id"].rsplit(":", 1)[1])
+            chunk_refs = await self.chunks.neighbor_chunks(doc_id, chunk_no, 0, 0)
+            if len(chunk_refs) == 0:
+                continue
+            chunk_ref = chunk_refs[0]
+            chunk_tokens = chunk_ref.tokens or len(chunk_ref.text) // 2
+            if used_tokens + chunk_tokens > max_tokens * 2 // 3:      # 출처 청크는 상한의 2/3 까지 (사실 글 자리를 남김)
+                continue
+            used_tokens += chunk_tokens
+            eid = f'E{next_no}'
+            next_no += 1
+            eid_by_chunk[extra["chunk_id"]] = eid
+            source_evidence.append(Evidence(eid=eid, doc_id=doc_id, doc_title=chunk_ref.doc_title,
+                                            section_id=chunk_ref.section_id, path=list(chunk_ref.path),
+                                            chunk_ids=[chunk_ref.chunk_id], text=chunk_ref.text, tokens=chunk_tokens,
+                                            source="graph"))
+
+        # 3) [구조화 사실] 근거
+        header = (f'[구조화 사실 — 기준일 {graph_output.as_of}, 회사 규정에서 자동 추출, 원문과 다르면 원문을 따름]')
+        lines:list = [header]
+        for fact in graph_output.facts:
+            line = f'- {fact.text}'
+            if fact.chunk_id and fact.chunk_id in eid_by_chunk:
+                line += f' [출처 {eid_by_chunk[fact.chunk_id]}]'
+            if used_tokens + len(line) // 2 > max_tokens:
+                break
+            used_tokens += len(line) // 2
+            lines.append(line)
+        fact_text = "\n".join(lines)
+        fact_evidence = Evidence(eid=f'E{len(evidence) + 1}', doc_id="graph", doc_title="구조화 사실 (온톨로지)",
+                                 chunk_ids=[], text=fact_text, tokens=len(fact_text) // 2, source="graph")
+        graph_info["extra_chunks"] = len(source_evidence)
+        graph_info["fact_lines"] = len(lines) - 1
+        return evidence + [fact_evidence] + source_evidence, graph_info
 
     #------------------------------------------------------------------
     # [bong][2026-12-01] 거절 재시도 — 정답률 개선 4회차 (Plan/AgenticRAG_정답률개선_설계서 B3 · B4)
@@ -875,7 +1004,8 @@ class Pipeline:
         for item in evidence:
             evidence_rows.append({"eid": item.eid, "doc_id": item.doc_id, "doc_title": item.doc_title,
                                   "chunk_ids": item.chunk_ids, "rel": item.rel, "round": item.round,
-                                  "tokens": item.tokens, "text": item.text})
+                                  "tokens": item.tokens, "text": item.text,
+                                  "source": item.source})      # [bong][2026-12-02] search | graph (온톨로지 2단계 — 평가에서 그래프 근거를 가려내려고)
 
         answer = ""
         refused = None

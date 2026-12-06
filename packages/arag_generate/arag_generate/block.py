@@ -108,6 +108,13 @@ CALC_INSTRUCTION = (
     "이 경우 거절하지 말고 [계산 확인]이나 [추론 결과]의 계산 값과 쓰인 공식으로 답하라."
 )
 
+# [bong][2026-12-02] 그래프 근거가 있을 때만 덧붙이는 지시 (온톨로지통합 설계서 6.5 — 세 줄)
+GRAPH_INSTRUCTION = (
+    "- [구조화 사실] 근거는 규정 원문에서 자동 추출한 것이다. 원문 근거와 다르면 원문을 따르라.\n"
+    "- 질문의 기준일에 유효한(현행) 규정으로 답하고, 대체된 이전 판은 '이전 기준' 으로만 밝혀라.\n"
+    "- 상충이 표시되어 있으면 두 규정을 모두 밝히고 확인이 필요하다고 안내하라."
+)
+
 # 프롬프트 판 → (지시, complex 덧붙임) — 설정 [generate].prompt 로 고른다 (비교 · 되돌리기용)
 PROMPTS = {
     "g2": (SYSTEM_PROMPT, COMPLEX_INSTRUCTION),
@@ -156,6 +163,7 @@ class GenerateInput(Contract):
     direct: bool = False                    # True 면 근거 없이 잡담 답 (J0)
     avoid_sentences: list[str] = []         # 근거로 확인되지 않아 빼야 할 문장 (6.8)
     prompt: str | None = None               # [bong][2026-12-01] 이번만 프롬프트 판 (None = 설정값) — 계산 유형만 g4 (거절 3문항 수정)
+    graph: bool = False                     # [bong][2026-12-02] 그래프 근거가 들어 있으면 True — GRAPH_INSTRUCTION 을 덧붙인다 (온톨로지 2단계)
 
 
 class GenerateOutput(Contract):
@@ -328,6 +336,14 @@ class Generate:
         #   => 문서에는 산정 공식만 있고 질문의 값(20km · 1,600원)이 없어 27B 가 "문서에 없다" 며 거절했다
         if self._has_calc(inp.reasoning):
             system_prompt = system_prompt + "\n" + CALC_INSTRUCTION
+        # [bong][2026-12-02] 그래프 근거가 있을 때만 (온톨로지통합 설계서 6.5) — 꺼 두면 프롬프트가 지금과 같다
+        has_graph_evidence = inp.graph
+        for evidence_item in inp.evidence:
+            if evidence_item.source == "graph":
+                has_graph_evidence = True           # 근거에 그래프가 끼어 있으면 스스로 켠다 (경로마다 GenerateInput 을 고치지 않으려고)
+                break
+        if has_graph_evidence:
+            system_prompt = system_prompt + "\n" + GRAPH_INSTRUCTION
         messages = [{"role": "system", "content": system_prompt},
                     {"role": "user", "content": self._make_user_content(inp)}]
 

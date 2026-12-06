@@ -10,7 +10,7 @@ name = "arag_app"
 version = "0.1.0"
 description = "AgenticRAG 조립기 · CLI"
 requires-python = ">=3.11"
-dependencies = ["arag_core", "arag_adapters", "arag_parse"]
+dependencies = ["arag_core", "arag_adapters", "arag_parse", "arag_extract", "arag_graph", "pyyaml"]   # [bong][2026-12-02] 온톨로지 구축 (arag_extract · 스키마 YAML)
 
 [project.scripts]
 agentic-rag = "arag_app.cli:main"

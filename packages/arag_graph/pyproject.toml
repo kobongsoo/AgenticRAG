@@ -1,0 +1,18 @@
+#----------------------------------------------------------------------
+# arag_graph — GraphExpand 블록 (온톨로지통합 설계서 6장) — 질문 · 근거 → 그래프 사실 + 출처 청크
+# - 설치 : uv pip install -e packages/arag_graph
+# - 의존 : arag_core 만
+#----------------------------------------------------------------------
+[project]
+name = "arag_graph"
+version = "0.1.0"
+description = "AgenticRAG graph 블록 (온톨로지 질의 통합)"
+requires-python = ">=3.11"
+dependencies = ["arag_core"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_graph"]

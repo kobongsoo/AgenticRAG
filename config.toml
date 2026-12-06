@@ -196,3 +196,34 @@ retry_order = "rank"           # [bong][2026-12-01] 재시도 근거 순서 rel(
 enabled = true                 # false 면 검증을 건너뜀 (J9 호출 없음)
 action = "mark"                # mark(기록만) | regenerate(걸린 문장 빼고 1회 다시) | delete(그래도 걸리면 지움)
                                # => J9 가 맞는 답의 문장도 8% 를 걸러 내서 기본은 mark (5단계에서 보정)
+
+#======================================================================
+# [bong][2026-12-02] 온톨로지 그래프 (Plan/AgenticRAG_온톨로지통합_설계서_20261201.md 6.6)
+# - 1단계: 구축만 ([graph.build]). 질의 통합(enabled 등)은 2단계에서 쓴다
+#======================================================================
+[graph]
+enabled = false                 # 2단계 — 질의 때 그래프 근거를 더할지 (기본 끔: 켜도 근거가 늘 뿐 기존 단계는 그대로)
+entities = "kg_entities"        # 엔티티 컬렉션
+relations = "kg_relations"      # 관계 컬렉션
+# [bong][2026-12-02] 2단계 — 질의 통합 (GraphExpand 블록 · pipeline._graph_expand). 평가 때 --override graph.enabled=true 로 켠다
+link_limit = 10                 # 질문 글에서 찾을 입구 엔티티 수
+max_facts = 30                  # 그래프 사실 상한 (지급기준 수)
+max_sections = 4                # 그래프로 새로 더할 출처 청크 수 (검색 근거에 없는 것)
+max_tokens = 1500               # 그래프 근거(구조화 사실 + 출처 청크) 토큰 상한
+route_signals = true            # 상충 · 여러 규정 · 판 비교 신호면 complex 로 (ablation 용)
+time_filter = true              # 기준일로 대체된 판 거르기 (ablation 용)
+conflict_edges = true           # 상충 관계 쓰기 (ablation 용)
+gate = true                     # [bong][2026-12-02] 신호(규정 2개 이상 · 연도 · 판 비교 · 열거 · 상충 · 아래 유형)가 있을 때만 그래프 근거를 붙임 — 3단계 v2 −0.017 대책
+gate_qtypes = ["multi_doc", "compare"]   # 늘 붙일 J1 유형
+
+[graph.build]                   # 5장 — onto build
+roots = ["dataset/회사문서", "dataset/회사문서_새판"]   # 추출할 폴더 (doc1 방해 문서는 제외)
+formats = ["doc", "docx"]       # 규정 문서 형식만 (PDF 매뉴얼 · 청탁금지법 사례집 · pptx 는 이번 범위 밖 — 설계서 1.3)
+schema = "Plan/ontology/regulation_schema.yaml"   # 스키마 (설정 폴더 기준)
+llm = "large"                   # large = 27B(MTP 켬 → JSON 형식 강제 없이 프롬프트로) | small = 4B(json_schema)
+extract_version = "kg/0"        # 추출 판 — 바꾸면 모든 문서를 다시 추출 (프롬프트 판이 뒤에 붙는다)
+max_group_tokens = 700          # 한 번에 보낼 절 묶음 크기 (토큰) — [bong][2026-12-02] 1500 → 700 (400 은 의료비 관계 재현율 0.93 → 0.57 이라 되돌림)
+max_tokens = 4000               # 추출 출력 상한 — [bong][2026-12-02] 2500 → 4000 (의료비 · 취업규칙에서 2500 에 걸림)
+merge = true                    # 비슷한 엔티티 합치기 (임베딩 + Jev)
+merge_cosine = 0.92             # 합칠 후보: 같은 타입 · 이름 임베딩 코사인 이 이상
+merge_jev = 0.85                # 합침: Jev "같은 대상인가" 확률 이 이상 — [bong][2026-12-02] 0.7 → 0.85 (퇴직금↔퇴직연금 0.72 · 가족돌봄휴직↔휴가 0.80 · 임직원↔임원 0.74 를 잘못 합침, 맞는 쌍은 0.90 안팎)

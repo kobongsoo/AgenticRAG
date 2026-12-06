@@ -28,3 +28,5 @@ tools/qwen_bench/results/
 # 평가 실행 결과 — 평가셋 질문 · 답 · 판정이 들어 있다
 /eval/runs/
 /eval/ac/
+# [bong][2026-12-02] 온톨로지 정답 그래프 · 구축 보고 — 회사 규정 원문 인용이 들어 있어 올리지 않는다
+/eval/kg/
