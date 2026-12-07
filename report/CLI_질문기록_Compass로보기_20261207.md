@@ -131,7 +131,7 @@ verify         verify              854.8     sentences [p 0.17 ok false ...]
 | `parent_id` | 어느 단계 안에서 일어난 호출인지 |
 | `started_at` | 시작 시각(UTC) — **이 값으로 정렬하면 실행 순서** |
 | `duration_ms` | 걸린 시간 |
-| `service_ms` | 서버가 알려 준 처리 시간 (네트워크 뺀 값) |
+| `service_ms` | 호출 시간. `jev.batch` 만 서버가 알려 준 처리 시간(네트워크 뺀 값, 나머지는 `wait_ms`)이고, LLM(`qwen_*.chat`) · `embed.batch` · `rerank` 는 요청~응답을 이쪽에서 잰 값(네트워크 포함) [2026-12-07 고침] |
 | `tokens_in` · `tokens_out` | LLM 호출의 입력 · 출력 토큰 |
 | `ttft_ms` [2026-12-07] | 첫 토큰까지 걸린 시간(ms) = 요청~응답 − 서버 생성 시간. `qwen_large.chat` · `generate` span 에 있음 |
 | `tps` [2026-12-07] | 생성 속도(토큰/초), 서버(mlx_vlm)가 잰 값 |
