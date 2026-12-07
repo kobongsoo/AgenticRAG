@@ -25,7 +25,7 @@ from arag_core.contracts import Conflict, Contract, Evidence, Fact, Reasoning, T
 from arag_core.errors import PortError
 from arag_core.formatting import format_evidence, format_facts   # [bong][2026-12-01] 공용 서식
 from arag_core.recorder import NOOP_RECORDER
-from arag_core.textutil import has_cjk_ideograph, is_refusal_text
+from arag_core.textutil import find_foreign_chars, find_foreign_spans, is_refusal_text   # [bong][2026-12-07] has_cjk_ideograph → 근거에 없는 외국 글자만
 
 __all__ = ["GenerateConfig", "GenerateInput", "GenerateOutput", "Generate", "REFUSAL_TEXT", "is_refusal",
            "fill_refusal_text", "PROMPTS"]
@@ -122,6 +122,17 @@ GRAPH_INSTRUCTION = (
     "- 상충이 표시되어 있으면 두 규정을 모두 밝히고 확인이 필요하다고 안내하라."
 )
 
+CITATION_ID_PATTERN = re.compile(r"E\d+")   # [bong][2026-12-07] 답 속 근거 번호 (고쳐 쓴 뒤 번호가 그대로인지 확인)
+
+# [bong][2026-12-07] 답에 근거에 없는 한자 · 가나가 섞였을 때 그 부분만 고치게 하는 말
+# => {spans} = 「方式进行」, 「如下」 처럼 짚은 덩어리, {answer} = 처음 답
+# => 처음 대화에 이어 "다시 써라" 하면 qwen4 가 앞 답을 글자 그대로 베꼈다 (D008 확인)
+#    그래서 근거 없이 짧은 교정 요청 하나로 따로 보낸다 (qwen4 4건 모두 고쳐짐, 근거 번호 유지)
+FOREIGN_REWRITE_INSTRUCTION = (
+    "아래 글에서 {spans} 부분은 한국어가 아니다. 그 부분만 같은 뜻의 자연스러운 한국어로 바꾸고"
+    "(필요 없는 말이면 지우고), 나머지 글자 · 숫자 · [E1] 같은 번호는 그대로 두어라. 고친 글만 출력하라.\n\n{answer}"
+)
+
 # 프롬프트 판 → (지시, complex 덧붙임) — 설정 [generate].prompt 로 고른다 (비교 · 되돌리기용)
 PROMPTS = {
     "g2": (SYSTEM_PROMPT, COMPLEX_INSTRUCTION),
@@ -159,7 +170,7 @@ class GenerateConfig:
     max_tokens:int = 600            # 답 상한 (설계서 9장 [llm.max_tokens] generate)
     prompt:str = PROMPT_VERSION     # [bong][2026-12-01] 프롬프트 판 'g2' | 'g3'
     thinking:bool = False           # simple 은 thinking 끔 (4.5.1)
-    retry_on_cjk:bool = True        # 한자 섞이면 1회 재생성
+    retry_on_cjk:bool = True        # 근거에 없는 한자 · 가나가 섞이면 1회 고쳐 쓰기 [bong][2026-12-07]
     history_turns:int = 2           # 이전 대화 몇 턴까지 넣을지
     # [bong][2026-12-07] config.toml [generate] 에 직접 쓴 프롬프트 글 — 비어 있으면 코드의 판(prompt)을 쓴다
     #   => 모델마다 맞는 프롬프트가 달라서 코드를 고치지 않고 설정에서 글을 바꾸려고
@@ -195,7 +206,7 @@ class GenerateOutput(Contract):
     refused: bool = False                   # 거절 답인지
     citations: list[dict] = []              # [{"eid","doc_id","doc_title","chunk_ids","page_from","page_to"}]
     removed_citations: list[str] = []       # 근거에 없는 번호라 지운 것
-    retried: bool = False                   # 한자 때문에 다시 생성했는지
+    retried: bool = False                   # 한자 · 가나 때문에 고쳐 쓰게 했는지
     llm_calls: int = 0
     tokens_in: int = 0
     tokens_out: int = 0
@@ -392,11 +403,15 @@ class Generate:
         with self.recorder.span("generate", stage="generate", kind="stage") as span:
             output = GenerateOutput(prompt_version=prompt_version)      # [bong][2026-12-01] 실제 쓴 판
             try:
-                # 2) 생성 (한자가 섞이면 1회 더)
+                # 2) 생성
                 result = await self._chat(messages=messages, output=output)
-                if self.cfg.retry_on_cjk and has_cjk_ideograph(result.text):
-                    output.retried = True
-                    result = await self._chat(messages=messages, output=output)
+                #==============================================================
+                # [bong][2026-12-07] 근거에 없는 한자 · 가나가 섞이면 그 부분만 고치게 1회 더
+                # => 예전에는 같은 메시지를 다시 보냈는데 temperature 0 이라 같은 답이 또 나왔다 (q4p2 4문항 그대로)
+                # => 근거에 원래 있는 표기(甲 · 乙)는 세지 않는다
+                #==============================================================
+                if self.cfg.retry_on_cjk:
+                    result = await self._rewrite_foreign(result=result, evidence=inp.evidence, output=output)
             except PortError as e:
                 span.set(status="error", error=str(e))
                 return GenerateOutput(status="error", error=str(e))
@@ -436,6 +451,61 @@ class Generate:
         output.answer = result.text.strip()
         output.refused = False
         return output
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-07] 답에 근거에 없는 한자 · 가나가 섞였으면 그 부분만 한국어로 고치게 1회 더 부르기
+    # => 처음 대화(근거 포함)에 잇지 않고 짧은 교정 요청 하나로 보낸다 — 이어 보내면 앞 답을 그대로 베낌
+    # => 고친 글의 외국 글자가 더 적고 근거 번호가 그대로일 때만 바꾼다 (아니면 처음 답 유지)
+    # -in : result = 처음 답 LLMResult
+    # -in : evidence = 근거 목록 (여기 있는 글자는 써도 됨)
+    # -in : output = GenerateOutput (retried · 토큰 누적)
+    # -out: 고른 LLMResult (처음 답 또는 고친 답)
+    #------------------------------------------------------------------
+    async def _rewrite_foreign(self, result, evidence:list, output:GenerateOutput):
+        # 1) 근거 글 전체 — 이 안에 있는 글자는 외국 글자로 세지 않음
+        evidence_texts = [evidence_item.text for evidence_item in evidence]   # 근거마다 본문만
+        allowed_text = "\n".join(evidence_texts)
+
+        # 2) 섞인 외국 글자 덩어리 찾기 — 없으면 처음 답 그대로
+        first_answer = result.text.strip()
+        foreign_spans = find_foreign_spans(text=first_answer, allowed_text=allowed_text)
+        if len(foreign_spans) == 0:
+            return result
+
+        # 3) 짚은 덩어리만 고치라는 교정 요청 하나로 부름
+        output.retried = True
+        quoted_spans = []
+        for foreign_span in foreign_spans:
+            quoted_spans.append(f"「{foreign_span}」")                     # 「方式进行」 처럼 짚어 줌
+        rewrite_content = FOREIGN_REWRITE_INSTRUCTION.format(spans=", ".join(quoted_spans), answer=first_answer)
+        rewrite_messages = [{"role": "user", "content": rewrite_content}]
+        rewrite_result = await self._chat(messages=rewrite_messages, output=output)
+        rewritten_answer = rewrite_result.text.strip()
+
+        # 4) 나아졌을 때만 바꿈 — 외국 글자가 줄고 · 비지 않고 · 근거 번호 [E1] 들이 그대로
+        first_count = len(find_foreign_chars(text=first_answer, allowed_text=allowed_text))
+        rewritten_count = len(find_foreign_chars(text=rewritten_answer, allowed_text=allowed_text))
+        has_fewer_foreign = rewritten_count < first_count
+        is_not_empty = rewritten_answer != ""
+        same_citations = sorted(CITATION_ID_PATTERN.findall(first_answer)) == sorted(CITATION_ID_PATTERN.findall(rewritten_answer))
+        if has_fewer_foreign and is_not_empty and same_citations:
+            return rewrite_result
+        return result
+
+        # 3) 앞 답을 보여 주고 고쳐 쓰라고 다시 부름
+        output.retried = True
+        foreign_text = " ".join(first_foreign)
+        rewrite_messages = list(messages)
+        rewrite_messages.append({"role": "assistant", "content": result.text})
+        rewrite_messages.append({"role": "user", "content": FOREIGN_REWRITE_INSTRUCTION.format(chars=foreign_text)})
+        rewrite_result = await self._chat(messages=rewrite_messages, output=output)
+
+        # 4) 더 나아졌을 때만 바꿈
+        rewrite_foreign = find_foreign_chars(text=rewrite_result.text, allowed_text=allowed_text)
+        is_better = len(rewrite_foreign) < len(first_foreign) and rewrite_result.text.strip() != ""
+        if is_better:
+            return rewrite_result
+        return result
 
     #------------------------------------------------------------------
     # LLM 한 번 + 출력에 토큰 · 시간 더하기

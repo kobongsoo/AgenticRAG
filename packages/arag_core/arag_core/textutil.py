@@ -6,7 +6,7 @@ import json
 import re
 import unicodedata
 
-__all__ = ["strip_prefix_line", "normalize_for_match", "has_cjk_ideograph", "extract_json", "extract_numbers", "is_refusal_text",
+__all__ = ["strip_prefix_line", "normalize_for_match", "has_cjk_ideograph", "find_foreign_chars", "find_foreign_spans", "extract_json", "extract_numbers", "is_refusal_text",
            "is_refusal_first_sentence"]
 
 #----------------------------------------------------------------------
@@ -16,6 +16,10 @@ __all__ = ["strip_prefix_line", "normalize_for_match", "has_cjk_ideograph", "ext
 MATCH_NOISE_PATTERN = re.compile(r"[\s|#>*`·\-–—_:;,.()\[\]【】「」『』\"'“”‘’]")
 # 한자(중국어) — 답에 섞이면 다시 생성 (DecideRAG [측정] 실패 유형, 설계서 6.7)
 CJK_IDEOGRAPH_PATTERN = re.compile(r"[一-鿿]")
+# [bong][2026-12-07] 답에 섞이면 안 되는 외국 글자 — 한자(확장 A · 호환 한자 포함) + 일본 가나
+#   => 3040-30FF 히라가나 · 가타카나 | 31F0-31FF 가타카나 확장 | 3400-4DBF 한자 확장 A | 4E00-9FFF 한자 | F900-FAFF 호환 한자
+FOREIGN_SCRIPT_PATTERN = re.compile(r"[぀-ヿㇰ-ㇿ㐀-䶿一-鿿豈-﫿]")
+FOREIGN_SPAN_PATTERN = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")   # 이어 붙은 덩어리 (고쳐 쓰기 때 짚어 줌)
 # [bong][2026-12-01] 숫자 (쉼표 · 소수점 포함) — '500,000' · '1.5' · '30'
 NUMBER_PATTERN = re.compile(r"\d[\d,]*(?:\.\d+)?")
 
@@ -50,6 +54,46 @@ def normalize_for_match(text:str)->str:
 #----------------------------------------------------------------------
 def has_cjk_ideograph(text:str)->bool:
     return CJK_IDEOGRAPH_PATTERN.search(text) is not None
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-07] 답에 섞인 외국 글자(한자 · 일본 가나) 중 근거에 없는 것 찾기
+# => qwen4 가 "如下" · "当事者間解決" · "方式进行" 처럼 중국어 · 일본어를 섞는다 (v2 q4p2 4문항)
+# => 근거에 원래 있는 표기(甲 · 乙 · 丙 같은 법령 예시)는 그대로 써도 되므로 빼고 센다
+# -in : text = '갑(甲)이 如下 처리'
+# -in : allowed_text = 근거 글 전체 = '… 甲 이 乙 에게 …'
+# -out: foreign_chars:list = ['如', '下']  (처음 나온 순서, 겹치지 않게 · 없으면 [])
+#----------------------------------------------------------------------
+def find_foreign_chars(text:str, allowed_text:str="")->list:
+    foreign_chars:list = []
+    for found_char in FOREIGN_SCRIPT_PATTERN.findall(text or ""):
+        is_in_evidence = found_char in (allowed_text or "")     # 근거에 있는 글자면 괜찮음
+        is_already_listed = found_char in foreign_chars         # 같은 글자는 한 번만
+        if is_in_evidence or is_already_listed:
+            continue
+        foreign_chars.append(found_char)
+    return foreign_chars
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-07] 답에 섞인 외국 글자 덩어리(이어 붙은 한자 · 가나) 중 근거에 없는 글자가 낀 것 찾기
+# => 고쳐 쓰기를 부탁할 때 "「方式进行」 를 바꿔라" 처럼 덩어리째 짚어 주려고
+# -in : text = '처리方式进行합니다. 甲이 如下'
+# -in : allowed_text = '甲'
+# -out: foreign_spans:list = ['方式进行', '如下']  (처음 나온 순서, 겹치지 않게)
+#----------------------------------------------------------------------
+def find_foreign_spans(text:str, allowed_text:str="")->list:
+    foreign_spans:list = []
+    for found_span in FOREIGN_SPAN_PATTERN.findall(text or ""):
+        # 덩어리 안에 근거에 없는 글자가 하나라도 있으면 고칠 대상
+        has_new_char = False
+        for span_char in found_span:
+            if span_char not in (allowed_text or ""):
+                has_new_char = True
+                break
+        if has_new_char and found_span not in foreign_spans:
+            foreign_spans.append(found_span)
+    return foreign_spans
 
 
 #----------------------------------------------------------------------

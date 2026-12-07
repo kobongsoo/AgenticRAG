@@ -195,6 +195,63 @@ def test_generate_retries_on_cjk():
     assert output.retried and llm.calls == 2 and output.answer == "휴가는 5일 [E1]"
 
 
+# [bong][2026-12-07] 받은 메시지를 기록하는 가짜 LLM (고쳐 쓰기 요청 모양 확인용)
+class RecordingFakeLLM(FakeLLM):
+    def __init__(self, texts):
+        super().__init__(texts)
+        self.messages_seen:list = []       # 부를 때마다 받은 messages
+
+    async def chat(self, messages, *, max_tokens, json_schema=None, thinking=False):
+        self.messages_seen.append(list(messages))
+        return await super().chat(messages, max_tokens=max_tokens, json_schema=json_schema, thinking=thinking)
+
+
+# [bong][2026-12-07] 고쳐 쓰기는 처음 대화에 잇지 않고 짧은 교정 요청 하나 — 섞인 덩어리를 「」로 짚고 처음 답을 담는다
+#   => 이어 보내면 qwen4 가 앞 답을 그대로 베꼈다 (D008)
+def test_generate_rewrite_sends_short_fix_request():
+    llm = RecordingFakeLLM(["다음과 같이 如下 처리한다 [E1]", "다음과 같이 처리한다 [E1]"])
+    output = asyncio.run(Generate(llm=llm).run(GenerateInput(question="q", evidence=[make_evidence("E1")])))
+    rewrite_messages = llm.messages_seen[1]
+    assert output.answer == "다음과 같이 처리한다 [E1]"
+    assert len(rewrite_messages) == 1 and rewrite_messages[0]["role"] == "user"   # 근거 · system 없이 하나
+    assert "「如下」" in rewrite_messages[0]["content"]
+    assert "다음과 같이 如下 처리한다 [E1]" in rewrite_messages[0]["content"]
+
+
+# [bong][2026-12-07] 고친 글에서 근거 번호가 바뀌면 처음 답을 둔다
+def test_generate_rewrite_rejected_if_citations_change():
+    llm = FakeLLM(["다음과 같이 如下 처리한다 [E1]", "다음과 같이 처리한다"])
+    output = asyncio.run(Generate(llm=llm).run(GenerateInput(question="q", evidence=[make_evidence("E1")])))
+    assert output.retried and output.answer == "다음과 같이 如下 처리한다 [E1]"
+
+
+# [bong][2026-12-07] 근거에 원래 있는 한자(甲 · 乙)는 고쳐 쓰게 하지 않는다
+def test_generate_keeps_hanja_in_evidence():
+    evidence = Evidence(eid="E1", doc_id="d_a", doc_title="사례", chunk_ids=["d_a:1"], text="팀장 甲이 직원 乙에게 전달")
+    llm = FakeLLM(["甲의 행위는 제재 대상이다 [E1]"])
+    output = asyncio.run(Generate(llm=llm).run(GenerateInput(question="q", evidence=[evidence])))
+    assert not output.retried and llm.calls == 1
+
+
+# [bong][2026-12-07] 일본 가나도 잡고, 고쳐 쓴 답이 더 나쁘면 처음 답을 둔다
+def test_generate_rewrite_kept_only_if_better():
+    llm = FakeLLM(["당사자 해결 です [E1]", "当事者 해결 です [E1]"])
+    output = asyncio.run(Generate(llm=llm).run(GenerateInput(question="q", evidence=[make_evidence("E1")])))
+    assert output.retried and llm.calls == 2
+    assert output.answer == "당사자 해결 です [E1]"
+
+
+# [bong][2026-12-07] 외국 글자 찾기 — 근거에 있는 글자 빼고, 겹치지 않게, 나온 순서대로
+def test_find_foreign_chars():
+    from arag_core.textutil import find_foreign_chars
+    assert find_foreign_chars("방식으로 方式进行 方式", allowed_text="") == ["方", "式", "进", "行"]
+    assert find_foreign_chars("甲과 乙", allowed_text="甲 乙") == []
+    assert find_foreign_chars("な처리", allowed_text="") == ["な"]
+    assert find_foreign_chars("한국어만", allowed_text="") == []
+    from arag_core.textutil import find_foreign_spans
+    assert find_foreign_spans("처리方式进行합니다. 甲이 如下", allowed_text="甲") == ["方式进行", "如下"]
+
+
 # [bong][2026-12-01] 부분 답은 거절이 아니다 (정답률 개선 2회차 A009)
 def test_is_refusal_only_when_refusal_alone():
     from arag_generate import is_refusal
@@ -254,17 +311,39 @@ def test_config_prompt_text():
 
 # config.toml 의 지금 글(g2)은 코드의 g2 와 글자까지 같다 — 27B 기준선 동작이 그대로인지
 def test_config_toml_prompt_equals_g2():
+    # [bong][2026-12-07] 기본 config.toml 이 qwen4 + q1 로 바뀌어 27B 판(config.qwen38.toml)으로 g2 를 확인
     import os
-    from arag_app.config import load_config
+    import tomllib
     from arag_generate import PROMPTS, Generate, GenerateConfig
 
-    config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.toml")
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    config_path = os.path.join(project_root, "config.qwen38.toml")
     with open(config_path, "rb") as f:
-        import tomllib
         generate_config = tomllib.load(f)["generate"]                               # config.local.toml 은 빼고 원본만
     block = Generate(llm=object(), cfg=GenerateConfig(system_prompt=generate_config["system_prompt"],
                                                       complex_prompt=generate_config["complex_prompt"]))
     assert block._pick_prompt(None)[1:] == PROMPTS["g2"]
+
+
+# [bong][2026-12-07] 기본 config.toml 은 qwen4 + q2 — q2 는 q1(덧붙이기 금지) + 다른 문서 섞기 · 언어 섞기 막기, complex 는 g2 와 같다
+def test_config_toml_prompt_is_q2():
+    import os
+    import tomllib
+    from arag_generate import PROMPTS, Generate, GenerateConfig
+
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(project_root, "config.toml"), "rb") as f:
+        config = tomllib.load(f)
+    generate_config = config["generate"]
+    block = Generate(llm=object(), cfg=GenerateConfig(system_prompt=generate_config["system_prompt"],
+                                                      complex_prompt=generate_config["complex_prompt"]))
+    prompt_name, system_text, complex_text = block._pick_prompt(None)
+
+    assert prompt_name == "config"                                     # 코드 판이 아니라 설정 글을 씀
+    assert "가장 앞 번호 근거의 문서를 따르라" in system_text           # q2 에만 있는 줄
+    assert "{REFUSAL_TEXT}" not in system_text                         # 거절 문장 자리가 채워짐
+    assert complex_text == PROMPTS["g2"][1]                            # complex 는 g2 그대로
+    assert "8085" in config["llm"]["url"]                              # 기본 모델 = qwen4 서버
 
 
 # 설정 글이 실제 LLM 메시지의 system 으로 들어간다
