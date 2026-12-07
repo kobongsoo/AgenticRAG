@@ -82,6 +82,12 @@ class LLMResult(Contract):
     cached_tokens: int = 0                  # 접두 캐시로 처리된 입력 토큰
     service_ms: float = 0.0                 # 요청 ~ 응답 시간
     raw_timings: dict = {}                  # 서버가 알려 준 timings 그대로 (MLX · vLLM)
+    # [bong][2026-12-07] 생성 속도 — 서버가 timings 를 줄 때만 (mlx_vlm 은 줌, vLLM 은 안 줌 → None)
+    #   => stream 을 안 쓰므로 TTFT 는 "요청~응답 − 생성 시간" (네트워크 · 서버 줄 · 입력 처리 포함)
+    ttft_ms: float | None = None            # 첫 토큰까지 걸린 시간(ms) = service_ms − decode_ms
+    tps: float | None = None                # 생성 속도(토큰/초) = 출력 토큰 ÷ 생성 시간
+    prefill_ms: float | None = None         # 서버가 입력(프롬프트)을 처리한 시간 (timings.prompt_ms)
+    decode_ms: float | None = None          # 서버가 답 토큰을 만든 시간 (timings.predicted_ms)
 
 
 #######################################################################################################

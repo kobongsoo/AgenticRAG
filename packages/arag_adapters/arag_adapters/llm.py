@@ -100,6 +100,10 @@ class OpenAICompatLLM:
             details = usage.get("prompt_tokens_details") or {}
             cached_tokens = details.get("cached_tokens") or 0
 
+        # [bong][2026-12-07] 생성 속도 (TTFT · TPS) — 서버 timings 로 계산
+        speed = OpenAICompatLLM._speed_from_timings(timings=timings, service_ms=service_ms,
+                                                    tokens_out=usage.get("completion_tokens") or 0)
+
         return LLMResult(
             text=message.get("content") or "",
             thinking=thinking_text,
@@ -109,7 +113,49 @@ class OpenAICompatLLM:
             cached_tokens=int(cached_tokens or 0),
             service_ms=round(service_ms, 1),
             raw_timings=timings,
+            ttft_ms=speed["ttft_ms"],
+            tps=speed["tps"],
+            prefill_ms=speed["prefill_ms"],
+            decode_ms=speed["decode_ms"],
         )
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-07] 서버 timings 로 생성 속도 계산 => MongoDB 에 TTFT · TPS 를 남기려고
+    # => stream=False 라 첫 토큰 시각을 직접 못 잰다. 그래서 "요청~응답 − 서버 생성 시간" 을 TTFT 로 쓴다
+    #    (네트워크 · 서버 안 줄 서기 · 입력 처리가 모두 들어간, 사용자가 실제로 기다린 시간)
+    # => mlx_vlm 응답 예: timings = {"prompt_ms": 405.9, "predicted_ms": 298.5, "predicted_per_second": 43.5, …}
+    # => vLLM 처럼 timings 가 없으면 모두 None (0 으로 두면 "엄청 빠름" 으로 잘못 읽힘)
+    # -in : timings = 응답의 timings dict (없으면 {})
+    # -in : service_ms = 요청~응답 시간(ms) = 1250.3
+    # -in : tokens_out = 출력 토큰 수 = 13
+    # -out: speed:dict = {"ttft_ms": 951.8, "tps": 43.5, "prefill_ms": 405.9, "decode_ms": 298.5}
+    #------------------------------------------------------------------
+    @staticmethod
+    def _speed_from_timings(timings:dict, service_ms:float, tokens_out:int)->dict:
+        speed:dict = {"ttft_ms": None, "tps": None, "prefill_ms": None, "decode_ms": None}
+
+        # 1) 서버가 준 입력 처리 · 생성 시간
+        prefill_ms = timings.get("prompt_ms")
+        decode_ms = timings.get("predicted_ms")
+        if prefill_ms is not None:
+            speed["prefill_ms"] = round(float(prefill_ms), 1)
+        if decode_ms is None:
+            return speed                                    # 생성 시간을 모르면 TTFT · TPS 도 모름
+        speed["decode_ms"] = round(float(decode_ms), 1)
+
+        # 2) TTFT = 전체 − 생성 (음수면 시계 차이라 0 으로)
+        ttft_ms = service_ms - float(decode_ms)
+        if ttft_ms < 0:
+            ttft_ms = 0.0
+        speed["ttft_ms"] = round(ttft_ms, 1)
+
+        # 3) TPS = 서버 값이 있으면 그대로, 없으면 출력 토큰 ÷ 생성 시간
+        server_tps = timings.get("predicted_per_second")
+        if server_tps is not None:
+            speed["tps"] = round(float(server_tps), 2)
+        elif float(decode_ms) > 0 and tokens_out > 0:
+            speed["tps"] = round(tokens_out / (float(decode_ms) / 1000), 2)
+        return speed
 
     #------------------------------------------------------------------
     # 채팅 한 번
@@ -140,6 +186,9 @@ class OpenAICompatLLM:
                         result = self._to_result(data=response.json(), service_ms=service_ms)
                         span.set(wait_ms=round(wait_ms, 2), service_ms=result.service_ms,
                                  tokens_in=result.tokens_in, tokens_out=result.tokens_out,
+                                 # [bong][2026-12-07] 생성 속도 (서버가 timings 를 줄 때만 값, 아니면 None)
+                                 ttft_ms=result.ttft_ms, tps=result.tps,
+                                 prefill_ms=result.prefill_ms, decode_ms=result.decode_ms,
                                  target={"service": self.name, "url": self.url, "model": self.model_name},
                                  output={"finish_reason": result.finish_reason, "cached_tokens": result.cached_tokens,
                                          "thinking": thinking})

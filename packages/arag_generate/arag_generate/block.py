@@ -212,6 +212,9 @@ class GenerateOutput(Contract):
     tokens_out: int = 0
     cached_tokens: int = 0
     llm_ms: float = 0.0
+    # [bong][2026-12-07] 본 답을 만든 첫 LLM 호출의 생성 속도 (고쳐 쓰기 호출은 빼고) — 서버가 timings 를 안 주면 None
+    ttft_ms: float | None = None            # 첫 토큰까지(ms)
+    tps: float | None = None                # 생성 속도(토큰/초)
     prompt_version: str = PROMPT_VERSION
 
 
@@ -426,7 +429,8 @@ class Generate:
             span.set(output={"answer_chars": len(answer), "refused": output.refused,
                              "citations": [citation["eid"] for citation in output.citations],
                              "removed_citations": removed, "retried": output.retried},
-                     tokens_in=output.tokens_in, tokens_out=output.tokens_out)
+                     tokens_in=output.tokens_in, tokens_out=output.tokens_out,
+                     ttft_ms=output.ttft_ms, tps=output.tps)       # [bong][2026-12-07] 생성 속도
         return output
 
     #------------------------------------------------------------------
@@ -443,11 +447,14 @@ class Generate:
         messages.append({"role": "user", "content": inp.question})
 
         output = GenerateOutput()
-        with self.recorder.span("generate.direct", stage="generate", kind="stage"):
+        with self.recorder.span("generate.direct", stage="generate", kind="stage") as span:
             try:
                 result = await self._chat(messages=messages, output=output)
             except PortError as e:
                 return GenerateOutput(status="error", error=str(e))
+            # [bong][2026-12-07] 잡담 답도 생성 속도 남김
+            span.set(tokens_in=output.tokens_in, tokens_out=output.tokens_out,
+                     ttft_ms=output.ttft_ms, tps=output.tps)
         output.answer = result.text.strip()
         output.refused = False
         return output
@@ -519,6 +526,10 @@ class Generate:
         output.tokens_out += result.tokens_out
         output.cached_tokens += result.cached_tokens
         output.llm_ms += result.service_ms
+        # [bong][2026-12-07] 첫 호출(본 답)의 TTFT · TPS 만 남김 — 고쳐 쓰기 호출은 짧아서 섞으면 값이 흐려짐
+        if output.llm_calls == 1:
+            output.ttft_ms = result.ttft_ms
+            output.tps = result.tps
         return result
 
     #------------------------------------------------------------------

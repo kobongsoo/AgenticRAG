@@ -426,8 +426,9 @@ class MongoRecorder:
             "duration_ms": doc["duration_ms"],
         }
         # 있으면 같이 (모델 호출 span)
-        for key in ["wait_ms", "service_ms", "tokens_in", "tokens_out"]:
-            if key in doc:
+        # [bong][2026-12-07] ttft_ms · tps · prefill_ms · decode_ms 추가 (생성 속도 통계) — None 이면 넣지 않음
+        for key in ["wait_ms", "service_ms", "tokens_in", "tokens_out", "ttft_ms", "tps", "prefill_ms", "decode_ms"]:
+            if key in doc and doc[key] is not None:
                 metric[key] = doc[key]
         self.writer.put("stage_metrics", metric)
 

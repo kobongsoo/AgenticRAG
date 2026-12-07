@@ -133,6 +133,9 @@ verify         verify              854.8     sentences [p 0.17 ok false ...]
 | `duration_ms` | 걸린 시간 |
 | `service_ms` | 서버가 알려 준 처리 시간 (네트워크 뺀 값) |
 | `tokens_in` · `tokens_out` | LLM 호출의 입력 · 출력 토큰 |
+| `ttft_ms` [2026-12-07] | 첫 토큰까지 걸린 시간(ms) = 요청~응답 − 서버 생성 시간. `qwen_large.chat` · `generate` span 에 있음 |
+| `tps` [2026-12-07] | 생성 속도(토큰/초), 서버(mlx_vlm)가 잰 값 |
+| `prefill_ms` · `decode_ms` [2026-12-07] | 서버가 입력을 처리한 시간 · 답 토큰을 만든 시간. A30 vLLM(`qwen_small.chat`)은 서버가 안 알려 줘서 비어 있음 |
 | `status` · `error` | 성공 여부 · 오류 내용 |
 | `output` | 단계 결과 요약 (아래) |
 

@@ -364,3 +364,51 @@ def test_config_prompt_used_in_messages():
     evidence = [Evidence(eid="E1", doc_id="d", doc_title="t", chunk_ids=["d:1"], text="휴가 5일", tokens=3)]
     asyncio.run(block.run(GenerateInput(question="휴가는?", evidence=evidence)))
     assert llm.messages_seen[0][0] == {"role": "system", "content": "설정 프롬프트"}
+
+
+#======================================================================
+# [bong][2026-12-07] 생성 속도 (TTFT · TPS) — 서버 timings 로 계산해 기록
+#======================================================================
+
+# mlx_vlm 처럼 timings 가 오면 TTFT = 요청~응답 − 생성 시간, TPS = 서버 값
+def test_llm_speed_from_mlx_timings():
+    from arag_adapters.llm import OpenAICompatLLM
+    data = {"choices": [{"message": {"content": "안녕"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 25, "completion_tokens": 13},
+            "timings": {"prompt_ms": 405.9, "predicted_ms": 298.5, "predicted_per_second": 43.55, "cache_n": 0}}
+    result = OpenAICompatLLM._to_result(data=data, service_ms=1250.3)
+    assert result.ttft_ms == 951.8                 # 1250.3 − 298.5
+    assert result.tps == 43.55
+    assert result.prefill_ms == 405.9 and result.decode_ms == 298.5
+
+
+# vLLM 처럼 timings 가 없으면 모르는 값은 None (0 으로 두지 않음)
+def test_llm_speed_none_without_timings():
+    from arag_adapters.llm import OpenAICompatLLM
+    data = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+    result = OpenAICompatLLM._to_result(data=data, service_ms=500.0)
+    assert result.ttft_ms is None and result.tps is None and result.decode_ms is None
+
+
+# 서버 TPS 가 없으면 출력 토큰 ÷ 생성 시간
+def test_llm_speed_tps_fallback():
+    from arag_adapters.llm import OpenAICompatLLM
+    speed = OpenAICompatLLM._speed_from_timings(timings={"predicted_ms": 500.0}, service_ms=800.0, tokens_out=20)
+    assert speed["tps"] == 40.0 and speed["ttft_ms"] == 300.0
+
+
+# 생성 블록은 본 답(첫 호출)의 TTFT · TPS 를 남긴다 — 고쳐 쓰기 호출 값으로 덮지 않음
+def test_generate_keeps_first_call_speed():
+    class SpeedLLM:
+        model_name = "fake"
+        def __init__(self):
+            self.calls = 0
+        async def chat(self, messages, *, max_tokens, json_schema=None, thinking=False):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(text="다음과 같이 如下 처리한다 [E1]", tokens_out=20, ttft_ms=900.0, tps=40.0)
+            return LLMResult(text="다음과 같이 처리한다 [E1]", tokens_out=10, ttft_ms=100.0, tps=60.0)
+    output = asyncio.run(Generate(llm=SpeedLLM()).run(GenerateInput(question="q", evidence=[make_evidence("E1")])))
+    assert output.retried
+    assert output.ttft_ms == 900.0 and output.tps == 40.0
