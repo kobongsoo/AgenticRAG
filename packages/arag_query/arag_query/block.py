@@ -4,6 +4,10 @@
 #   2) J0 "문서 검색 없이 답할 수 있는 인사·잡담인가?" → p ≥ chitchat_threshold 면 direct 경로
 #   3) J1 질문 유형 (다중선택 5개) → 경로 선택(5장)에 쓴다
 #   => 대명사 · 생략을 27B 로 다시 쓰는 것(6.1-3)은 하지 않는다 — 1번 규칙으로 2 · 3단계 평가에서 충분했다
+#   4) [bong][2026-12-07] history_mode = "follow_up" 이면 J_FOLLOW "앞 대화를 이어서 묻는 질문인가?" 가
+#      follow_up_threshold 이상일 때만 1번처럼 앞 질문을 붙이고, 아니면 지금 질문만으로 검색한다
+#      => 대화 중 주제를 바꾸면 앞 질문이 검색에 섞여 엉뚱한 근거가 들어오던 문제 (동호회 → Mpower 질문)
+#      => J0 와 한 번에 보내므로(yesno_many) 요청 수 · 시간은 늘지 않는다
 # - 필요한 포트 : Decider (없으면 잡담 아님 · 유형 모름)
 # - J0 · J1 을 한 번에: J0 는 yesno_many, J1 은 choice — 둘을 동시에 보낸다
 #----------------------------------------------------------------------
@@ -24,12 +28,16 @@ from arag_core.contracts import Contract
 from arag_core.errors import PortError
 from arag_core.recorder import NOOP_RECORDER
 
-__all__ = ["QueryAnalyzeConfig", "QueryAnalyzeInput", "QueryAnalyzeOutput", "QueryAnalyze", "QTYPES"]
+__all__ = ["QueryAnalyzeConfig", "QueryAnalyzeInput", "QueryAnalyzeOutput", "QueryAnalyze", "QTYPES",
+           "HISTORY_MODES", "J_FOLLOW_QUESTION"]
 
-BLOCK_VERSION = "0.1.0"
+BLOCK_VERSION = "0.2.0"     # [bong][2026-12-07] 0.1.0 → 0.2.0 : 후속 질문 판정(J_FOLLOW)
 
 J0_QUESTION = "문서 검색 없이 답할 수 있는 인사·잡담인가?"
 J1_QUESTION = "이 질문은 어떤 유형인가?"
+# [bong][2026-12-07] 후속 질문 판정 — v2 후속 25문항 최소 0.238, 주제 바뀐 쌍 225개 중 0.2 이상 23개 (10%)
+J_FOLLOW_QUESTION = "이 질문은 앞 대화를 이어서 묻는 질문인가?"
+HISTORY_MODES = ["always", "follow_up"]     # always = 늘 앞 질문을 붙임(예전) | follow_up = 이어서 묻는 질문일 때만
 
 # 질문 유형 — 보기 글자(Jev 슬롯) → (유형 키, 보기 글)
 QTYPES = {
@@ -49,6 +57,8 @@ class QueryAnalyzeConfig:
     chitchat_threshold:float = 0.8      # J0 이상이면 잡담 (9장 jev.thresholds.chitchat)
     history_queries:int = 2             # 검색 질의에 붙일 이전 사용자 질문 수
     history_turns_for_state:int = 2     # 판단 입력에 넣을 최근 대화 턴 수
+    history_mode:str = "always"         # [bong][2026-12-07] always | follow_up (HISTORY_MODES)
+    follow_up_threshold:float = 0.2     # [bong][2026-12-07] J_FOLLOW 이 이상이면 앞 질문을 붙임 (0~1, 낮출수록 더 자주 붙임)
 
 
 #######################################################################################################
@@ -70,6 +80,8 @@ class QueryAnalyzeOutput(Contract):
     qtype: str | None = None                # 'single' | 'multi_doc' | 'calc' | 'compare' | 'procedure'
     qtype_probs: dict[str, float] = {}      # 유형 키 → 확률
     jev_calls: int = 0
+    follow_up_p: float | None = None        # [bong][2026-12-07] J_FOLLOW 확률 (판정 안 했으면 None)
+    history_used: bool = False              # [bong][2026-12-07] 검색 질의에 앞 질문을 붙였는지
 
 
 #######################################################################################################
@@ -98,14 +110,98 @@ class QueryAnalyze:
                 "ports": {"required": [], "optional": ["Decider", "Recorder"]}}
 
     #------------------------------------------------------------------
+    # 최근 사용자 질문 N개 (history_queries)
+    # [bong][2026-12-07] 턴에 "topic_start": True 가 있으면 그 턴(새 주제의 첫 질문)보다 앞 질문은 넣지 않는다
+    #   => 동호회 → Mpower(새 주제) → "그럼 그 키는?" 에서 동호회 질문까지 붙던 문제
+    #   => topic_start 가 없는 기록(평가셋 등)은 예전과 같다
+    # -in : history = [{"q": "…", "a": "…", "topic_start": False}]
+    # -out: recent_questions:list = ['둘째 질문', '셋째 질문']
+    #------------------------------------------------------------------
+    def _recent_questions(self, history:list)->list:
+        recent_questions:list = []
+        if self.cfg.history_queries <= 0:
+            return recent_questions
+
+        # 뒤에서부터 N개까지 모으되, 새 주제의 첫 질문을 만나면 거기서 멈춘다
+        for turn in reversed(history):
+            if len(recent_questions) >= self.cfg.history_queries:
+                break
+            recent_questions.insert(0, turn.get("q", ""))       # 앞쪽에 넣어서 원래 순서 유지
+            if turn.get("topic_start", False):
+                break
+        return recent_questions
+
+    #------------------------------------------------------------------
     # 검색 질의 => 최근 사용자 질문 N개 + 현재 질문
     #------------------------------------------------------------------
     def _make_query(self, question:str, history:list)->str:
-        previous_questions = [turn.get("q", "") for turn in history]     # 이전 사용자 질문들
-        recent_questions:list = []
-        if self.cfg.history_queries > 0:
-            recent_questions = previous_questions[-self.cfg.history_queries:]
+        recent_questions = self._recent_questions(history)
         return " ".join(recent_questions + [question])
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-07] 후속 질문 판정을 해야 하는가
+    # => follow_up 방식이고 · 붙일 앞 질문이 있고 · 판단 모델이 있을 때만
+    # -out: bool
+    #------------------------------------------------------------------
+    def _needs_follow_check(self, history:list)->bool:
+        is_follow_mode = self.cfg.history_mode == "follow_up"             # 후속 판정 방식인지
+        has_previous = len(self._recent_questions(history)) > 0           # 붙일 앞 질문이 있는지
+        has_decider = self.decider is not None                            # Jev 가 있는지
+        return is_follow_mode and has_previous and has_decider
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-07] 후속 질문 판정 입력 => 앞 사용자 질문만 (답은 넣지 않음)
+    # => 문턱(0.2)을 이 모양으로 쟀다 — 답까지 넣으면 확률이 달라질 수 있어서 같은 모양을 쓴다
+    # -out: '최근 대화:\n사용자: …\n\n질문: …'
+    #------------------------------------------------------------------
+    def _make_follow_state(self, question:str, history:list)->str:
+        lines:list = []
+        for previous_question in self._recent_questions(history):
+            lines.append(f'사용자: {previous_question}')
+        return "최근 대화:\n" + "\n".join(lines) + f'\n\n질문: {question}'
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-07] J_FOLLOW 확률로 검색 질의 정하기 => output 의 query · follow_up_p · history_used 를 채운다
+    # -in : output = QueryAnalyzeOutput (query 는 앞 질문을 붙인 값으로 들어옴)
+    # -in : follow_up_p = J_FOLLOW 확률 (None 이면 판정 실패 → 앞 질문을 붙인 채로 둠, 예전과 같음)
+    #------------------------------------------------------------------
+    def _apply_follow_up(self, output:QueryAnalyzeOutput, question:str, follow_up_p:float|None):
+        output.follow_up_p = follow_up_p
+        if follow_up_p is None:
+            return
+        if follow_up_p < self.cfg.follow_up_threshold:      # 이어서 묻는 질문이 아님 → 지금 질문만으로 검색
+            output.query = question
+            output.history_used = False
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-07] 검색 질의만 정하기 (simple · complex 경로용 — J0 · J1 없이 J_FOLLOW 하나)
+    # -in : question = 'Mpower 파일 암호화 알고리즘 뭐 씀?'
+    # -in : history = [{"q": "동호회 최소 인원은?", "a": "…"}]
+    # -out: QueryAnalyzeOutput (query · follow_up_p · history_used · jev_calls · degraded 만 채움)
+    #------------------------------------------------------------------
+    async def make_query(self, question:str, history:list)->QueryAnalyzeOutput:
+        assert question, f'question is empty'
+        output = QueryAnalyzeOutput(query=self._make_query(question, history))
+        output.history_used = len(self._recent_questions(history)) > 0
+        if not self._needs_follow_check(history):
+            return output
+
+        with self.recorder.span("follow_up", stage="analyze_query", kind="stage") as span:
+            follow_up_p:float|None = None
+            try:
+                state = self._make_follow_state(question, history)
+                decisions = await self.decider.yesno_many([(state, J_FOLLOW_QUESTION)])
+                follow_up_p = decisions[0].p_true
+                output.jev_calls = 1
+            except PortError as e:
+                # Jev 가 안 되면 예전처럼 앞 질문을 붙인 채로 검색 (멀티턴을 놓치지 않는 쪽)
+                print(f'[error]QueryAnalyze.make_query=>{e}')
+                output.degraded.append("jev")
+                output.status = "degraded"
+            self._apply_follow_up(output=output, question=question, follow_up_p=follow_up_p)
+            span.set(output={"follow_up_p": output.follow_up_p, "history_used": output.history_used,
+                             "query": output.query}, jev_calls=output.jev_calls)
+        return output
 
     #------------------------------------------------------------------
     # 판단 입력 => 최근 대화 + 질문
@@ -127,6 +223,7 @@ class QueryAnalyze:
     async def run(self, inp:QueryAnalyzeInput)->QueryAnalyzeOutput:
         assert inp.question, f'question is empty'
         output = QueryAnalyzeOutput(query=self._make_query(inp.question, inp.history))
+        output.history_used = len(self._recent_questions(inp.history)) > 0     # [bong][2026-12-07]
         if self.decider is None:
             return output
 
@@ -135,7 +232,12 @@ class QueryAnalyze:
             options = {letter: label for letter, (key, label) in QTYPES.items()}   # 보기 글자 → 보기 글
             try:
                 # J0 · J1 동시에
-                j0_task = self.decider.yesno_many([(state, J0_QUESTION)])
+                # [bong][2026-12-07] 후속 판정(J_FOLLOW)도 J0 와 같은 요청에 넣는다 — 요청 수는 그대로
+                yesno_items:list = [(state, J0_QUESTION)]
+                needs_follow_check = self._needs_follow_check(inp.history)
+                if needs_follow_check:
+                    yesno_items.append((self._make_follow_state(inp.question, inp.history), J_FOLLOW_QUESTION))
+                j0_task = self.decider.yesno_many(yesno_items)
                 j1_task = self.decider.choice(state, J1_QUESTION, options)
                 j0_decisions, j1_decision = await asyncio.gather(j0_task, j1_task)
                 output.jev_calls = 2
@@ -144,6 +246,10 @@ class QueryAnalyze:
                 output.degraded.append("jev")
                 output.status = "degraded"
                 return output
+
+            # [bong][2026-12-07] J_FOLLOW → 검색 질의 (앞 질문을 붙일지)
+            if needs_follow_check:
+                self._apply_follow_up(output=output, question=inp.question, follow_up_p=j0_decisions[1].p_true)
 
             # J0
             output.chitchat_p = j0_decisions[0].p_true
@@ -157,7 +263,9 @@ class QueryAnalyze:
                 output.qtype = max(output.qtype_probs, key=output.qtype_probs.get)
 
             span.set(output={"chitchat_p": output.chitchat_p, "qtype": output.qtype,
-                             "qtype_probs": output.qtype_probs, "query": output.query}, jev_calls=output.jev_calls)
+                             "qtype_probs": output.qtype_probs, "query": output.query,
+                             "follow_up_p": output.follow_up_p, "history_used": output.history_used},   # [bong][2026-12-07]
+                     jev_calls=output.jev_calls)
         return output
 
     #------------------------------------------------------------------

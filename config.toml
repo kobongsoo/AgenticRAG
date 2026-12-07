@@ -89,6 +89,11 @@ candidates = 30                # 리랭커에 넣을 후보 수 (합친 뒤 상�
 rerank_top = 10                # 리랭커 뒤 남길 수 (= Analyze 로 넘기는 청크 수)
 use_rerank = true              # false 면 리랭커 없이 RRF 순위 그대로 상위 rerank_top 개
 history_queries = 2            # 검색 질의에 붙일 이전 사용자 질문 수 (6.1) — 멀티턴 "그럼 그건?" 같은 질문용, 0 이면 안 붙임
+# [bong][2026-12-07] 앞 질문을 언제 붙일지 — always = 늘 붙임(예전) | follow_up = Jev 가 "앞 대화를 이어서 묻는 질문" 이라고 볼 때만
+#   => 대화 중 주제를 바꾸면 앞 질문이 검색에 섞여 엉뚱한 근거가 들어오던 문제 (동호회 질문 뒤 Mpower 질문 → 동호회 근거 5개)
+#   => 측정: v2 후속 25문항 J_FOLLOW 최소 0.238 (0.2 에서 놓침 0) · 주제 바뀐 쌍 225개 중 0.2 이상 23개 (10%)
+history_mode = "follow_up"
+follow_up_threshold = 0.2      # J_FOLLOW 가 이 이상이면 앞 질문을 붙임 (0~1, 낮출수록 더 자주 붙임 — 0.3 이면 후속 3개 놓침)
 
 [rerank]                       # 4.2.3 — A30 vLLM 리랭커 (/v1/rerank)
 url = "http://10.10.4.10:18003/v1/rerank"   # 리랭커 API 주소

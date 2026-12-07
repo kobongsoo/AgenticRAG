@@ -362,7 +362,10 @@ async def run_chat(config:dict, args)->int:
 
             # 4) 보여 주고, 이번 질문 · 답을 앞 대화에 더함
             print_result(question=question, result=result, detail=detail)
-            history.append({"q": question, "a": result["answer"]})
+            # [bong][2026-12-07] topic_start = 이 질문이 앞 대화를 이어받지 않은 새 주제인지 (검색 질의에 그 앞 질문을 안 붙이려고)
+            #   => history_used 가 없으면(판정 안 함) 예전처럼 이어진 것으로 본다
+            is_topic_start = len(history) == 0 or result.get("history_used") is False
+            history.append({"q": question, "a": result["answer"], "topic_start": is_topic_start})
     finally:
         # 5) 연결 정리
         await pipeline.aclose()

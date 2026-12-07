@@ -189,7 +189,10 @@ class Pipeline:
         # [bong][2026-12-01] 4단계 블록
         blocks["query"] = QueryAnalyze(decider=jev, recorder=recorder,
                                        cfg=QueryAnalyzeConfig(chitchat_threshold=config["jev"]["thresholds"]["chitchat"],
-                                                              history_queries=retrieve_config.get("history_queries", 2)))
+                                                              history_queries=retrieve_config.get("history_queries", 2),
+                                                              # [bong][2026-12-07] 이어서 묻는 질문일 때만 앞 질문 붙이기
+                                                              history_mode=retrieve_config.get("history_mode", "always"),
+                                                              follow_up_threshold=retrieve_config.get("follow_up_threshold", 0.2)))
         blocks["verify"] = Verify(decider=jev, recorder=recorder,
                                   cfg=VerifyConfig(fail_threshold=config["jev"]["thresholds"]["verify"]))
 
@@ -266,6 +269,16 @@ class Pipeline:
         fields.update(run_fields)
         run_id = self.recorder.start_run(kind, fields)
 
+        #==============================================================
+        # [bong][2026-12-07] simple · complex 경로도 후속 질문 판정으로 검색 질의를 정한다
+        #   => auto 는 QueryAnalyze.run 안에서 J0 와 함께 판정하므로 여기서는 안 한다
+        #==============================================================
+        follow_output = None
+        if mode != "auto" and len(history) > 0:
+            follow_output = await self.query.make_query(question=question, history=history)
+            query_text = follow_output.query
+        #==============================================================
+
         #-------------------------------------------------------------------
         if mode == "auto":
             result = await self._ask_auto(question=question, history=history, groups=groups)
@@ -277,6 +290,12 @@ class Pipeline:
             result = await self._ask_simple(question=question, history=history, groups=groups, query_text=query_text,
                                             generate=generate)
         result["run_id"] = run_id
+        # [bong][2026-12-07] simple · complex 에서 한 후속 판정을 결과 · 호출 수에 더함
+        if follow_output is not None:
+            result["follow_up_p"] = follow_output.follow_up_p
+            result["history_used"] = follow_output.history_used
+            result["counts"]["jev"] += follow_output.jev_calls
+            result["degraded"].extend(follow_output.degraded)
         result.pop("_evidence_objects", None)     # 내부 전달용 (complex 강제 때 남아 있음)
         result.pop("_generate_extra", None)
         if "route" not in result:
@@ -287,6 +306,9 @@ class Pipeline:
             "answer": result["answer"], "refused": result["refused"], "sufficient": result.get("sufficient"),
             "route": result["route"], "route_upgraded": result.get("route_upgraded", False),
             "qtype": result.get("qtype"),
+            # [bong][2026-12-07] 실제로 쓴 검색 질의 · 후속 판정 (시작 때 적은 query 는 앞 질문을 붙인 값이라 덮어씀)
+            "query": result.get("query", query_text), "follow_up_p": result.get("follow_up_p"),
+            "history_used": result.get("history_used"),
             "degraded": result["degraded"], "rounds": result.get("rounds", 1),
             "citations": result["citations"], "timings_ms": dict(result["timings_ms"]), "counts": result["counts"],
         })
@@ -566,7 +588,8 @@ class Pipeline:
         query_text = query_output.query
         route_info = {"qtype": query_output.qtype, "qtype_probs": query_output.qtype_probs,
                       "chitchat_p": query_output.chitchat_p, "p_j4": None, "route_upgraded": False,
-                      "upgrade_reason": None}
+                      "upgrade_reason": None,
+                      "follow_up_p": query_output.follow_up_p, "history_used": query_output.history_used}   # [bong][2026-12-07]
 
         # 2) direct — 잡담이면 검색 없이
         if query_output.is_chitchat:

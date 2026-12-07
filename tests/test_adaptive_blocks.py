@@ -1,6 +1,7 @@
 #----------------------------------------------------------------------
 # 4단계 블록 단위 시험 (설계서 16.7) — 가짜 포트로 (모델 서버 없이)
 # - QueryAnalyze : 검색 질의(이전 질문 붙이기) · J0 잡담 문턱 · J1 유형 고르기 · Jev 장애
+#                  · [bong][2026-12-07] 후속 질문 판정(J_FOLLOW) — 이어서 묻는 질문일 때만 앞 질문을 붙임
 # - Verify       : 문장 나누기 · 인용 근거로 J9 · 거절 답은 건너뜀
 # - Generate     : direct 경로 · 빼야 할 문장 지시
 #----------------------------------------------------------------------
@@ -8,7 +9,7 @@ import asyncio
 
 from arag_core import Decision, Evidence, LLMResult, PortError
 from arag_generate import Generate, GenerateInput
-from arag_query import QueryAnalyze, QueryAnalyzeInput
+from arag_query import J_FOLLOW_QUESTION, QueryAnalyze, QueryAnalyzeConfig, QueryAnalyzeInput
 from arag_verify import Verify, VerifyInput, split_sentences
 
 
@@ -73,6 +74,77 @@ def test_query_analyze_chitchat():
 def test_query_analyze_failure():
     output = asyncio.run(QueryAnalyze(decider=FakeDecider(fail=True)).run(QueryAnalyzeInput(question="q")))
     assert output.status == "degraded" and not output.is_chitchat and output.qtype is None and output.query == "q"
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-07] 후속 판정 방식 설정 (follow_up, 문턱 0.2)
+#----------------------------------------------------------------------
+FOLLOW_CONFIG = QueryAnalyzeConfig(history_mode="follow_up", follow_up_threshold=0.2)
+FOLLOW_HISTORY = [{"q": "동호회 최소 인원은?", "a": "5명입니다."}, {"q": "동호회 지원금은?", "a": "월 1만원입니다."}]
+
+
+# 이어서 묻는 질문(J_FOLLOW ≥ 0.2)이면 앞 질문을 붙이고, 판정은 J0 와 같은 요청에 들어간다
+def test_query_follow_up_keeps_history():
+    decider = FakeDecider(p_values=[0.1, 0.45], choice_probs={"A": 1.0})          # [J0, J_FOLLOW]
+    block = QueryAnalyze(decider=decider, cfg=FOLLOW_CONFIG)
+    output = asyncio.run(block.run(QueryAnalyzeInput(question="그럼 신청은 어디서 해?", history=FOLLOW_HISTORY)))
+    assert output.query == "동호회 최소 인원은? 동호회 지원금은? 그럼 신청은 어디서 해?"
+    assert output.history_used and output.follow_up_p == 0.45
+    assert output.jev_calls == 2                                                   # 요청 수는 그대로
+    follow_state, follow_question = decider.items_seen[1]
+    assert follow_question == J_FOLLOW_QUESTION
+    assert "사용자: 동호회 지원금은?" in follow_state and "5명입니다" not in follow_state   # 판정 입력엔 답을 안 넣음
+
+
+# 주제가 바뀐 질문(J_FOLLOW < 0.2)이면 지금 질문만으로 검색
+def test_query_follow_up_drops_history():
+    decider = FakeDecider(p_values=[0.1, 0.05], choice_probs={"A": 1.0})
+    block = QueryAnalyze(decider=decider, cfg=FOLLOW_CONFIG)
+    output = asyncio.run(block.run(QueryAnalyzeInput(question="Mpower 파일 암호화 알고리즘 뭐 씀?", history=FOLLOW_HISTORY)))
+    assert output.query == "Mpower 파일 암호화 알고리즘 뭐 씀?"
+    assert not output.history_used and output.follow_up_p == 0.05
+
+
+# 첫 질문(앞 대화 없음)은 판정하지 않는다 — J0 하나만
+def test_query_follow_up_skipped_without_history():
+    decider = FakeDecider(p_values=[0.1], choice_probs={"A": 1.0})
+    output = asyncio.run(QueryAnalyze(decider=decider, cfg=FOLLOW_CONFIG).run(QueryAnalyzeInput(question="첫 질문")))
+    assert len(decider.items_seen) == 1 and output.follow_up_p is None and not output.history_used
+
+
+# always 방식(예전)은 판정 없이 늘 붙인다
+def test_query_always_mode_no_follow_check():
+    decider = FakeDecider(p_values=[0.1], choice_probs={"A": 1.0})
+    output = asyncio.run(QueryAnalyze(decider=decider).run(QueryAnalyzeInput(question="새 주제 질문", history=FOLLOW_HISTORY)))
+    assert len(decider.items_seen) == 1
+    assert output.query == "동호회 최소 인원은? 동호회 지원금은? 새 주제 질문"
+
+
+# simple · complex 용 make_query — J_FOLLOW 하나만, 낮으면 지금 질문만
+def test_query_make_query_drops_history():
+    decider = FakeDecider(p_values=[0.03])
+    output = asyncio.run(QueryAnalyze(decider=decider, cfg=FOLLOW_CONFIG).make_query(
+        question="Mpower 파일 암호화 알고리즘 뭐 씀?", history=FOLLOW_HISTORY))
+    assert output.query == "Mpower 파일 암호화 알고리즘 뭐 씀?" and output.jev_calls == 1
+
+
+# Jev 가 죽으면 예전처럼 앞 질문을 붙인 채로 (멀티턴을 놓치지 않는 쪽)
+def test_query_make_query_failure_keeps_history():
+    output = asyncio.run(QueryAnalyze(decider=FakeDecider(fail=True), cfg=FOLLOW_CONFIG).make_query(
+        question="그럼 신청은?", history=FOLLOW_HISTORY))
+    assert output.status == "degraded" and output.history_used
+    assert output.query == "동호회 최소 인원은? 동호회 지원금은? 그럼 신청은?"
+
+
+# 새 주제의 첫 질문(topic_start)보다 앞 질문은 붙이지 않는다
+def test_query_stops_at_topic_start():
+    history = [{"q": "동호회 지원금은?", "a": "…", "topic_start": False},
+               {"q": "Mpower 암호화는?", "a": "…", "topic_start": True}]
+    decider = FakeDecider(p_values=[0.1, 0.6], choice_probs={"A": 1.0})
+    output = asyncio.run(QueryAnalyze(decider=decider, cfg=FOLLOW_CONFIG).run(
+        QueryAnalyzeInput(question="그럼 그 키는?", history=history)))
+    assert output.query == "Mpower 암호화는? 그럼 그 키는?"
+    assert "동호회" not in decider.items_seen[1][0]                 # 판정 입력에도 안 넣음
 
 
 #======================================================================

@@ -18,7 +18,8 @@ class FakePipeline:
     # 클래스 초기화
     # -option : fail_on = 이 질문이 오면 예외를 낸다 (오류 뒤에도 대화가 이어지는지 보려고)
     #------------------------------------------------------------------
-    def __init__(self, fail_on:str=""):
+    def __init__(self, fail_on:str="", new_topics:list|None=None):
+        self.new_topics = new_topics or []   # [bong][2026-12-07] 이 질문들은 history_used=False (주제 바뀜) 로 돌려줌
         self.calls:list = []        # [(질문, 그때 받은 앞 대화 복사본)]
         self.fail_on = fail_on      # 예외를 낼 질문
         self.closed = False         # aclose 가 불렸는지
@@ -31,8 +32,11 @@ class FakePipeline:
         self.calls.append((question, history_copy))
         if question == self.fail_on:
             raise RuntimeError("서버 끊김")
-        return {"answer": f'답:{question}', "evidence": [], "timings_ms": {"total": 1000.0},
-                "counts": {}, "degraded": [], "route": "simple"}
+        result = {"answer": f'답:{question}', "evidence": [], "timings_ms": {"total": 1000.0},
+                  "counts": {}, "degraded": [], "route": "simple"}
+        if len(history) > 0:                                     # 앞 대화가 있을 때만 판정 결과가 있음
+            result["history_used"] = question not in self.new_topics
+        return result
 
     #------------------------------------------------------------------
     # 연결 정리 흉내
@@ -84,7 +88,8 @@ def test_chat_passes_history(monkeypatch):
 
     assert exit_code == 0
     assert pipeline.calls[0] == ("경조사 휴가는?", [])
-    assert pipeline.calls[1] == ("그럼 결혼은?", [{"q": "경조사 휴가는?", "a": "답:경조사 휴가는?"}])
+    # [bong][2026-12-07] 첫 질문은 새 주제(topic_start True)
+    assert pipeline.calls[1] == ("그럼 결혼은?", [{"q": "경조사 휴가는?", "a": "답:경조사 휴가는?", "topic_start": True}])
     assert pipeline.closed
 
 
@@ -123,3 +128,16 @@ def test_chat_arguments():
     assert args.mode == "auto"
     assert args.detail is False
     assert args.no_obs is False
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-07] 주제가 바뀐 질문(history_used=False)은 topic_start 로 적어 둔다
+#----------------------------------------------------------------------
+def test_chat_marks_topic_start(monkeypatch):
+    pipeline = FakePipeline(new_topics=["Mpower 암호화는?"])
+    run_chat_with_lines(lines=["동호회 인원은?", "동호회 지원금은?", "Mpower 암호화는?", "그럼 그 키는?", "/quit"],
+                        pipeline=pipeline, monkeypatch=monkeypatch)
+
+    last_history = pipeline.calls[3][1]                          # "그럼 그 키는?" 때 받은 앞 대화
+    topic_starts = [turn["topic_start"] for turn in last_history]
+    assert topic_starts == [True, False, True]                   # 첫 질문 · Mpower 질문만 새 주제
