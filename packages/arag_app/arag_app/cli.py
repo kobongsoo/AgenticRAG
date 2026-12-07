@@ -8,6 +8,8 @@
 #          .venv/bin/python -m arag_app obs replay-spool      # MongoDB 장애 때 쌓인 logs/obs-*.jsonl 넣기
 #          [bong][2026-12-01] 2단계
 #          .venv/bin/python -m arag_app ask "부장 출장 숙박비 한도는?"
+#          [bong][2026-12-07] 대화형 — 앞 대화를 이어 가며 계속 묻기 (/new 새 대화, /detail 자세히, /quit 끝)
+#          .venv/bin/python -m arag_app chat --mode auto --no-obs
 #          .venv/bin/python -m arag_app eval run --set v2 --name base        # 평가셋 돌리기 (이어서 가능)
 #          .venv/bin/python -m arag_app eval report --name base
 #          .venv/bin/python -m arag_app eval search --set mismatch --name s_mm # 검색 방식 비교
@@ -24,6 +26,12 @@ import json
 import os
 import sys
 import time
+
+# [bong][2026-12-07] chat 명령에서 input() 에 방향키 · 지난 질문 불러오기(↑)를 쓰려고 — 가져오기만 해도 켜짐 (Windows 에는 없을 수 있음)
+try:
+    import readline     # noqa: F401
+except ImportError:
+    pass
 
 from pymongo import MongoClient     # pip install pymongo
 
@@ -203,27 +211,31 @@ def run_replay_spool(config:dict)->int:
 
 
 #----------------------------------------------------------------------
-# [bong][2026-12-01] ask 명령 => 질문 하나를 simple 경로로 답하고 근거 · 시간을 보여 줌
-# -in : config, args (args.question, args.no_obs)
-# -out: exit_code:int
+# [bong][2026-12-07] 답 결과 출력 => ask · chat 이 같이 쓰려고 run_ask 에서 떼어 냄 (출력 모양은 예전과 같음)
+# -in : question = '경조사 휴가는 며칠이야?'
+# -in : result = pipeline.ask(...) 의 결과 dict
+# -option : detail = True 면 시간 · 호출 · 경로 · 라운드까지 모두, False 면 답과 근거만 (default=True)
 #----------------------------------------------------------------------
-async def run_ask(config:dict, args)->int:
-    recorder = make_recorder(config=config, enabled=not args.no_obs)
-    pipeline = Pipeline.from_config(config, recorder=recorder)
-    try:
-        result = await pipeline.ask(args.question, mode=args.mode)
-    finally:
-        await pipeline.aclose()
-        recorder.close()
-
+def print_result(question:str, result:dict, detail:bool=True):
     print('=' * 80)
-    print(f'*질문:{args.question}')
+    print(f'*질문:{question}')
     print(f'*답:{result["answer"]}')
     print('*근거:')
     for evidence in result["evidence"]:
         rel = evidence["rel"]
         rel_text = f'{rel:.2f}' if rel is not None else '-'
         print(f'\t[{evidence["eid"]}] {evidence["doc_title"]} rel={rel_text} 청크 {evidence["chunk_ids"]}')
+
+    #==============================================================
+    # [bong][2026-12-07] 간단히 보기 => 걸린 시간 한 줄만 보이고 끝
+    #==============================================================
+    if not detail:
+        total_ms = result["timings_ms"].get("total", 0)     # 전체 걸린 시간(ms)
+        print(f'*시간:{total_ms / 1000:.1f}초 경로:{result.get("route")}')
+        print('=' * 80)
+        return
+    #==============================================================
+
     print(f'*시간(ms):{result["timings_ms"]}')
     print(f'*호출:{result["counts"]}')
     if result["degraded"]:
@@ -243,6 +255,120 @@ async def run_ask(config:dict, args)->int:
         if result.get("calc_warnings"):
             print(f'*계산 경고:{result["calc_warnings"]}')
     print('=' * 80)
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-01] ask 명령 => 질문 하나를 simple 경로로 답하고 근거 · 시간을 보여 줌
+# [bong][2026-12-07] 출력은 print_result 로 옮김
+# -in : config, args (args.question, args.no_obs)
+# -out: exit_code:int
+#----------------------------------------------------------------------
+async def run_ask(config:dict, args)->int:
+    recorder = make_recorder(config=config, enabled=not args.no_obs)
+    pipeline = Pipeline.from_config(config, recorder=recorder)
+    try:
+        result = await pipeline.ask(args.question, mode=args.mode)
+    finally:
+        await pipeline.aclose()
+        recorder.close()
+
+    print_result(question=args.question, result=result, detail=True)
+    return 0
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-07] chat 명령 안내 글 (시작할 때 · /help 때 보여 줌)
+#----------------------------------------------------------------------
+CHAT_HELP = """[대화형] 질문을 입력하고 Enter. 앞 대화를 이어서 묻습니다 (예: "그럼 부장은?").
+  /new     새 대화 (앞 대화 지움)
+  /detail  자세히 보기 켜기 · 끄기 (시간 · 호출 · 경로 · 라운드)
+  /history 지금까지 대화 보기
+  /help    이 안내
+  /quit    끝 (Ctrl+D 도 됨)"""
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-07] chat 명령 => 질문을 계속 받아 답함. 앞 대화(질문 · 답)를 history 로 넘겨 멀티턴으로 묻는다
+# - Pipeline 을 한 번만 만들어 끝까지 씀 (질문마다 서버 연결을 새로 맺지 않으려고)
+# - history 모양은 pipeline.ask 가 받는 [{"q": 질문, "a": 답}] — 몇 턴까지 쓸지는 설정
+#   ([retrieve].history_queries · [generate].history_turns) 이 정한다
+# - 한 질문에서 오류가 나도 대화는 끝내지 않고 다음 질문을 받는다
+# -in : config, args (args.mode, args.no_obs, args.detail)
+# -out: exit_code:int
+#----------------------------------------------------------------------
+async def run_chat(config:dict, args)->int:
+    history:list = []               # 앞 대화 [{"q": "…", "a": "…"}]
+    detail:bool = args.detail       # 자세히 보기 여부 (/detail 로 바꿈)
+
+    # 1) 파이프라인 준비 (DB · 서버 연결)
+    recorder = make_recorder(config=config, enabled=not args.no_obs)
+    pipeline = Pipeline.from_config(config, recorder=recorder)
+    print(f'*DB:{config["mongo"]["db"]} 경로:{args.mode}')
+    print(CHAT_HELP)
+
+    try:
+        while True:
+            # 2) 질문 한 줄 받기 — Ctrl+D(EOF) · Ctrl+C 면 끝
+            #    => input() 은 막히는(blocking) 호출이라 스레드로 돌려 이벤트 루프를 막지 않음
+            try:
+                line = await asyncio.to_thread(input, f'\n질문({len(history) + 1}턴)> ')
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            question = line.strip()
+
+            #-------------------------------------------------------------------
+            # 빈 줄 => 다시 묻기
+            if question == "":
+                continue
+            #-------------------------------------------------------------------
+            # 명령어 처리
+            elif question in ("/quit", "/exit", "/q"):
+                break
+            #-------------------------------------------------------------------
+            elif question == "/new":
+                history = []
+                print('*새 대화를 시작합니다.')
+                continue
+            #-------------------------------------------------------------------
+            elif question == "/detail":
+                detail = not detail
+                print(f'*자세히 보기:{"켬" if detail else "끔"}')
+                continue
+            #-------------------------------------------------------------------
+            elif question == "/history":
+                if len(history) == 0:
+                    print('*대화 없음')
+                for turn_index, turn in enumerate(history, start=1):
+                    print(f'[{turn_index}] Q: {turn["q"]}')
+                    print(f'    A: {turn["a"]}')
+                continue
+            #-------------------------------------------------------------------
+            elif question == "/help":
+                print(CHAT_HELP)
+                continue
+            #-------------------------------------------------------------------
+            elif question.startswith("/"):
+                print(f'*모르는 명령:{question} (/help 로 안내 보기)')
+                continue
+            #-------------------------------------------------------------------
+
+            # 3) 답 받기 — 앞 대화를 같이 넘김
+            try:
+                result = await pipeline.ask(question, history=history, mode=args.mode)
+            except Exception as e:
+                print(f'[error]run_chat=>{e}')
+                continue
+
+            # 4) 보여 주고, 이번 질문 · 답을 앞 대화에 더함
+            print_result(question=question, result=result, detail=detail)
+            history.append({"q": question, "a": result["answer"]})
+    finally:
+        # 5) 연결 정리
+        await pipeline.aclose()
+        recorder.close()
+
+    print('*대화를 끝냅니다.')
     return 0
 
 
@@ -349,6 +475,12 @@ def build_arg_parser()->argparse.ArgumentParser:
     ask_parser.add_argument("--mode", default="simple", choices=["simple", "complex", "auto"], help="[bong][2026-12-01] 경로")
     ask_parser.add_argument("--no-obs", action="store_true", help="실행 기록을 남기지 않음")
 
+    # [bong][2026-12-07] chat — 대화형으로 계속 묻기 (앞 대화를 이어 감)
+    chat_parser = commands.add_parser("chat", help="대화형으로 계속 묻기 (멀티턴)")
+    chat_parser.add_argument("--mode", default="auto", choices=["simple", "complex", "auto"], help="경로 (default=auto, 운영과 같음)")
+    chat_parser.add_argument("--no-obs", action="store_true", help="실행 기록을 남기지 않음")
+    chat_parser.add_argument("--detail", action="store_true", help="처음부터 자세히 보기 (시간 · 호출 · 경로 · 라운드)")
+
     # [bong][2026-12-01] eval
     eval_parser = commands.add_parser("eval", help="평가")
     eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score"])
@@ -402,6 +534,9 @@ def main():
     #-------------------------------------------------------------------
     elif args.command == "ask":
         exit_code = asyncio.run(run_ask(config=config, args=args))
+    #-------------------------------------------------------------------
+    elif args.command == "chat":
+        exit_code = asyncio.run(run_chat(config=config, args=args))      # [bong][2026-12-07] 대화형
     #-------------------------------------------------------------------
     elif args.command == "eval":
         exit_code = asyncio.run(run_eval_command(config=config, args=args))

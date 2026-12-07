@@ -13,9 +13,11 @@
 # 1단계 — 문서 파싱 · 청킹 · 색인
 #======================================================================
 [parser]                       # 4.1 — 문서 파서 struct-docparse-ocr-rust (DLL 을 ctypes 로 부름)
-lib_path    = "../Struct-DocParse-OCR-rust/target/release/libstruct_docparse.dylib"  # 파서 DLL 경로 — macOS: .dylib, Linux: .so, Windows: .dll
-binding_dir = "../Struct-DocParse-OCR-rust/bindings/python"                         # struct_docparse.py (ctypes 바인딩) 가 있는 폴더 — sys.path 에 넣어 import
-min_version = "0.5.0"          # 이보다 낮은 DLL 이면 시작할 때 오류 — MD 청크(chunk.format) 가 0.5.0 부터
+# [bong][2026-12-07] 파서를 0.7.0 공식 릴리스 묶음으로 고정 (예전: target/release 개발 빌드 — 다시 빌드하면 판이 몰래 바뀜)
+#   => 0.7.0 = PDF 조문 문서 제목 (blocks_version 11). 비교 평가 doc/문서파서비교_SDP050_SDP060_ODL_20261205.md 7절
+lib_path    = "../Struct-DocParse-OCR-rust/dist/struct_docparse-0.7.0-1feb569-macos-arm64/lib/libstruct_docparse.dylib"  # 파서 DLL 경로 — macOS: .dylib, Linux: .so, Windows: .dll
+binding_dir = "../Struct-DocParse-OCR-rust/dist/struct_docparse-0.7.0-1feb569-macos-arm64/bindings/python"           # struct_docparse.py (ctypes 바인딩) 가 있는 폴더 — sys.path 에 넣어 import
+min_version = "0.7.0"          # [bong][2026-12-07] 0.5.0 → 0.7.0 : 이보다 낮은 DLL 이면 시작할 때 오류 (옛 빌드를 잘못 가리키지 않게)
 ocr_mode    = "inline"         # inline = 파싱 안에서 바로 OCR (글자층 없는 PDF · 그림 파일) | deferred = 캐시만 보고 남은 쪽은 나중에 처리
 
 [parser.chunk]                 # 설계서 4.1 SDP_OPEN.chunk — 파서에 그대로 넘기는 청킹 옵션
@@ -56,7 +58,10 @@ timeout_sec = 120              # 요청 하나의 제한 시간(초)
 
 [mongo]                        # 색인 저장소 — MongoDB (개발은 Atlas Local 도커, $vectorSearch · $search 사용)
 uri = "mongodb://127.0.0.1:27017/?directConnection=true"   # 운영은 "env:MONGO_URI" (비밀번호를 파일에 쓰지 않으려고)
-db  = "agentic_rag"            # 데이터베이스 이름 (chunks · docs 컬렉션)
+# [bong][2026-12-07] 기본 색인 DB 를 agentic_rag(sdp 0.5.0) → agentic_rag_sdp07(sdp 0.7.0, 회사문서 + 방해문서) 로 바꿈
+#   => 0.7.0 비교 평가(doc/문서파서비교_SDP050_SDP060_ODL_20261205.md 7절) 때 만든 DB 를 그대로 운영에 씀 — 되돌리려면 "agentic_rag"
+#   => DB 이름 우선순위 : CLI --db > config.local.toml > 이 값
+db  = "agentic_rag_sdp07"      # 데이터베이스 이름 (chunks · docs 컬렉션)
 vector_index = "chunks_vec"    # 벡터 검색 인덱스 이름 ($vectorSearch)
 text_index   = "chunks_text"   # 전문(키워드) 검색 인덱스 이름 ($search)
 text_analyzer = "lucene.korean"   # 전문 인덱스의 분석기 — 한국어 형태소 분석 (4.3.5 측정으로 정함)
