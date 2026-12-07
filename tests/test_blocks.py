@@ -202,6 +202,9 @@ def test_is_refusal_only_when_refusal_alone():
     assert is_refusal("제공된 문서에서 해당 내용을 찾을 수 없습니다. [E1]")
     assert not is_refusal("침구류 구매 한도는 25만원입니다. [E1]\n제공된 문서에서 숙소 비품의 다른 항목은 찾을 수 없습니다.")
     assert not is_refusal("휴가는 5일입니다.")
+    # [bong][2026-12-07] 첫 문장이 거절이면 뒤 설명이 있어도 거절 (qwen4 모양)
+    assert is_refusal("제공된 문서에서 해당 내용을 찾을 수 없습니다.  문서에는 출장비 기준만 있고 VPN 은 없습니다[E1].")
+    assert is_refusal("제공된 문서에서 해당 내용을 찾을 수 없습니다.\n참고로 제공된 문서는 경조사지원규정입니다.")
 
 
 # [bong][2026-12-01] 토큰 상한에 걸려도 포기하지 않고 남은 자리에 맞게 부모 절을 줄여 넣는다 (C003)
@@ -228,3 +231,57 @@ def test_analyze_rank_order():
     by_rel = asyncio.run(block.run(AnalyzeInput(question="q", hits=hits)))
     by_rank = asyncio.run(block.run(AnalyzeInput(question="q", hits=[h.model_copy() for h in hits], order="rank")))
     assert by_rel.evidence[0].chunk_ids == ["d_b:2"] and by_rank.evidence[0].chunk_ids == ["d_a:1"]
+
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-07] config.toml 에 직접 쓴 프롬프트 글 — {REFUSAL_TEXT} 바꾸기 · complex 기본값 · 이번만 요청한 판 우선
+#----------------------------------------------------------------------
+def test_config_prompt_text():
+    from arag_generate import PROMPTS, REFUSAL_TEXT, Generate, GenerateConfig
+
+    cfg = GenerateConfig(system_prompt="\n짧게 답하라. 없으면 \"{REFUSAL_TEXT}\" 라고만.\n")
+    block = Generate(llm=object(), cfg=cfg)                                        # llm 은 안 부름
+    prompt_version, system_prompt, complex_instruction = block._pick_prompt(None)
+    assert prompt_version == "config"
+    assert system_prompt == f'짧게 답하라. 없으면 "{REFUSAL_TEXT}" 라고만.'       # 앞뒤 빈 줄 지움 · 거절 문장 넣음
+    assert complex_instruction == PROMPTS["g2"][1]                                  # complex 를 비우면 g2 것
+    assert block._pick_prompt("g4") == ("g4",) + PROMPTS["g4"]                                # 이번만 요청한 판(계산 유형 등)은 코드 판
+
+    plain_block = Generate(llm=object(), cfg=GenerateConfig(prompt="g2"))           # 설정 글이 없으면 코드 판
+    assert plain_block._pick_prompt(None) == ("g2",) + PROMPTS["g2"]
+
+
+# config.toml 의 지금 글(g2)은 코드의 g2 와 글자까지 같다 — 27B 기준선 동작이 그대로인지
+def test_config_toml_prompt_equals_g2():
+    import os
+    from arag_app.config import load_config
+    from arag_generate import PROMPTS, Generate, GenerateConfig
+
+    config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.toml")
+    with open(config_path, "rb") as f:
+        import tomllib
+        generate_config = tomllib.load(f)["generate"]                               # config.local.toml 은 빼고 원본만
+    block = Generate(llm=object(), cfg=GenerateConfig(system_prompt=generate_config["system_prompt"],
+                                                      complex_prompt=generate_config["complex_prompt"]))
+    assert block._pick_prompt(None)[1:] == PROMPTS["g2"]
+
+
+# 설정 글이 실제 LLM 메시지의 system 으로 들어간다
+def test_config_prompt_used_in_messages():
+    from arag_core import Evidence, LLMResult
+    from arag_generate import Generate, GenerateConfig, GenerateInput
+
+    class RecordingLLM:
+        model_name = "fake"
+        def __init__(self):
+            self.messages_seen = []
+        async def chat(self, messages, *, max_tokens, json_schema=None, thinking=False):
+            self.messages_seen.append(messages)
+            return LLMResult(text="5일입니다 [E1]")
+
+    llm = RecordingLLM()
+    block = Generate(llm=llm, cfg=GenerateConfig(system_prompt="설정 프롬프트"))
+    evidence = [Evidence(eid="E1", doc_id="d", doc_title="t", chunk_ids=["d:1"], text="휴가 5일", tokens=3)]
+    asyncio.run(block.run(GenerateInput(question="휴가는?", evidence=evidence)))
+    assert llm.messages_seen[0][0] == {"role": "system", "content": "설정 프롬프트"}

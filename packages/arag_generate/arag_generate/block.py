@@ -27,7 +27,8 @@ from arag_core.formatting import format_evidence, format_facts   # [bong][2026-1
 from arag_core.recorder import NOOP_RECORDER
 from arag_core.textutil import has_cjk_ideograph, is_refusal_text
 
-__all__ = ["GenerateConfig", "GenerateInput", "GenerateOutput", "Generate", "REFUSAL_TEXT", "is_refusal"]
+__all__ = ["GenerateConfig", "GenerateInput", "GenerateOutput", "Generate", "REFUSAL_TEXT", "is_refusal",
+           "fill_refusal_text", "PROMPTS"]
 
 BLOCK_VERSION = "0.1.0"
 PROMPT_VERSION = "g3"           # 기본 프롬프트 판 — 바꾸면 올린다 (실행 기록 versions.prompts)
@@ -47,8 +48,14 @@ SYSTEM_PROMPT = (
 )
 
 # [bong][2026-12-01] direct 경로 (J0 잡담) — 근거 없이 짧게 (5장)
+# [bong][2026-12-07] 정체 · 사용법 질문도 direct 로 오게 되어(J_SELF · J_META) 소개 · 사용법 안내를 넣음
+#   => 예전 답: "넌 무슨 일을 하는 에이전트야?" 에 문서의 "배치 에이전트" 설명이 섞임 (검색으로 갔기 때문)
 DIRECT_PROMPT = (
-    "너는 회사 문서 기반 질의응답 도우미다. 사용자의 인사·잡담에 한국어로 한두 문장으로 짧게 답하라.\n"
+    "너는 회사 문서 기반 질의응답 도우미다. 사내 규정·제도(경조사, 출장, 복리후생 등)와 업무 매뉴얼 같은 회사 문서를 찾아 "
+    "근거와 함께 답한다. 사용자의 인사·잡담에는 한국어로 한두 문장으로 짧게 답하라.\n"
+    "- 너에 대해 묻거나(누구인지, 무슨 일을 하는지, 무엇을 물어볼 수 있는지, 어떻게 쓰는지) 하면 위 역할을 소개하고 "
+    "예시 질문을 하나 들어라 (예: \"부장 국내 출장 숙박비 한도는?\"). 세 문장 이내.\n"
+    "- 누가 만들었는지 · 어떤 모델인지 등 모르는 것은 지어내지 말고, 사내 문서 질의응답용 도우미라고만 답하라.\n"
     "- 회사 규정·제도에 대한 사실을 지어내지 마라. 그런 질문이면 구체적으로 물어봐 달라고 안내하라."
 )
 
@@ -125,6 +132,16 @@ PROMPTS = {
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-07] 설정에 쓴 프롬프트 글 다듬기 => 앞뒤 빈 줄 지우고 {REFUSAL_TEXT} 자리에 거절 문장 넣기
+# => 거절 판정(is_refusal_text)이 이 문장을 보고 세므로 설정 글에서도 글자를 맞춘다
+# -in : prompt_text = '\n…정확히 "{REFUSAL_TEXT}" 라고만 답하라.\n'
+# -out: prompt_text:str = '…정확히 "제공된 문서에서 해당 내용을 찾을 수 없습니다." 라고만 답하라.'
+#----------------------------------------------------------------------
+def fill_refusal_text(prompt_text:str)->str:
+    return (prompt_text or "").strip().replace("{REFUSAL_TEXT}", REFUSAL_TEXT)
+
+
+#----------------------------------------------------------------------
 # 거절 답인지
 # -in : answer = '제공된 문서에서 해당 내용을 찾을 수 없습니다.'
 # -out: True/False
@@ -144,6 +161,10 @@ class GenerateConfig:
     thinking:bool = False           # simple 은 thinking 끔 (4.5.1)
     retry_on_cjk:bool = True        # 한자 섞이면 1회 재생성
     history_turns:int = 2           # 이전 대화 몇 턴까지 넣을지
+    # [bong][2026-12-07] config.toml [generate] 에 직접 쓴 프롬프트 글 — 비어 있으면 코드의 판(prompt)을 쓴다
+    #   => 모델마다 맞는 프롬프트가 달라서 코드를 고치지 않고 설정에서 글을 바꾸려고
+    system_prompt:str = ""          # 지시 (system 메시지)
+    complex_prompt:str = ""         # complex 경로에서 지시 뒤에 덧붙이는 말 (비우면 g2 것)
 
 
 #######################################################################################################
@@ -200,6 +221,28 @@ class Generate:
         self.llm = llm
         self.cfg = cfg
         self.recorder = recorder
+        assert cfg.prompt in PROMPTS, f'generate prompt is wrong:{cfg.prompt}'
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-07] 이번에 쓸 프롬프트 고르기
+    # => 1) 이번만 다른 판을 달라고 했으면(inp.prompt, 계산 유형 등) 코드의 그 판
+    #    2) 설정에 글(system_prompt)이 있으면 그 글
+    #    3) 아니면 코드의 판(cfg.prompt)
+    # -in : requested_version = inp.prompt ('' 이면 요청 없음)
+    # -out: (판 이름, 지시, complex 덧붙임) — 설정 글이면 판 이름은 'config'
+    #------------------------------------------------------------------
+    def _pick_prompt(self, requested_version:str|None):
+        if requested_version and requested_version in PROMPTS:
+            system_prompt, complex_instruction = PROMPTS[requested_version]
+            return requested_version, system_prompt, complex_instruction
+        if self.cfg.system_prompt:
+            system_prompt = fill_refusal_text(self.cfg.system_prompt)
+            complex_instruction = COMPLEX_INSTRUCTION
+            if self.cfg.complex_prompt:
+                complex_instruction = fill_refusal_text(self.cfg.complex_prompt)
+            return "config", system_prompt, complex_instruction
+        system_prompt, complex_instruction = PROMPTS[self.cfg.prompt]
+        return self.cfg.prompt, system_prompt, complex_instruction
 
     #------------------------------------------------------------------
     # 블록 정보
@@ -327,8 +370,7 @@ class Generate:
 
         # [bong][2026-12-01] complex 입력이 있으면 지시를 더한다
         is_complex = len(inp.facts) > 0 or inp.reasoning is not None
-        prompt_version = inp.prompt if inp.prompt in PROMPTS else self.cfg.prompt   # [bong][2026-12-01] 이번만 판 바꾸기
-        base_prompt, complex_instruction = PROMPTS[prompt_version]
+        prompt_version, base_prompt, complex_instruction = self._pick_prompt(inp.prompt)   # [bong][2026-12-07] 설정 글 우선
         system_prompt = base_prompt
         if is_complex:
             system_prompt = base_prompt + "\n" + complex_instruction

@@ -6,7 +6,8 @@ import json
 import re
 import unicodedata
 
-__all__ = ["strip_prefix_line", "normalize_for_match", "has_cjk_ideograph", "extract_json", "extract_numbers", "is_refusal_text"]
+__all__ = ["strip_prefix_line", "normalize_for_match", "has_cjk_ideograph", "extract_json", "extract_numbers", "is_refusal_text",
+           "is_refusal_first_sentence"]
 
 #----------------------------------------------------------------------
 # 전역 변수들 선언
@@ -117,6 +118,23 @@ def extract_numbers(text:str)->list:
 # -option : min_other_chars = 거절 문장 · 인용 번호를 뺀 나머지가 이 글자 수보다 적으면 거절 (default=8 — 진짜 거절은 거의 0자)
 # -out: True/False
 #----------------------------------------------------------------------
+FIRST_SENTENCE_PATTERN = re.compile(r"[^.!?\n]*[.!?]?")     # [bong][2026-12-07] 첫 문장 (마침표 · 물음표 · 줄바꿈까지)
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-07] 첫 문장이 거절 문장인지
+# -in : answer = '제공된 문서에서 해당 내용을 찾을 수 없습니다. 문서에는 …'
+# -out: True/False
+#----------------------------------------------------------------------
+def is_refusal_first_sentence(answer:str)->bool:
+    stripped_answer = (answer or "").strip()
+    first_match = FIRST_SENTENCE_PATTERN.match(stripped_answer)
+    if first_match is None:
+        return False
+    first_sentence = first_match.group(0)
+    return "찾을 수 없습니다" in first_sentence
+
+
 REFUSAL_SENTENCE_PATTERN = re.compile(r"[^.!?\n]*찾을 수 없습니다[^.!?\n]*[.!?]?")
 CITATION_MARK_PATTERN = re.compile(r"\[E[^\]]*\]")
 
@@ -124,6 +142,14 @@ CITATION_MARK_PATTERN = re.compile(r"\[E[^\]]*\]")
 def is_refusal_text(answer:str, min_other_chars:int=8)->bool:
     if "찾을 수 없습니다" not in (answer or ""):
         return False
+    #==============================================================
+    # [bong][2026-12-07] 첫 문장이 거절이면 뒤에 설명이 붙어도 거절
+    #   => qwen4 는 "제공된 문서에서 해당 내용을 찾을 수 없습니다. 문서에는 ~만 있고 ~는 없습니다" 처럼 덧붙여
+    #      문서에 없는 질문 6개가 거절로 안 세져 "누출" 로 잘못 잡혔다 (doc/생성모델비교_..._20261207.md)
+    #   => 답을 먼저 하고 끝에 일부만 못 찾았다고 한 것(A009 모양)은 여전히 거절이 아니다
+    #==============================================================
+    if is_refusal_first_sentence(answer):
+        return True
     without_refusal = REFUSAL_SENTENCE_PATTERN.sub("", answer)       # 거절 문장 지움
     without_citations = CITATION_MARK_PATTERN.sub("", without_refusal)  # 인용 번호 지움
     other_text = re.sub(r"\s", "", without_citations)                 # 공백 지움

@@ -2,6 +2,7 @@
 # 4단계 블록 단위 시험 (설계서 16.7) — 가짜 포트로 (모델 서버 없이)
 # - QueryAnalyze : 검색 질의(이전 질문 붙이기) · J0 잡담 문턱 · J1 유형 고르기 · Jev 장애
 #                  · [bong][2026-12-07] 후속 질문 판정(J_FOLLOW) — 이어서 묻는 질문일 때만 앞 질문을 붙임
+#                  · [bong][2026-12-07] 잡담 보강(J_SELF · J_META) — 정체 · 사용법 질문도 잡담으로
 # - Verify       : 문장 나누기 · 인용 근거로 J9 · 거절 답은 건너뜀
 # - Generate     : direct 경로 · 빼야 할 문장 지시
 #----------------------------------------------------------------------
@@ -9,7 +10,8 @@ import asyncio
 
 from arag_core import Decision, Evidence, LLMResult, PortError
 from arag_generate import Generate, GenerateInput
-from arag_query import J_FOLLOW_QUESTION, QueryAnalyze, QueryAnalyzeConfig, QueryAnalyzeInput
+from arag_query import (J_FOLLOW_QUESTION, J_META_QUESTION, J_SELF_QUESTION, QueryAnalyze, QueryAnalyzeConfig,
+                        QueryAnalyzeInput)
 from arag_verify import Verify, VerifyInput, split_sentences
 
 
@@ -145,6 +147,46 @@ def test_query_stops_at_topic_start():
         QueryAnalyzeInput(question="그럼 그 키는?", history=history)))
     assert output.query == "Mpower 암호화는? 그럼 그 키는?"
     assert "동호회" not in decider.items_seen[1][0]                 # 판정 입력에도 안 넣음
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-07] 잡담 보강 판정 (J_SELF 0.3 · J_META 0.4)
+#----------------------------------------------------------------------
+CHIT_CONFIG = QueryAnalyzeConfig(self_threshold=0.3, meta_threshold=0.4)
+
+
+# J0 는 낮아도 J_SELF 가 문턱 이상이면 잡담 — 판정은 J0 와 같은 요청, 입력은 질문만
+def test_query_chitchat_by_self():
+    decider = FakeDecider(p_values=[0.25, 0.62, 0.3], choice_probs={"A": 1.0})    # [J0, J_SELF, J_META]
+    output = asyncio.run(QueryAnalyze(decider=decider, cfg=CHIT_CONFIG).run(QueryAnalyzeInput(question="넌 누구야?")))
+    assert output.is_chitchat and output.chitchat_by == "J_SELF"
+    assert output.self_p == 0.62 and output.meta_p == 0.3 and output.jev_calls == 2
+    assert decider.items_seen[1] == ("질문: 넌 누구야?", J_SELF_QUESTION)
+    assert decider.items_seen[2] == ("질문: 넌 누구야?", J_META_QUESTION)
+
+
+# J_META 만 문턱 이상이어도 잡담
+def test_query_chitchat_by_meta():
+    decider = FakeDecider(p_values=[0.35, 0.1, 0.45], choice_probs={"A": 1.0})
+    output = asyncio.run(QueryAnalyze(decider=decider, cfg=CHIT_CONFIG).run(QueryAnalyzeInput(question="수고했어")))
+    assert output.is_chitchat and output.chitchat_by == "J_META"
+
+
+# 셋 다 문턱 아래면 잡담 아님 (회사 질문)
+def test_query_not_chitchat_when_all_low():
+    decider = FakeDecider(p_values=[0.55, 0.23, 0.32], choice_probs={"A": 1.0})   # 평가 질문 최댓값 근처
+    output = asyncio.run(QueryAnalyze(decider=decider, cfg=CHIT_CONFIG).run(QueryAnalyzeInput(question="경조사 휴가는?")))
+    assert not output.is_chitchat and output.chitchat_by is None
+
+
+# 후속 판정과 함께 — 보낸 순서 [J0, J_FOLLOW, J_SELF, J_META] 대로 확률을 꺼낸다
+def test_query_follow_and_chitchat_order():
+    cfg = QueryAnalyzeConfig(history_mode="follow_up", follow_up_threshold=0.2, self_threshold=0.3, meta_threshold=0.4)
+    decider = FakeDecider(p_values=[0.1, 0.05, 0.7, 0.2], choice_probs={"A": 1.0})
+    output = asyncio.run(QueryAnalyze(decider=decider, cfg=cfg).run(
+        QueryAnalyzeInput(question="넌 무슨 일 하는 에이전트야?", history=FOLLOW_HISTORY)))
+    assert output.follow_up_p == 0.05 and not output.history_used
+    assert output.self_p == 0.7 and output.chitchat_by == "J_SELF"
 
 
 #======================================================================

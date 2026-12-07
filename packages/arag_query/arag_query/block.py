@@ -8,6 +8,9 @@
 #      follow_up_threshold 이상일 때만 1번처럼 앞 질문을 붙이고, 아니면 지금 질문만으로 검색한다
 #      => 대화 중 주제를 바꾸면 앞 질문이 검색에 섞여 엉뚱한 근거가 들어오던 문제 (동호회 → Mpower 질문)
 #      => J0 와 한 번에 보내므로(yesno_many) 요청 수 · 시간은 늘지 않는다
+#   5) [bong][2026-12-07] 잡담 판정 보강 — J0 만으로는 "넌 누구야?" 같은 정체 · 사용법 질문을 못 잡음 (0.8 에서 40개 중 6개)
+#      J_SELF "도우미 자신에 대해 묻는가?" ≥ self_threshold 또는 J_META "챗봇 · 인사 · 잡담에 관한 것인가?" ≥ meta_threshold
+#      도 잡담으로 본다 (J0 와 같은 요청). 문턱이 0 이면 그 판정은 하지 않는다
 # - 필요한 포트 : Decider (없으면 잡담 아님 · 유형 모름)
 # - J0 · J1 을 한 번에: J0 는 yesno_many, J1 은 choice — 둘을 동시에 보낸다
 #----------------------------------------------------------------------
@@ -29,7 +32,7 @@ from arag_core.errors import PortError
 from arag_core.recorder import NOOP_RECORDER
 
 __all__ = ["QueryAnalyzeConfig", "QueryAnalyzeInput", "QueryAnalyzeOutput", "QueryAnalyze", "QTYPES",
-           "HISTORY_MODES", "J_FOLLOW_QUESTION"]
+           "HISTORY_MODES", "J_FOLLOW_QUESTION", "J_SELF_QUESTION", "J_META_QUESTION"]
 
 BLOCK_VERSION = "0.2.0"     # [bong][2026-12-07] 0.1.0 → 0.2.0 : 후속 질문 판정(J_FOLLOW)
 
@@ -37,6 +40,9 @@ J0_QUESTION = "문서 검색 없이 답할 수 있는 인사·잡담인가?"
 J1_QUESTION = "이 질문은 어떤 유형인가?"
 # [bong][2026-12-07] 후속 질문 판정 — v2 후속 25문항 최소 0.238, 주제 바뀐 쌍 225개 중 0.2 이상 23개 (10%)
 J_FOLLOW_QUESTION = "이 질문은 앞 대화를 이어서 묻는 질문인가?"
+# [bong][2026-12-07] 잡담 보강 판정 — 평가 질문 239개 최대 J_SELF 0.233 · J_META 0.321
+J_SELF_QUESTION = "이 질문은 도우미(너) 자신에 대해 묻는 질문인가?"
+J_META_QUESTION = "이 질문은 회사 규정·업무가 아니라 대화 상대(챗봇)나 인사·잡담에 관한 것인가?"
 HISTORY_MODES = ["always", "follow_up"]     # always = 늘 앞 질문을 붙임(예전) | follow_up = 이어서 묻는 질문일 때만
 
 # 질문 유형 — 보기 글자(Jev 슬롯) → (유형 키, 보기 글)
@@ -59,6 +65,8 @@ class QueryAnalyzeConfig:
     history_turns_for_state:int = 2     # 판단 입력에 넣을 최근 대화 턴 수
     history_mode:str = "always"         # [bong][2026-12-07] always | follow_up (HISTORY_MODES)
     follow_up_threshold:float = 0.2     # [bong][2026-12-07] J_FOLLOW 이 이상이면 앞 질문을 붙임 (0~1, 낮출수록 더 자주 붙임)
+    self_threshold:float = 0.0          # [bong][2026-12-07] J_SELF 이 이상이면 잡담 (0 = 판정 안 함)
+    meta_threshold:float = 0.0          # [bong][2026-12-07] J_META 이 이상이면 잡담 (0 = 판정 안 함)
 
 
 #######################################################################################################
@@ -77,6 +85,9 @@ class QueryAnalyzeOutput(Contract):
     query: str = ""                         # 검색 질의
     chitchat_p: float | None = None         # J0
     is_chitchat: bool = False
+    self_p: float | None = None             # [bong][2026-12-07] J_SELF
+    meta_p: float | None = None             # [bong][2026-12-07] J_META
+    chitchat_by: str | None = None          # [bong][2026-12-07] 잡담으로 본 판정 'J0' | 'J_SELF' | 'J_META'
     qtype: str | None = None                # 'single' | 'multi_doc' | 'calc' | 'compare' | 'procedure'
     qtype_probs: dict[str, float] = {}      # 유형 키 → 확률
     jev_calls: int = 0
@@ -237,6 +248,12 @@ class QueryAnalyze:
                 needs_follow_check = self._needs_follow_check(inp.history)
                 if needs_follow_check:
                     yesno_items.append((self._make_follow_state(inp.question, inp.history), J_FOLLOW_QUESTION))
+                # [bong][2026-12-07] 잡담 보강 판정 — 입력은 질문만 (문턱을 이 모양으로 쟀다)
+                question_only_state = f'질문: {inp.question}'
+                if self.cfg.self_threshold > 0:
+                    yesno_items.append((question_only_state, J_SELF_QUESTION))
+                if self.cfg.meta_threshold > 0:
+                    yesno_items.append((question_only_state, J_META_QUESTION))
                 j0_task = self.decider.yesno_many(yesno_items)
                 j1_task = self.decider.choice(state, J1_QUESTION, options)
                 j0_decisions, j1_decision = await asyncio.gather(j0_task, j1_task)
@@ -247,13 +264,22 @@ class QueryAnalyze:
                 output.status = "degraded"
                 return output
 
+            # [bong][2026-12-07] 보낸 순서대로 확률 꺼내기 — [J0, (J_FOLLOW), (J_SELF), (J_META)]
+            p_by_question:dict = {}
+            for (item_state, item_question), decision in zip(yesno_items, j0_decisions):
+                p_by_question[item_question] = decision.p_true
+
             # [bong][2026-12-07] J_FOLLOW → 검색 질의 (앞 질문을 붙일지)
             if needs_follow_check:
-                self._apply_follow_up(output=output, question=inp.question, follow_up_p=j0_decisions[1].p_true)
+                self._apply_follow_up(output=output, question=inp.question,
+                                      follow_up_p=p_by_question.get(J_FOLLOW_QUESTION))
 
-            # J0
-            output.chitchat_p = j0_decisions[0].p_true
-            output.is_chitchat = output.chitchat_p is not None and output.chitchat_p >= self.cfg.chitchat_threshold
+            # J0 + [bong][2026-12-07] J_SELF · J_META — 하나라도 문턱 이상이면 잡담
+            output.chitchat_p = p_by_question.get(J0_QUESTION)
+            output.self_p = p_by_question.get(J_SELF_QUESTION)
+            output.meta_p = p_by_question.get(J_META_QUESTION)
+            output.chitchat_by = self._chitchat_by(output)
+            output.is_chitchat = output.chitchat_by is not None
 
             # J1 — 확률 가장 높은 유형
             for letter, probability in j1_decision.probs.items():
@@ -262,11 +288,28 @@ class QueryAnalyze:
             if len(output.qtype_probs) > 0:
                 output.qtype = max(output.qtype_probs, key=output.qtype_probs.get)
 
-            span.set(output={"chitchat_p": output.chitchat_p, "qtype": output.qtype,
+            span.set(output={"chitchat_p": output.chitchat_p, "self_p": output.self_p, "meta_p": output.meta_p,
+                             "chitchat_by": output.chitchat_by, "qtype": output.qtype,
                              "qtype_probs": output.qtype_probs, "query": output.query,
                              "follow_up_p": output.follow_up_p, "history_used": output.history_used},   # [bong][2026-12-07]
                      jev_calls=output.jev_calls)
         return output
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-07] 어느 판정으로 잡담이 됐나 => J0 → J_SELF → J_META 순서로 처음 문턱을 넘은 것
+    # -in : output = QueryAnalyzeOutput (chitchat_p · self_p · meta_p 가 채워진 것)
+    # -out: 'J0' | 'J_SELF' | 'J_META' | None(잡담 아님)
+    #------------------------------------------------------------------
+    def _chitchat_by(self, output:QueryAnalyzeOutput)->str|None:
+        checks = [("J0", output.chitchat_p, self.cfg.chitchat_threshold),
+                  ("J_SELF", output.self_p, self.cfg.self_threshold),
+                  ("J_META", output.meta_p, self.cfg.meta_threshold)]
+        for name, probability, threshold in checks:
+            is_enabled = threshold > 0                          # 문턱 0 이면 판정 안 함
+            is_over = probability is not None and probability >= threshold
+            if is_enabled and is_over:
+                return name
+        return None
 
     #------------------------------------------------------------------
     # asyncio 를 안 쓰는 쪽을 위해

@@ -16,6 +16,7 @@
 # result = await pipeline.ask("부장 출장 숙박비 한도는?", history=[], groups=["all"], mode="complex")
 # await pipeline.aclose()
 #--------------------------------------------------------------------------------
+import hashlib     # [bong][2026-12-07] 설정 프롬프트 글 해시 (실행 기록 versions)
 import time
 
 from arag_adapters import (BgeEmbedder, JevHttpDecider, MongoChunkStore, MongoGraphStore, MongoSearchStore,
@@ -166,7 +167,10 @@ class Pipeline:
         blocks["generate"] = Generate(llm=qwen_large, recorder=recorder,
                                       cfg=GenerateConfig(max_tokens=generate_config["max_tokens"],
                                                          history_turns=generate_config["history_turns"],
-                                                         prompt=generate_config.get("prompt", "g3")))
+                                                         prompt=generate_config.get("prompt", "g3"),
+                                                         # [bong][2026-12-07] config.toml 에 직접 쓴 프롬프트 글
+                                                         system_prompt=generate_config.get("system_prompt", ""),
+                                                         complex_prompt=generate_config.get("complex_prompt", "")))
         summarize_config = sections["summarize"]
         blocks["summarize"] = Summarize(llm=qwen_small, recorder=recorder,
                                         cfg=SummarizeConfig(passthrough_tokens=summarize_config["passthrough_tokens"],
@@ -192,7 +196,10 @@ class Pipeline:
                                                               history_queries=retrieve_config.get("history_queries", 2),
                                                               # [bong][2026-12-07] 이어서 묻는 질문일 때만 앞 질문 붙이기
                                                               history_mode=retrieve_config.get("history_mode", "always"),
-                                                              follow_up_threshold=retrieve_config.get("follow_up_threshold", 0.2)))
+                                                              follow_up_threshold=retrieve_config.get("follow_up_threshold", 0.2),
+                                                              # [bong][2026-12-07] 잡담 보강 판정 (정체 · 사용법 질문)
+                                                              self_threshold=config["jev"]["thresholds"].get("chitchat_self", 0.0),
+                                                              meta_threshold=config["jev"]["thresholds"].get("chitchat_meta", 0.0)))
         blocks["verify"] = Verify(decider=jev, recorder=recorder,
                                   cfg=VerifyConfig(fail_threshold=config["jev"]["thresholds"]["verify"]))
 
@@ -229,11 +236,21 @@ class Pipeline:
     # 실행 기록에 남길 판 정보 (15.3 versions)
     # -out: versions:dict
     #------------------------------------------------------------------
+    #------------------------------------------------------------------
+    # [bong][2026-12-07] 실행 기록에 남길 답 생성 프롬프트 이름 => 설정 글이면 'config:해시 앞 8자리' (글이 바뀌면 이름도 바뀜)
+    #------------------------------------------------------------------
+    def _generate_prompt_name(self)->str:
+        system_prompt = self.generate.cfg.system_prompt
+        if not system_prompt:
+            return self.generate.cfg.prompt
+        prompt_text = system_prompt + "\n" + self.generate.cfg.complex_prompt
+        return "config:" + hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:8]
+
     def versions(self)->dict:
         return {
             "app": APP_VERSION,
             "config_hash": self.config.get("_hash", ""),
-            "prompts": {"generate": self.generate.cfg.prompt, "summarize": self.summarize.info()["prompt"],
+            "prompts": {"generate": self._generate_prompt_name(), "summarize": self.summarize.info()["prompt"],
                         "aggregate": self.aggregate.info()["prompt"], "reason": self.reason.info()["prompt"]},
             "models": {"jev": self.config["jev"]["model"], "large": self.config["llm"]["model"] + "+MTP",
                        "small": self.config["llm_small"]["model"],
@@ -589,7 +606,9 @@ class Pipeline:
         route_info = {"qtype": query_output.qtype, "qtype_probs": query_output.qtype_probs,
                       "chitchat_p": query_output.chitchat_p, "p_j4": None, "route_upgraded": False,
                       "upgrade_reason": None,
-                      "follow_up_p": query_output.follow_up_p, "history_used": query_output.history_used}   # [bong][2026-12-07]
+                      "follow_up_p": query_output.follow_up_p, "history_used": query_output.history_used,   # [bong][2026-12-07]
+                      "self_p": query_output.self_p, "meta_p": query_output.meta_p,
+                      "chitchat_by": query_output.chitchat_by}
 
         # 2) direct — 잡담이면 검색 없이
         if query_output.is_chitchat:
