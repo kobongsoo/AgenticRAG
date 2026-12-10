@@ -47,7 +47,34 @@ default_groups = ["all"]       # 아래 ACL 규칙에 안 걸리는 문서가 �
 "dataset/회사문서"  = ["all"]       # 평가 문서 — 모두 열람
 "dataset/회사문서_방해문서" = ["all"]       # 방해 문서 — 모두 열람
 "dataset/회사문서_새판" = ["all"]       # [bong][2026-12-01] 새 판 규정 4개 (온톨로지 평가 전용, --db agentic_rag_onto 에만 색인 — 온톨로지통합 설계서 9.1)
+"dataset/_okf_stage" = ["all"]    # [bong][2026-12-09] OKF 펼친 개념 (index-okf, 별도 DB 에만)
 "dataset/정부문서" = ["all"]       # [bong][2026-12-02] 정부 · 공공 문서 27개 (새 문항 E1 평가 전용, --db agentic_rag_gov 에만 색인 — 운영 DB 에 넣지 않음)
+
+#----------------------------------------------------------------------
+# [bong][2026-12-09] OKF 번들 색인 (OKF/plan/OKF_AgenticRAG_설계서_20261209.md 5장)
+# - 'index-okf' 명령만 이 절을 읽는다. 기본 색인 · 질의는 그대로 (enabled 는 질의 쪽 확장 때 쓸 자리)
+# - 실행 : .venv/bin/python -m arag_app --db agentic_rag_okf index-okf --mode okf
+#          .venv/bin/python -m arag_app --db agentic_rag_okf_hy index-okf --mode hybrid
+#----------------------------------------------------------------------
+[okf]
+enabled = false                # 질의 단계 OKF 기능(링크 확장 · 신뢰 가산) — 아직 없음, false = 지금과 같음
+mode = "okf"                   # okf = 번들 개념만 (+ extra_roots) | hybrid = 원본 파일 청크 + LLM 개념
+bundles = ["../OKF/bundles/company"]            # 번들 폴더 (이 파일 기준 상대경로)
+stage_root = "dataset/_okf_stage"               # 개념을 평범한 .md 로 펼쳐 두는 곳 (색인기가 이 폴더를 읽음)
+extra_roots = ["dataset/회사문서_방해문서"]      # okf 모드에서 함께 색인할 폴더 (방해 문서 — 평가 조건을 파일 색인과 맞춤)
+src_prefixes = ["회사문서/"]   # 원본이 이 폴더인 개념만 (회사문서_새판 은 평가 색인에 없으므로 뺌) — 비우면 전부
+min_trust = "unverified"       # unverified | machine-confirmed | human-reviewed — 이보다 낮은 개념은 색인하지 않음
+include_deprecated = true      # 옛 판 개념도 색인 (기준일 질문 대비)
+types = ["Regulation", "Article", "Manual", "Section", "Benefit", "Term", "Procedure", "Role"]   # okf 모드에서 색인할 type (Reference 제외)
+
+# [bong][2026-12-09] okf_nav — 검색 없이 목차 · 링크를 따라 답하기 (OKF/plan/OKF_nav_설계서_20261209.md)
+# - 실행 : .venv/bin/python -m arag_app eval nav --set v2 --name okfnav_v2   (DB 를 쓰지 않음, [okf].bundles 첫 번들 · src_prefixes 를 씀)
+[okf.nav]
+max_rounds = 3                 # 파일을 보여 주는 왕복 수 상한 (qwen4 탐색 호출도 많아야 3번)
+max_open_per_round = 5         # 한 번에 고를 수 있는 파일(쪽) 수
+max_files = 12                 # 근거로 열 수 있는 파일 수 합계
+file_chars = 4000              # 한 쪽 최대 글자 — 넘는 파일은 쪽으로 나눠 id#p2 로 이어 연다 (매뉴얼 절은 8만 자 넘는 것도 있음)
+round_chars = 16000            # 한 왕복에 보여 줄 글자 합계 (넘는 파일은 다음 왕복으로)
 
 [embed]                        # 4.2.2 — A30 vLLM 임베딩 서버 (OpenAI 호환 /v1/embeddings)
 url = "http://10.10.4.10:18002/v1/embeddings"   # 임베딩 API 주소
@@ -238,13 +265,22 @@ distractor_prefix = "dataset/회사문서_방해문서/"   # 방해 문서 폴�
 #======================================================================
 # [bong][2026-12-01] 3단계 — complex 경로 (Summarize · Aggregate · Reason · 되돌이)
 #======================================================================
-[llm_small]                    # 4.6 — A30 vLLM Qwen3.5-4B W4A16 (Summarize · Aggregate), OpenAI 호환
-url = "http://10.10.4.10:18011/v1/chat/completions"   # 채팅 API 주소
-model = "qwen3.5-4b-w4a16"     # vLLM 의 --served-model-name 과 같아야 함
-concurrency = 8                # 동시에 보낼 요청 수 상한 (vLLM 이 한 번에 묶어 처리 — 6건 동시 2.5초, A30 측정)
+# [bong][2026-12-10] A30 4B 서버(18011)가 멈춰서 Summarize · Aggregate 도 Mac qwen4(8085) 로 돌림
+#   => 4B 로 되돌리려면 아래 주석의 A30 값 4줄(url · model · concurrency · json_schema)을 살리고 timeout_sec = 60
+#   => 8085(mlx_vlm)는 response_format json_schema 를 못 받아("Only fast tokenizers are supported") json_schema = false
+#      — 요약 · 통합 프롬프트에 JSON 모양이 적혀 있고 응답에서 JSON 을 꺼내 쓰므로 그대로 동작한다
+#   => 답 생성([llm])과 같은 서버라 동시 요청이 서로 기다린다 (요약 5건 동시 → 차례로 처리)
+[llm_small]                    # 4.6 — Summarize · Aggregate 모델, OpenAI 호환
+#url = "http://10.10.4.10:18011/v1/chat/completions"   # (A30 vLLM Qwen3.5-4B W4A16) 채팅 API 주소
+#model = "qwen3.5-4b-w4a16"     # vLLM 의 --served-model-name 과 같아야 함
+#concurrency = 8                # vLLM 이 한 번에 묶어 처리 — 6건 동시 2.5초, A30 측정
+#json_schema = true             # vLLM 은 response_format json_schema 를 받는다 (A30 측정) — 출력 JSON 모양을 강제
+url = "http://127.0.0.1:8085/v1/chat/completions"   # [bong][2026-12-10] Mac qwen4 서버 ([llm] 과 같은 서버)
+model = "/Volumes/데이터/model/qwen4-35b-a3b-ssd"   # [llm].model 과 글자까지 같아야 함 (다르면 요청마다 모델을 다시 불러옴)
+concurrency = 2                # [bong][2026-12-10] Mac 한 대라 [llm] 과 같게 2
 temperature = 0                # 0 = 늘 같은 요약 (평가 재현용)
-json_schema = true             # vLLM 은 response_format json_schema 를 받는다 (A30 측정) — 출력 JSON 모양을 강제
-timeout_sec = 60               # 요청 하나의 제한 시간(초)
+json_schema = false            # [bong][2026-12-10] 8085 는 json_schema 를 못 받음 → 프롬프트로 JSON 을 요구
+timeout_sec = 120              # [bong][2026-12-10] 요청 하나의 제한 시간(초) — 60 → 120 (답 생성과 같은 서버를 기다릴 수 있어서)
 max_tokens_summarize = 400     # 근거 노트(요약) 최대 토큰 — 250 에서 8건 중 1건 잘림 → 400 (A30 측정 5.3)
 max_tokens_aggregate = 400     # 근거 합치기 · 주제 묶기 최대 토큰
 

@@ -1,6 +1,6 @@
 # AgenticRAG 설계서 — Analyze → Summarize → Aggregate → Reason → Generate (Adaptive Agentic RAG)
 
-- 작성일: 2026-11-30
+- 작성일: 2026-11-30 (2026-12-10 3장에 OKF · 온톨로지 선택 구성요소 추가)
 - 참조 구조: "A Step-by-Step Guide for Developing Your Personal Agentic System" (Medium, Data Science Collective)의 워크플로 변경
   `Retrieve → Generate` ⇒ `Retrieve → Analyze → Summarize → Aggregate → Reason → Generate`
   (해설: `/Volumes/데이터/워크플로 단계 설명.html` — ChatGPT 공유 대화 사본)
@@ -66,6 +66,9 @@
 
 ## 3. 전체 구조
 
+> [bong][2026-12-10] 처음 판(11-30) 뒤에 **온톨로지 그래프**(12-02)와 **OKF 번들**(12-09)이 붙었다. 둘 다 **선택 구성요소**이고 기본 설정에서는 쓰지 않는다 — 기본 흐름(아래 실선)은 처음 판과 같다.
+> 흐름도에서 **글이 붙은 점선**과 그 끝의 상자(OKF 번들 · kg · GraphExpand · okf_nav)가 선택 구성요소다. 무엇을 켜면 어디가 바뀌는지는 3.2 에 있다. 실제 질문 하나가 OKF 로 지나가는 흐름은 `report/질문흐름도_예시_20261201.md` 에 나중에 덧붙인다(기록 도구 `tools/trace/trace_nav.py` 는 준비됨).
+
 ```mermaid
 flowchart TD
     subgraph 색인["색인 (오프라인)"]
@@ -76,6 +79,9 @@ flowchart TD
         E --> M[(MongoDB<br>documents · sections · chunks<br>Vector Search + Search 인덱스)]
         P --> DS[문서 요약 카드<br>제목·헤딩·절 목록]
         DS --> M
+        F -.->|"OKF 빌더 (okfb / libokf_builder)<br>파싱 → LLM 계획 · 요약 → 인용 검사"| OB[(OKF 번들<br>규정 · 조항 · 지원 제도 · 용어 …<br>.md + 링크)]
+        OB -.->|"index-okf<br>개념을 .md 로 펼쳐 같은 색인기로"| P
+        F -.->|"onto build<br>LLM 추출 → 엔티티 · 관계"| KG[(MongoDB<br>kg_entities · kg_relations)]
     end
 
     subgraph 질의["질의 (온라인)"]
@@ -85,6 +91,10 @@ flowchart TD
         R --> AN[2. Analyze<br>Jev: 청크별 관련성<br>→ 버리기 / 남기기]
         AN --> EX[부모 절로 넓히기<br>section_id]
         EX --> RT{Jev: 경로 선택<br>simple / complex}
+        EX -.->|"graph.enabled (기본 끔)"| GX[GraphExpand<br>입구 엔티티 → 구조화 사실<br>+ 출처 청크 근거 추가]
+        GX -.-> RT
+        Q -.->|"okf_nav (평가 전용, 검색 없음)"| NV[목차 보고 파일 고르기<br>→ 링크 따라 더 열기 ≤ 3왕복<br>Qwen 만 사용]
+        NV -.-> G
         RT -->|simple| G[6. Generate<br>Qwen]
         RT -->|complex| S[3. Summarize<br>Qwen: 절별 근거 노트<br>병렬]
         S --> AG[4. Aggregate<br>body_hash 중복 제거<br>Jev: 상충 판정<br>Qwen: 주제별 통합]
@@ -98,6 +108,8 @@ flowchart TD
         G2 --> OUT
     end
     M -.-> R
+    KG -.-> GX
+    OB -.-> NV
 ```
 
 ### 3.1 배치
@@ -111,6 +123,26 @@ flowchart TD
 | Qwen3.8-27B-MTP-4bit | Mac (MLX 서버, OpenAI 호환) | 4.5 — Reason · Generate · 질의 재작성 |
 | Qwen3.5-4B W4A16 (4비트) | A30 서버 vLLM 도커 (`decide-vllm:0.32b`) | 4.6 — Summarize · Aggregate (2026-11-30 검토 반영) |
 | MongoDB 8.x + mongot | Mac 개발 / Linux 운영 | 4.3 |
+| [bong][2026-12-10] OKF 빌더 (`okfb` CLI · `libokf_builder` DLL, Rust) | 색인 전 (오프라인, Mac · Linux · Windows) | 별도 저장소 `OKF-WikiBuilder`. 계획 · 요약 LLM 은 Mac qwen4(8085) |
+| [bong][2026-12-10] 온톨로지 추출 (`onto build`) | 색인 워커 (오프라인) | 27B 또는 4B 로 엔티티 · 관계 추출 → MongoDB `kg_*` |
+
+### 3.2 선택 구성요소 — OKF 번들 · 온톨로지 그래프 [bong][2026-12-10]
+
+**둘 다 기본 흐름을 바꾸지 않는 덧붙임**이다. 처음 판의 5단계(Analyze → Summarize → Aggregate → Reason → Generate)는 그대로이고, 아래는 **근거를 어디서 가져오느냐**만 바꾼다.
+
+| 구성요소 | 붙는 자리 | 켜는 법 | 상태 (2026-12-10) | v2 AC (기준 q4p2 0.833) | 자세한 문서 |
+|---|---|---|---|---|---|
+| **OKF 색인 — okf** | 색인. 원본 파일 대신 번들 개념(조항 · 지원 제도 · 용어 …)을 청크로 | `index-okf --mode okf` 로 따로 만든 DB 를 씀 | 평가 끝, 운영 미적용 | **0.848** (2차) | `OKF/report/OKF_1차평가_보고서_20261209.md` |
+| OKF 색인 — okf_hy | 색인. 원본 파일 청크 + LLM 정리 개념 | `index-okf --mode hybrid` | 평가 끝 | 0.825 | 같음 |
+| **OKF 탐색 — okf_nav** | 질의. 검색 대신 목차 · 링크를 따라 파일을 엶 (Retrieve ~ Reason 을 건너뜀) | `eval nav` (아직 `ask` · API 없음) | 평가 전용 | 0.714 (옛 번들), Rust 번들 측정 중 | `OKF/plan/OKF_nav_설계서_20261209.md` |
+| OKF 질의 기능 | 질의. 링크 확장 · 신뢰 가산 | `[okf] enabled` | **구현 안 됨** (자리만) | — | — |
+| **온톨로지 그래프** | 질의. Analyze 뒤 · 경로 결정 앞에서 그래프 사실 + 출처 청크를 근거에 더함 | `[graph] enabled = true` + `onto build` 로 만든 `kg_*` | 보류 (기본 끔) | −0.001 (gate 켬), 온톨로지 26문항 +0.025, p90 +5초 | `Plan/AgenticRAG_온톨로지통합_설계서_20261201.md`, `doc/온톨로지_3단계_평가결정_20261202.md` |
+
+- **OKF 번들은 두 가지로 쓴다.**
+  - **색인(okf)**: 번들을 평범한 .md 로 펼쳐(`dataset/_okf_stage`) 기존 색인기에 넣는다. 질의 쪽 코드는 전혀 바뀌지 않는다. 청크가 "파일 중간 조각" 대신 "제목 붙은 조항 하나" 가 되어 검색이 깨끗해진다.
+  - **탐색(okf_nav)**: 벡터 · BM25 · 리랭커 · Jev 를 쓰지 않는다. qwen4 가 목차(규정 · 지원 제도 · 절차 · 용어 …)를 보고 파일을 고르고, 연 파일의 링크를 따라 조항까지 연 뒤 같은 q2 프롬프트로 답한다. 검증(Verify) · 거절 재시도는 없다.
+- **번들을 만드는 도구**: 처음에는 Python 생성기(`OKF/okf_gen`), 지금은 Rust 빌더(`OKF-WikiBuilder`, 12-10). 탐색기는 `x-arag-*` 확장 키를 읽으므로 Rust 빌더로 만들 때 `host.extension_prefix = "x-arag-"` 로 둔다.
+- **온톨로지 그래프**: 규정 문서에서 엔티티(제도 · 대상 · 금액 · 기간 …)와 관계를 뽑아 MongoDB 에 둔다. 질문에서 입구 엔티티를 찾아 사실을 모으고, 그 출처 청크를 근거 번호(E)로 더한다. `gate` 가 켜져 있으면 규정 2개 이상 · 판 비교 · 상충 같은 신호가 있을 때만 붙인다.
 
 ---
 

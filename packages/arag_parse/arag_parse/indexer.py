@@ -103,7 +103,7 @@ class Indexer:
         results:list = []
         seen_doc_ids:set = set()
         for index, (abs_path, rel_path) in enumerate(files):
-            doc_id = make_doc_id(abs_path)
+            doc_id = self.doc_id_for(abs_path=abs_path, rel_path=rel_path)     # [bong][2026-12-09] 하위 클래스가 바꿀 수 있게 (OKF 색인)
             seen_doc_ids.add(doc_id)
             result = await self.index_file(abs_path=abs_path, rel_path=rel_path, doc_id=doc_id,
                                            existing=existing_docs.get(doc_id), job_id=job_id)
@@ -142,6 +142,34 @@ class Indexer:
             "embed_cache_hits": summary["embed_cache_hits"], "timings_ms": dict(summary["timings_ms"]),
         })
         return summary
+
+    #==============================================================
+    # [bong][2026-12-09] 하위 클래스 확장점 3개 — OKF 번들 색인(arag_okf)이 개념 경로 id · 제목 · 추가 필드를 넣는다
+    # => 기본 동작은 예전과 같다 (경로 해시 id · 파일 이름 제목 · 추가 필드 없음)
+    #==============================================================
+
+    #------------------------------------------------------------------
+    # 문서 id 정하기 (기본 = 절대경로 해시 'd_…')
+    # -in : abs_path = '/abs/…/x.doc', rel_path = 'dataset/doc/x.doc'
+    # -out: str = 문서 id
+    #------------------------------------------------------------------
+    def doc_id_for(self, abs_path:str, rel_path:str)->str:
+        return make_doc_id(abs_path)
+
+    #------------------------------------------------------------------
+    # 문서 제목 정하기 (기본 = 파일 이름에서 확장자 뺀 것) — 청크 머리 줄 '[제목 > 절]' 에 들어감
+    # -out: str
+    #------------------------------------------------------------------
+    def title_for(self, abs_path:str, rel_path:str)->str:
+        return nfc(os.path.splitext(os.path.basename(abs_path))[0])
+
+    #------------------------------------------------------------------
+    # documents 행에 더할 필드 (기본 = 없음) — 같은 키는 덮어쓴다 (예: path 를 원본 경로로)
+    # -out: dict
+    #------------------------------------------------------------------
+    def document_extra(self, abs_path:str, rel_path:str)->dict:
+        return {}
+    #==============================================================
 
     #------------------------------------------------------------------
     # 폴더 스캔 => 확장자가 맞는 파일 (숨김 · 오피스 임시 파일 제외), 경로 순서
@@ -235,7 +263,7 @@ class Indexer:
     #------------------------------------------------------------------
     async def _index_document(self, abs_path:str, rel_path:str, doc_id:str, content_hash:str)->IndexDocResult:
         now = datetime.now(timezone.utc)
-        doc_title = nfc(os.path.splitext(os.path.basename(abs_path))[0])     # 파일 이름에서 확장자 뺀 것
+        doc_title = self.title_for(abs_path=abs_path, rel_path=rel_path)     # [bong][2026-12-09] 기본은 파일 이름에서 확장자 뺀 것
         timings:dict = {}
 
         # 1) 파싱 + 청킹 — CPU 를 많이 쓰므로 별도 스레드에서 (이벤트 루프를 막지 않게)
@@ -303,6 +331,7 @@ class Indexer:
             "indexed_at": now,
             "updated_at": now,
         }
+        document.update(self.document_extra(abs_path=abs_path, rel_path=rel_path))   # [bong][2026-12-09] 하위 클래스 추가 필드
 
         # 5) 트랜잭션으로 교체
         write_start = time.perf_counter()

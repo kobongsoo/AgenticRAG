@@ -4,6 +4,7 @@
 #          .venv/bin/python -m arag_app index                 # 증분 색인 (config.toml [index].roots)
 #          .venv/bin/python -m arag_app index --force         # 모두 다시 (임베딩은 캐시로)
 #          .venv/bin/python -m arag_app index --root dataset/doc --no-prune
+#          .venv/bin/python -m arag_app --db agentic_rag_okf index-okf --mode okf     # [bong][2026-12-09] OKF 번들 색인
 #          .venv/bin/python -m arag_app status                # 문서 · 청크 수, 실패 문서
 #          .venv/bin/python -m arag_app obs replay-spool      # MongoDB 장애 때 쌓인 logs/obs-*.jsonl 넣기
 #          [bong][2026-12-01] 2단계
@@ -41,6 +42,7 @@ from arag_parse import DocParserWrapper, Indexer, IndexerConfig
 
 from .config import DEFAULT_CONFIG_NAME, load_config
 from .evaluate import make_packets, report, run_eval, run_search_compare, score_ac   # [bong][2026-12-01] 2단계 평가
+from .evaluate import run_eval_nav     # [bong][2026-12-09] OKF 목차 · 링크 탐색 평가 (okf_nav)
 from .evaluate import SET_NAMES     # [bong][2026-12-01] 평가셋 이름 (온톨로지 평가셋 onto 추가)
 from .kgbuild import run_build, run_export, run_show, run_status as run_onto_status   # [bong][2026-12-02] 온톨로지 구축
 from .pipeline import Pipeline
@@ -75,15 +77,18 @@ def make_recorder(config:dict, enabled:bool):
 # -in : config = 설정 dict, args = 명령줄 인자
 # -out: exit_code:int = 0=성공, 1=실패 문서 있음
 #----------------------------------------------------------------------
-async def run_index(config:dict, args)->int:
+async def run_index(config:dict, args, roots_override:list|None=None, make_indexer=None)->int:
+    # [bong][2026-12-09] roots_override · make_indexer : OKF 색인(index-okf)이 폴더 목록과 색인기만 바꿔 같은 조립을 쓴다
     print('=' * 80)
     start_time = time.time()
 
     # 1) 설정에서 색인 대상 · 옵션
     index_config = config["index"]
     roots = index_config["roots"]
-    if args.root:
+    if getattr(args, "root", None):
         roots = args.root                       # 명령줄로 준 폴더만
+    if roots_override is not None:
+        roots = roots_override                  # [bong][2026-12-09] OKF 펼친 폴더 + 함께 넣을 폴더
     indexer_config = IndexerConfig(
         project_root=config["_root"],
         roots=roots,
@@ -119,7 +124,11 @@ async def run_index(config:dict, args)->int:
     try:
         # 3) 컬렉션 · 인덱스 준비 → 색인
         await store.ensure_schema(embed_dim=embedder.dim, wait=False)
-        indexer = Indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder)
+        if make_indexer is None:
+            indexer = Indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder)
+        else:
+            # [bong][2026-12-09] OKF 색인기 (arag_okf.OkfIndexer) — 문서 id · 제목 · 추가 필드만 다름
+            indexer = make_indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder)
         summary = await indexer.run()
 
         # 4) 검색 인덱스가 새 청크를 따라올 때까지 (mongot 는 비동기로 따라온다)
@@ -151,6 +160,52 @@ async def run_index(config:dict, args)->int:
     if summary["failed"] > 0:
         return 1
     return 0
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-09] index-okf 명령 => OKF 번들을 펼쳐서 색인 (OKF 설계서 5장)
+# - okf    : 번들 개념(조항 · 지원 제도 · 용어 …) + [okf].extra_roots (방해 문서)
+# - hybrid : 원본 파일 청크([index].roots) + 번들의 LLM 개념(Benefit · Term · Procedure · Role)만
+# -in : config = 설정 dict, args = 명령줄 인자 (mode · force · no_prune · no_obs)
+# -out: exit_code:int
+#----------------------------------------------------------------------
+async def run_index_okf(config:dict, args)->int:
+    from arag_okf.export import DEFAULT_TYPES, LLM_TYPES, export_bundle
+    from arag_okf.indexer import OkfIndexer
+
+    okf_config = config.get("okf", {})
+    mode = args.mode or okf_config.get("mode", "okf")
+    assert mode in ("okf", "hybrid"), f'mode is wrong:{mode}'
+    project_root = config["_root"]
+    stage_root_rel = okf_config.get("stage_root", "dataset/_okf_stage")
+    stage_root = os.path.join(project_root, stage_root_rel)
+
+    # 1) 번들 펼치기
+    options = dict(okf_config)
+    options["types"] = LLM_TYPES if mode == "hybrid" else okf_config.get("types", DEFAULT_TYPES)
+    staged:dict = {}
+    bundle_names:list = []
+    for bundle_path in okf_config.get("bundles", []):
+        bundle_root = os.path.normpath(os.path.join(project_root, bundle_path))
+        bundle_name = os.path.basename(bundle_root)
+        bundle_staged = export_bundle(bundle_root=bundle_root, bundle_name=bundle_name, stage_root=stage_root,
+                                      options=options)
+        staged.update(bundle_staged)
+        bundle_names.append(bundle_name)
+        print(f'*번들:{bundle_name} → 개념 {len(bundle_staged)}개 펼침 ({stage_root_rel}/{bundle_name}, 모드 {mode})')
+
+    # 2) 색인 폴더 = 펼친 폴더 + (okf: extra_roots | hybrid: [index].roots)
+    roots = [f'{stage_root_rel}/{name}' for name in bundle_names]
+    if mode == "hybrid":
+        roots += list(config["index"]["roots"])
+    else:
+        roots += list(okf_config.get("extra_roots", []))
+
+    def make_indexer(parser, embedder, store, config, recorder):
+        return OkfIndexer(parser=parser, embedder=embedder, store=store, config=config, staged=staged,
+                          bundle_names=bundle_names, recorder=recorder)
+
+    return await run_index(config=config, args=args, roots_override=roots, make_indexer=make_indexer)
 
 
 #----------------------------------------------------------------------
@@ -427,6 +482,11 @@ async def run_eval_command(config:dict, args)->int:
     elif args.action == "score":
         result = await score_ac(config=config, name=args.name)
         print(json.dumps(result["summary"], ensure_ascii=False, indent=2))
+    #-------------------------------------------------------------------
+    elif args.action == "nav":                    # [bong][2026-12-09] 검색 없이 OKF 번들 탐색으로 답하기
+        await run_eval_nav(config=config, set_name=args.set, name=args.name, limit=args.limit)
+        summary = report(config=config, name=args.name)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -469,6 +529,13 @@ def build_arg_parser()->argparse.ArgumentParser:
     index_parser.add_argument("--no-prune", action="store_true", help="사라진 문서를 지우지 않음")
     index_parser.add_argument("--no-obs", action="store_true", help="실행 기록을 남기지 않음")
 
+    # [bong][2026-12-09] index-okf — OKF 번들 색인 (OKF 설계서 5장)
+    okf_parser = commands.add_parser("index-okf", help="OKF 번들 색인 (okf | hybrid)")
+    okf_parser.add_argument("--mode", default=None, choices=["okf", "hybrid"], help="색인 모드 (없으면 [okf].mode)")
+    okf_parser.add_argument("--force", action="store_true", help="지문이 같아도 모두 다시 (임베딩은 캐시)")
+    okf_parser.add_argument("--no-prune", action="store_true", help="사라진 문서를 지우지 않음")
+    okf_parser.add_argument("--no-obs", action="store_true", help="실행 기록을 남기지 않음")
+
     # status
     commands.add_parser("status", help="색인 현황")
 
@@ -486,7 +553,7 @@ def build_arg_parser()->argparse.ArgumentParser:
 
     # [bong][2026-12-01] eval
     eval_parser = commands.add_parser("eval", help="평가")
-    eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score"])
+    eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score", "nav"])   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색
     eval_parser.add_argument("--set", default="v2", choices=SET_NAMES,
                              help="평가셋 ([bong][2026-12-01] onto = 온톨로지 평가셋, doc2 를 색인한 --db 에서)")
     eval_parser.add_argument("--name", required=True, help="결과 이름 (eval/runs/<이름>.jsonl)")
@@ -531,6 +598,9 @@ def main():
     #-------------------------------------------------------------------
     if args.command == "index":
         exit_code = asyncio.run(run_index(config=config, args=args))
+    #-------------------------------------------------------------------
+    elif args.command == "index-okf":                     # [bong][2026-12-09] OKF 번들 색인
+        exit_code = asyncio.run(run_index_okf(config=config, args=args))
     #-------------------------------------------------------------------
     elif args.command == "status":
         exit_code = run_status(config=config)

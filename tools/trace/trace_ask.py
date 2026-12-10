@@ -4,6 +4,8 @@
 # - 실행 : cd AgenticRAG
 #          .venv/bin/python tools/trace/trace_ask.py "1박2일 출장시 숙박비는?" auto logs/trace/trace_auto.json
 #          (mode = simple | complex | auto)
+#          [bong][2026-12-10] 넷째 인자로 색인 DB 를 바꿀 수 있음 (OKF 색인 비교용)
+#          .venv/bin/python tools/trace/trace_ask.py "1박2일 출장시 숙박비는?" simple logs/trace/trace_okf.json agentic_rag_okf
 # - 필요 : config.toml 의 서버가 모두 떠 있어야 함 (A30 임베딩 · 리랭커 · jev_server · 4B, Mac 27B, MongoDB)
 # - 주의 : 실행 기록(obs)은 남기지 않는다 (NOOP recorder). 결과 파일에 문서 원문이 들어가므로 logs/ (git 제외) 에 둔다.
 #----------------------------------------------------------------------
@@ -77,15 +79,18 @@ def wrap(owner, method_name:str, label:str):
 
 #------------------------------------------------------------------
 # 실행
-# -in : sys.argv = [질문, mode, 결과 파일]
+# -in : sys.argv = [질문, mode, 결과 파일, (색인 DB)]
+# [bong][2026-12-10] 색인 DB 인자 추가 — 없으면 config.toml [mongo].db
 #------------------------------------------------------------------
 async def main():
-    assert len(sys.argv) == 4, f'usage: trace_ask.py "질문" auto|simple|complex out.json'
+    assert len(sys.argv) in (4, 5), f'usage: trace_ask.py "질문" auto|simple|complex out.json [db]'
     question = sys.argv[1]
     mode = sys.argv[2]
     out_path = sys.argv[3]
 
     config = load_config(os.path.join(AGENTIC_ROOT, "config.toml"))
+    if len(sys.argv) == 5:
+        config["mongo"]["db"] = sys.argv[4]          # [bong][2026-12-10] CLI --db 와 같은 방식 (예: agentic_rag_okf)
     pipeline = Pipeline.from_config(config)
 
     # 1) 블록 run 감싸기
@@ -116,7 +121,8 @@ async def main():
     out_dir = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(out_dir, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump({"question": question, "mode": mode, "result": to_plain(result), "trace": TRACE}, f,
+        json.dump({"question": question, "mode": mode, "db": config["mongo"]["db"],   # [bong][2026-12-10] 어느 색인인지
+                   "result": to_plain(result), "trace": TRACE}, f,
                   ensure_ascii=False, indent=1)
 
     # 5) 호출 순서 요약 출력

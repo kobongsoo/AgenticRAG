@@ -36,7 +36,7 @@ from arag_core.textutil import normalize_for_match
 
 from .pipeline import Pipeline, make_query_text
 
-__all__ = ["run_eval", "report", "run_search_compare", "make_packets", "score_ac", "SEARCH_VARIANTS"]
+__all__ = ["run_eval", "run_eval_nav", "report", "run_search_compare", "make_packets", "score_ac", "SEARCH_VARIANTS"]
 
 #----------------------------------------------------------------------
 # 전역 변수들 선언
@@ -473,6 +473,128 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
         "refusal_retry": result.get("refusal_retry"),          # [bong][2026-12-01] 4회차
         "graph": result.get("graph"),                          # [bong][2026-12-02] 온톨로지 2단계 — 그래프 사실 수 · 신호 · 기준일 (켰을 때만)
         "evidence_sources": [evidence.get("source", "search") for evidence in result["evidence"]],   # [bong][2026-12-02] search | graph
+    })
+    return row
+
+
+#======================================================================
+# [bong][2026-12-09] nav — OKF 번들 목차 · 링크 탐색으로 답하기 (OKF/plan/OKF_nav_설계서_20261209.md)
+# => 검색 파이프라인 대신 arag_okf.OkfNavigator 를 부르고, 결과 줄은 run 과 같은 필드로 쓴다
+#    (그래서 packets · score · report 를 그대로 쓴다)
+#======================================================================
+
+#----------------------------------------------------------------------
+# 탐색기 만들기 => [okf] 첫 번들 · [okf.nav] 설정 · [llm] qwen4 · [generate] 답 프롬프트
+# -in : config
+# -out: (navigator, llm)
+#----------------------------------------------------------------------
+def make_navigator(config:dict):
+    from arag_adapters import OpenAICompatLLM
+    from arag_generate import fill_refusal_text
+    from arag_okf.navigate import NavConfig, OkfNavigator
+
+    okf_config = config.get("okf", {})
+    nav_section = dict(okf_config.get("nav", {}))
+    assert len(okf_config.get("bundles", [])) > 0, f'[okf].bundles is empty'
+    bundle_root = os.path.normpath(os.path.join(config["_root"], okf_config["bundles"][0]))
+
+    nav_config = NavConfig(
+        max_rounds=nav_section.get("max_rounds", 3),
+        max_open_per_round=nav_section.get("max_open_per_round", 5),
+        max_files=nav_section.get("max_files", 12),
+        file_chars=nav_section.get("file_chars", 4000),
+        round_chars=nav_section.get("round_chars", 16000),
+        history_turns=config["generate"].get("history_turns", 2),          # 기준 답 쓰기와 같게
+        answer_max_tokens=config["generate"].get("max_tokens", 600),
+        src_prefixes=list(okf_config.get("src_prefixes", [])),
+        include_deprecated=okf_config.get("include_deprecated", True))
+
+    llm_config = config["llm"]
+    llm = OpenAICompatLLM(url=llm_config["url"], model=llm_config["model"], concurrency=llm_config["concurrency"],
+                          temperature=llm_config["temperature"], supports_json_schema=llm_config["json_schema"],
+                          timeout_sec=llm_config["timeout_sec"], name="qwen_large")
+    system_prompt = fill_refusal_text(config["generate"].get("system_prompt", ""))   # 기준과 같은 q2 답 프롬프트
+    navigator = OkfNavigator(bundle_root=bundle_root, bundle_name=os.path.basename(bundle_root), llm=llm,
+                             answer_system_prompt=system_prompt, nav_config=nav_config)
+    return navigator, llm
+
+
+#----------------------------------------------------------------------
+# 탐색 평가 실행 (이어서 하기 — 이미 성공한 id 는 건너뜀)
+# -in : config, set_name = 'v2', name = 'okfnav_v2'
+# -option : limit = 문항 수 제한 (0=전부)
+# -out: path:str = 결과 파일
+#----------------------------------------------------------------------
+async def run_eval_nav(config:dict, set_name:str, name:str, limit:int=0)->str:
+    runs_dir = config["eval"]["runs_dir"]
+    os.makedirs(runs_dir, exist_ok=True)
+    out_path = os.path.join(runs_dir, f'{name}.jsonl')
+
+    # 1) 이미 한 문항 (오류 줄은 다시)
+    done_rows = [row for row in read_jsonl(out_path) if "error" not in row]
+    done_ids = {row["id"] for row in done_rows}
+    with open(out_path, "w", encoding="utf-8") as f:
+        for row in done_rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    items = load_items(config=config, set_name=set_name)
+    if limit > 0:
+        items = items[:limit]
+    navigator, llm = make_navigator(config)
+    print(f'*탐색 평가:{set_name} {len(items)}문항 (이미 {len(done_ids)}) → {out_path}')
+    print(f'*번들:{navigator.bundle_name} 보이는 개념 {len(navigator.visible)}개 · 목차 {len(navigator.catalog_text)}자')
+
+    start_time = time.time()
+    try:
+        for position, item in enumerate(items):
+            if item["id"] in done_ids:
+                continue
+            row = await evaluate_item_nav(navigator=navigator, item=item, set_name=set_name, config=config)
+            with open(out_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            total_ms = row.get("timings_ms", {}).get("total", 0)
+            elapsed_min = (time.time() - start_time) / 60
+            opened_count = len(row.get("nav", {}).get("opened", []))
+            print(f'\t[{position + 1}/{len(items)}] {item["id"]} {item.get("type", "")} '
+                  f'doc@10={row.get("doc_hit")} 근거={row.get("evidence_final")} 거절={row.get("refused")} '
+                  f'연파일={opened_count} 호출={row.get("counts", {}).get("qwen_large")} '
+                  f'{total_ms / 1000:.1f}초 (경과 {elapsed_min:.1f}분){" 오류:" + row["error"] if "error" in row else ""}',
+                  flush=True)
+    finally:
+        await llm.aclose()
+    return out_path
+
+
+#----------------------------------------------------------------------
+# 탐색으로 문항 하나 평가 => run 과 같은 필드 + nav
+# -out: row:dict
+#----------------------------------------------------------------------
+async def evaluate_item_nav(navigator, item:dict, set_name:str, config:dict)->dict:
+    row = {"id": item["id"], "set": set_name, "type": item.get("type", ""), "answerable": item.get("answerable", True)}
+    try:
+        result = await navigator.ask(question=item["question"], history=item.get("history") or [])
+    except Exception as e:
+        row["error"] = f'{type(e).__name__}: {e}'[:500]
+        return row
+
+    # 연 파일 = 검색 결과 자리 (연 순서), 문서 경로는 개념의 원본 경로
+    path_by_doc_id = {evidence["concept_id"]: evidence["path"] for evidence in result["evidence"]}
+    hits = [{"doc_id": evidence["concept_id"], "text": evidence["text"]} for evidence in result["evidence"]]
+    row.update(score_hits(item=item, hits=hits, path_by_doc_id=path_by_doc_id, config=config))
+
+    evidence_texts = [evidence["text"] for evidence in result["evidence"]]
+    row["evidence_final"] = evidence_ratio(item, evidence_texts)
+    row["evidence_docs"] = [evidence["path"] for evidence in result["evidence"]]
+    row["doc_recall_final"] = doc_recall(item=item, paths=row["evidence_docs"], config=config)
+    row.update({
+        "run_id": "", "query": item["question"], "answer": result["answer"], "refused": result["refused"],
+        "citations": sorted(set(re.findall(r"E\d+", result["answer"]))),
+        "hit_ids": [evidence["concept_id"] for evidence in result["evidence"]],
+        "evidence_ids": [[evidence["concept_id"]] for evidence in result["evidence"]],
+        "timings_ms": result["timings_ms"], "stage_timings_ms": {}, "counts": result["counts"], "degraded": [],
+        "mode": "nav", "rounds": result["nav"]["rounds"], "route": "nav", "nav": result["nav"],
+        "evidence_sources": ["nav"] * len(result["evidence"]),
     })
     return row
 

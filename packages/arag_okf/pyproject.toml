@@ -1,0 +1,19 @@
+#----------------------------------------------------------------------
+# arag_okf — OKF 번들 색인 블록 (OKF/plan/OKF_AgenticRAG_설계서_20261209.md 5장)
+# - 설치 : uv pip install -e packages/arag_okf   (먼저 ../OKF 를 -e 로 설치 — okf 읽기 패키지)
+# - 의존 : arag_core · arag_parse (증분 색인기를 이어받음) · okf-tools (번들 읽기)
+#   => 설계서 5.1 은 "arag_core 에만 의존" 이었지만, 색인기를 다시 짜지 않고 이어받으려고 arag_parse 에도 의존한다
+#----------------------------------------------------------------------
+[project]
+name = "arag_okf"
+version = "0.1.0"
+description = "AgenticRAG OKF 번들 색인"
+requires-python = ">=3.11"
+dependencies = ["arag_core", "arag_parse", "okf-tools"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arag_okf"]
