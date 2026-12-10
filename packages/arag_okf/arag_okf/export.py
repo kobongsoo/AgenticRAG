@@ -21,8 +21,8 @@
 import os
 import re
 
-from okf.io import concept_id_from_path, nfc, write_text
-from okf.model import TRUST_ORDER, load_bundle
+# [bong][2026-12-10] Python OKF 패키지(okf.io · okf.model) → OKF-WikiBuilder DLL 로 읽는 arag_okf.model
+from .model import TRUST_ORDER, concept_id_from_path, load_bundle, nfc, write_text
 
 #----------------------------------------------------------------------
 # 전역 상수

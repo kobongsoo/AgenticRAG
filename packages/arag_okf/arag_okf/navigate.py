@@ -22,10 +22,9 @@ import time
 from dataclasses import dataclass, field
 
 from arag_core.textutil import is_refusal_text
-from okf.io import concept_id_from_path, nfc, read_text, resolve_bundle_path
-from okf.model import MARKDOWN_LINK_PATTERN, link_target_of, load_bundle
-from okf_gen.concepts import parse_json_content          # JSON 꺼내기 + 따옴표 복구 (OKF 생성기와 같은 것)
-
+# [bong][2026-12-10] Python OKF 패키지(okf · okf_gen) → OKF-WikiBuilder DLL 로 읽는 arag_okf.model
+#   => 번들 읽기 · 링크 경로 풀기는 DLL(okfb_read_bundle)이 하고, JSON 꺼내기는 model.parse_json_content
+from .model import MARKDOWN_LINK_PATTERN, concept_id_from_path, link_target_of, load_bundle, nfc, parse_json_content, read_text
 from .export import FOOTNOTE_DEFINITION_LINE, FOOTNOTE_REFERENCE, LINK_PLAIN, concept_in_scope, source_path_of, status_in_scope
 
 __all__ = ["NavConfig", "OkfNavigator", "NAV_SYSTEM_PROMPT"]
@@ -189,9 +188,18 @@ class OkfNavigator:
         return "\n\n".join(parts)
 
     #------------------------------------------------------------------
-    # 본문 링크 바꾸기 => 보이는 개념이면 [글](개념 id), 아니면 글만 남김
-    # -in : concept = 본문을 가진 개념, keep_links = False 면 늘 글만 (답 근거용)
-    # -out: str
+    # 본문 링크 바꾸기
+    #=> 탐색 LLM 이 링크를 따라 열 수 있게, 보이는 개념을 가리키는 링크는 [글](개념 id) 로 바꾸고
+    #    나머지(안 보이는 개념 · 원본 파일 · 외부 링크)는 글만 남긴다.
+    #    1) 각주 표시 · 정의 줄 지우기
+    #    2) 링크마다 대상 → 번들 안 경로 ([bong][2026-12-10] DLL 이 미리 푼 표 concept.resolve_link 로)
+    #    3) 보이는 개념이면 id 링크, 아니면 글만
+    #
+    # -in: concept    = 본문을 가진 Concept
+    # -in: keep_links = False 면 늘 글만 남김 (답 근거용, 기본 True)
+    #
+    # -out: text = 바꾼 본문
+    # -out: error = 예외 없음
     #------------------------------------------------------------------
     def rewrite_links(self, concept, keep_links:bool=True)->str:
         text = FOOTNOTE_DEFINITION_LINE.sub("", concept.body)
@@ -210,8 +218,8 @@ class OkfNavigator:
                 pieces.append(label)
                 continue
 
-            # 대상 → 개념 id (이 파일 폴더 기준 해석)
-            resolved = resolve_bundle_path(link_target_of(match), concept.rel_path)
+            # 대상 → 개념 id (이 파일 폴더 기준 해석 — DLL 이 읽을 때 풀어 둔 값)
+            resolved = concept.resolve_link(link_target_of(match))
             target_id = concept_id_from_path(resolved) if resolved else ""
             is_navigable = target_id in self.visible and self.visible[target_id].type != "Reference"   # 원본 파일 정보는 열 필요 없음
             if is_navigable:

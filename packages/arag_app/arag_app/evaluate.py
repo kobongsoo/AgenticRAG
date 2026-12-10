@@ -492,7 +492,9 @@ def make_navigator(config:dict):
     from arag_adapters import OpenAICompatLLM
     from arag_generate import fill_refusal_text
     from arag_okf.navigate import NavConfig, OkfNavigator
+    from arag_okf.okfdll import configure_from_config
 
+    configure_from_config(config)          # [bong][2026-12-10] 번들은 OKF-WikiBuilder DLL 로 읽음 ([okf.dll])
     okf_config = config.get("okf", {})
     nav_section = dict(okf_config.get("nav", {}))
     assert len(okf_config.get("bundles", [])) > 0, f'[okf].bundles is empty'

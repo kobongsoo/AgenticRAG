@@ -1,6 +1,6 @@
 # AgenticRAG 설계서 — Analyze → Summarize → Aggregate → Reason → Generate (Adaptive Agentic RAG)
 
-- 작성일: 2026-11-30 (2026-12-10 3장에 OKF · 온톨로지 선택 구성요소 추가)
+- 작성일: 2026-11-30 (2026-12-10 3장에 OKF · 온톨로지 선택 구성요소 추가, 같은 날 OKF 번들 만들기 · 읽기를 OKF-WikiBuilder DLL 로 교체 — 3.3)
 - 참조 구조: "A Step-by-Step Guide for Developing Your Personal Agentic System" (Medium, Data Science Collective)의 워크플로 변경
   `Retrieve → Generate` ⇒ `Retrieve → Analyze → Summarize → Aggregate → Reason → Generate`
   (해설: `/Volumes/데이터/워크플로 단계 설명.html` — ChatGPT 공유 대화 사본)
@@ -67,7 +67,7 @@
 ## 3. 전체 구조
 
 > [bong][2026-12-10] 처음 판(11-30) 뒤에 **온톨로지 그래프**(12-02)와 **OKF 번들**(12-09)이 붙었다. 둘 다 **선택 구성요소**이고 기본 설정에서는 쓰지 않는다 — 기본 흐름(아래 실선)은 처음 판과 같다.
-> 흐름도에서 **글이 붙은 점선**과 그 끝의 상자(OKF 번들 · kg · GraphExpand · okf_nav)가 선택 구성요소다. 무엇을 켜면 어디가 바뀌는지는 3.2 에 있다. 실제 질문 하나가 OKF 로 지나가는 흐름은 `report/질문흐름도_예시_20261201.md` 에 나중에 덧붙인다(기록 도구 `tools/trace/trace_nav.py` 는 준비됨).
+> 흐름도에서 **글이 붙은 점선**과 그 끝의 상자(OKF 번들 · kg · GraphExpand · okf_nav)가 선택 구성요소다. 무엇을 켜면 어디가 바뀌는지는 3.2 에 있다. OKF 번들은 Rust DLL(`OKF-WikiBuilder`) 하나로 **만들고(okfb_build) 읽는다(okfb_read_bundle)** — 3.3. 질문 하나가 OKF 로 지나가는 흐름은 `report/질문흐름도_예시_20261201.md` 6장(코드 기준 흐름, 실측 값은 LLM 연결 뒤 `tools/trace/trace_nav.py` 로 채움).
 
 ```mermaid
 flowchart TD
@@ -79,8 +79,9 @@ flowchart TD
         E --> M[(MongoDB<br>documents · sections · chunks<br>Vector Search + Search 인덱스)]
         P --> DS[문서 요약 카드<br>제목·헤딩·절 목록]
         DS --> M
-        F -.->|"OKF 빌더 (okfb / libokf_builder)<br>파싱 → LLM 계획 · 요약 → 인용 검사"| OB[(OKF 번들<br>규정 · 조항 · 지원 제도 · 용어 …<br>.md + 링크)]
-        OB -.->|"index-okf<br>개념을 .md 로 펼쳐 같은 색인기로"| P
+        F -.->|"build-okf (OKF-WikiBuilder DLL okfb_build)<br>sdp 파싱 → LLM 계획 · 요약 → 인용 검사<br>(LLM 없으면 규칙 — 원문 구조만)"| OB[(OKF 번들<br>규정 · 조항 · 지원 제도 · 용어 …<br>.md + 링크)]
+        OB -.->|"index-okf<br>DLL okfb_read_bundle 로 읽기"| ST[펼친 개념 .md<br>dataset/_okf_stage<br>doc_id = k_번들:개념 id]
+        ST -.->|"같은 증분 색인기 (OkfIndexer)"| P
         F -.->|"onto build<br>LLM 추출 → 엔티티 · 관계"| KG[(MongoDB<br>kg_entities · kg_relations)]
     end
 
@@ -109,7 +110,7 @@ flowchart TD
     end
     M -.-> R
     KG -.-> GX
-    OB -.-> NV
+    OB -.->|"DLL okfb_read_bundle"| NV
 ```
 
 ### 3.1 배치
@@ -123,7 +124,7 @@ flowchart TD
 | Qwen3.8-27B-MTP-4bit | Mac (MLX 서버, OpenAI 호환) | 4.5 — Reason · Generate · 질의 재작성 |
 | Qwen3.5-4B W4A16 (4비트) | A30 서버 vLLM 도커 (`decide-vllm:0.32b`) | 4.6 — Summarize · Aggregate (2026-11-30 검토 반영) |
 | MongoDB 8.x + mongot | Mac 개발 / Linux 운영 | 4.3 |
-| [bong][2026-12-10] OKF 빌더 (`okfb` CLI · `libokf_builder` DLL, Rust) | 색인 전 (오프라인, Mac · Linux · Windows) | 별도 저장소 `OKF-WikiBuilder`. 계획 · 요약 LLM 은 Mac qwen4(8085) |
+| [bong][2026-12-10] OKF 빌더 · 읽기 (`okf_builder` DLL, Rust — `libokf_builder.dylib` · `.so` · `okf_builder.dll`) | AgenticRAG 프로세스 안 (ctypes, Mac · Linux · Windows) | 별도 저장소 `OKF-WikiBuilder` 0.1.1+. `build-okf` · `index-okf` · `eval nav` 가 부름 (3.3). 계획 · 요약 LLM 은 Mac qwen4(8085), 없으면 규칙 |
 | [bong][2026-12-10] 온톨로지 추출 (`onto build`) | 색인 워커 (오프라인) | 27B 또는 4B 로 엔티티 · 관계 추출 → MongoDB `kg_*` |
 
 ### 3.2 선택 구성요소 — OKF 번들 · 온톨로지 그래프 [bong][2026-12-10]
@@ -132,7 +133,7 @@ flowchart TD
 
 | 구성요소 | 붙는 자리 | 켜는 법 | 상태 (2026-12-10) | v2 AC (기준 q4p2 0.833) | 자세한 문서 |
 |---|---|---|---|---|---|
-| **OKF 색인 — okf** | 색인. 원본 파일 대신 번들 개념(조항 · 지원 제도 · 용어 …)을 청크로 | `index-okf --mode okf` 로 따로 만든 DB 를 씀 | 평가 끝, 운영 미적용 | **0.848** (2차) | `OKF/report/OKF_1차평가_보고서_20261209.md` |
+| **OKF 색인 — okf** | 색인. 원본 파일 대신 번들 개념(조항 · 지원 제도 · 용어 …)을 청크로 | `build-okf` → `index-okf --mode okf` 로 따로 만든 DB 를 씀 (`index-okf --build` 로 한 번에) | 평가 끝, 운영 미적용 | **0.848** (2차) | `OKF/report/OKF_1차평가_보고서_20261209.md` |
 | OKF 색인 — okf_hy | 색인. 원본 파일 청크 + LLM 정리 개념 | `index-okf --mode hybrid` | 평가 끝 | 0.825 | 같음 |
 | **OKF 탐색 — okf_nav** | 질의. 검색 대신 목차 · 링크를 따라 파일을 엶 (Retrieve ~ Reason 을 건너뜀) | `eval nav` (아직 `ask` · API 없음) | 평가 전용 | 0.714 (옛 번들), Rust 번들 측정 중 | `OKF/plan/OKF_nav_설계서_20261209.md` |
 | OKF 질의 기능 | 질의. 링크 확장 · 신뢰 가산 | `[okf] enabled` | **구현 안 됨** (자리만) | — | — |
@@ -141,7 +142,88 @@ flowchart TD
 - **OKF 번들은 두 가지로 쓴다.**
   - **색인(okf)**: 번들을 평범한 .md 로 펼쳐(`dataset/_okf_stage`) 기존 색인기에 넣는다. 질의 쪽 코드는 전혀 바뀌지 않는다. 청크가 "파일 중간 조각" 대신 "제목 붙은 조항 하나" 가 되어 검색이 깨끗해진다.
   - **탐색(okf_nav)**: 벡터 · BM25 · 리랭커 · Jev 를 쓰지 않는다. qwen4 가 목차(규정 · 지원 제도 · 절차 · 용어 …)를 보고 파일을 고르고, 연 파일의 링크를 따라 조항까지 연 뒤 같은 q2 프롬프트로 답한다. 검증(Verify) · 거절 재시도는 없다.
-- **번들을 만드는 도구**: 처음에는 Python 생성기(`OKF/okf_gen`), 지금은 Rust 빌더(`OKF-WikiBuilder`, 12-10). 탐색기는 `x-arag-*` 확장 키를 읽으므로 Rust 빌더로 만들 때 `host.extension_prefix = "x-arag-"` 로 둔다.
+- **번들을 만드는 · 읽는 도구**: 처음에는 Python 패키지(`OKF/okf_gen` 로 만들고 `okf.model` 로 읽음), **12-10 부터 Rust DLL 하나(`OKF-WikiBuilder`)** 가 둘 다 한다. AgenticRAG 는 더 이상 `../OKF` 를 설치하지 않는다 (3.3).
+  탐색기 · 색인기는 `x-arag-*` 확장 키를 읽으므로 `build-okf` 는 `host.extension_prefix = "x-arag-"` 를 기본으로 넣는다. 예전 Python 번들(`../OKF/bundles/company`)도 같은 OKF 0.3 이라 DLL 로 그대로 읽힌다.
+
+### 3.3 OKF 연동 — OKF-WikiBuilder DLL [bong][2026-12-10]
+
+OKF 번들을 **만들기(okfb_build)** 와 **읽기(okfb_read_bundle)** 를 모두 Rust DLL `okf_builder` 에 맡긴다. AgenticRAG 쪽은 ctypes 바인딩(`OKF-WikiBuilder/bindings/python/okf_builder`)을 부르는 얇은 층(`arag_okf/okfdll.py`)과, DLL 이 준 JSON 을 담는 객체(`arag_okf/model.py`)만 갖는다.
+
+```mermaid
+flowchart LR
+    subgraph AR["AgenticRAG (Python)"]
+        C1["build-okf<br>(arag_app/cli.py run_build_okf)"]
+        C2["index-okf<br>(run_index_okf)"]
+        C3["eval nav · trace_nav.py<br>(evaluate.make_navigator)"]
+        OD["arag_okf/okfdll.py<br>configure_from_config · build_bundle · read_bundle"]
+        MD["arag_okf/model.py<br>Bundle · Concept<br>(status · trust_tier · resolve_link)"]
+        EX["arag_okf/export.py<br>export_bundle → dataset/_okf_stage"]
+        NV["arag_okf/navigate.py<br>OkfNavigator (목차 · 링크 · 쪽)"]
+        IX["arag_okf/indexer.py<br>OkfIndexer → MongoDB"]
+    end
+    subgraph DLL["OKF-WikiBuilder DLL (Rust, C ABI 1)"]
+        B["okfb_build<br>sdp 파싱 → 구조 계획(LLM|규칙) → 구조 개념<br>→ 판 잇기 → 요약 개념(LLM+인용 검사)<br>→ 쓰기(증분) → OKF 검사"]
+        RB["okfb_read_bundle<br>앞머리(내부 이름) · 본문 · 상태 · 신뢰 등급<br>· 본문 링크 → 번들 안 경로"]
+    end
+    SRC[(원본 문서<br>dataset/회사문서 …)] --> B
+    B --> BUN[(OKF 번들<br>dataset/_okf_bundle/company<br>okf.lock.json · .okf-cache)]
+    BUN --> RB
+    C1 --> OD
+    C2 -->|"--build 면 먼저"| C1
+    C2 --> EX
+    C3 --> NV
+    OD -->|ctypes| B
+    OD -->|ctypes| RB
+    EX --> MD
+    NV --> MD
+    MD --> OD
+    EX --> IX
+    SDP["struct_docparse DLL<br>([parser].lib_path)"] -.-> B
+    LLM["qwen4 (8085)<br>([llm])"] -.->|"없으면 규칙 (--no-llm)"| B
+```
+
+**무엇이 바뀌었나 (Python OKF → DLL)**
+
+| 예전 (Python `okf` · `okf_gen`) | 지금 | 하는 곳 |
+|---|---|---|
+| `okf.model.load_bundle` · `Concept` · `Bundle.concept_at` | `arag_okf.model.load_bundle` → DLL `okfb_read_bundle` | DLL 이 파일 훑기 · 앞머리(YAML) · 판 이름 바꾸기 |
+| `okf.io.resolve_bundle_path` (링크 경로 풀기) | `Concept.resolve_link` — DLL 이 읽을 때 본문 링크마다 푼 표(`links`) | DLL |
+| `Concept.status()` · `trust_tier()` | DLL 결과의 `status` · `trust` (`verified[].by` 가 `human:` · `team:` 이면 human-reviewed, 다른 확인은 machine-confirmed) | DLL |
+| `okf_gen` 번들 생성 (별도 저장소 명령) | `build-okf` → DLL `okfb_build` (증분 · LLM 캐시 · `okf.lock.json`) | DLL |
+| `okf.io.nfc` · `write_text` · `okf_gen.parse_json_content` | `arag_okf.model` 안의 작은 글자 처리 함수 (DLL 을 부를 필요 없음) | Python |
+
+**설정 (`config.toml`)**
+
+```toml
+[okf]
+bundles = ["dataset/_okf_bundle/company"]   # build-okf 가 만들고 index-okf · eval nav 가 읽는 번들
+
+[okf.dll]
+binding_dir = "../OKF-WikiBuilder/bindings/python"   # 빈 값 = 이 기본값
+lib_path = ""                  # 비우면 환경변수 OKFB_LIB → OKF-WikiBuilder/target/release
+
+[okf.build]
+sources = ["dataset/회사문서", "dataset/회사문서_새판"]
+source_root = "dataset"        # x-arag-src.path = '회사문서/…' (src_prefixes · 평가 경로와 맞춤)
+[okf.build.options]            # DLL 열기 옵션 그대로 — sdp.lib 은 [parser].lib_path, llm 은 [llm] 로 채움
+kinds = "company-v1"
+host = {extension_prefix = "x-arag-"}
+llm = {label = "qwen4", required = false}
+```
+
+**실행**
+
+```bash
+cd OKF-WikiBuilder && cargo build --release -p okfb-ffi          # DLL (한 번)
+cd AgenticRAG
+.venv/bin/python -m arag_app build-okf --no-llm                   # LLM 없이 원문 구조만 (규정 · 조항 · 매뉴얼 · 절)
+.venv/bin/python -m arag_app build-okf                            # qwen4 로 구조 계획 + 요약 개념 (지원 제도 · 용어 · 절차 · 역할)
+.venv/bin/python -m arag_app --db agentic_rag_okf index-okf --mode okf [--build]
+.venv/bin/python -m arag_app eval nav --set v2 --name okfnav_v2
+```
+
+- **LLM 이 없을 때**: `--no-llm` 이면 DLL 이 규칙 판정기로 구조만 만든다(요약 개념 없음 → `hybrid` 모드는 색인할 개념이 거의 없음). `llm.required = false` 라 LLM 서버가 안 닿아도 빌드는 규칙으로 물러서서 끝난다.
+- **시험**: `tests/test_okf_dll.py` — OKF-WikiBuilder 의 시험 원본 + 가짜 파싱 캐시로 sdp · LLM 없이 빌드 → 읽기 → 펼치기 → 탐색(가짜 LLM)까지. DLL 이 없으면 건너뜀. `tests/test_okf_nav.py` 도 DLL 로 번들을 읽는다.
 - **온톨로지 그래프**: 규정 문서에서 엔티티(제도 · 대상 · 금액 · 기간 …)와 관계를 뽑아 MongoDB 에 둔다. 질문에서 입구 엔티티를 찾아 사실을 모으고, 그 출처 청크를 근거 번호(E)로 더한다. `gate` 가 켜져 있으면 규정 2개 이상 · 판 비교 · 상충 같은 신호가 있을 때만 붙인다.
 
 ---
@@ -846,6 +928,8 @@ mask_pii = true
 hash_user_id = false
 ```
 
+- [bong][2026-12-10] OKF 번들 설정(`[okf]` · `[okf.nav]` · `[okf.dll]` · `[okf.build]`)은 3.3 에 있다.
+
 ---
 
 ## 10. 폴더·모듈 구조
@@ -1309,6 +1393,8 @@ AgenticRAG/
 │  ├─ arag_adapters/      # 포트 구현: JevHttpDecider · OpenAICompatLLM(MLX · vLLM) · BgeEmbedder · VllmReranker
 │  │                      #           MongoSearchStore · MongoChunkStore · MongoRecorder(15장)
 │  ├─ arag_parse/         # struct_docparse 래퍼 · 색인 (4.1 · 4.2)
+│  ├─ arag_okf/           # [bong][2026-12-10] OKF 번들 — okfdll(DLL 연결) · model(Bundle · Concept) · export(펼치기)
+│  │                      #           · indexer(OkfIndexer) · navigate(okf_nav). 번들 읽기 · 만들기는 OKF-WikiBuilder DLL (3.3)
 │  └─ arag_app/           # 조립기(loop · 경로 선택 · 상한) · API 서버 · CLI · 평가
 └─ ...
 ```

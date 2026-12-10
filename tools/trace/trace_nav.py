@@ -8,6 +8,7 @@
 # - 필요 : qwen4 서버(config.toml [llm], 8085) 만 — 임베딩 · 리랭커 · Jev · MongoDB 를 쓰지 않는다
 # - 주의 : 결과 파일에 문서 원문 · 목차 전문이 들어가므로 logs/ (git 제외) 에 둔다.
 #          Rust 빌더(OKF-WikiBuilder)로 만든 번들은 host.extension_prefix = "x-arag-" 로 만들어야 탐색기가 원본 경로를 읽는다.
+#          [bong][2026-12-10] build-okf 명령은 이 접두어를 기본으로 넣는다. 번들 읽기도 같은 DLL(okfb_read_bundle)로 한다 ([okf.dll])
 #----------------------------------------------------------------------
 import asyncio
 import json

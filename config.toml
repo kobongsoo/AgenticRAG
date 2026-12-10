@@ -59,7 +59,7 @@ default_groups = ["all"]       # 아래 ACL 규칙에 안 걸리는 문서가 �
 [okf]
 enabled = false                # 질의 단계 OKF 기능(링크 확장 · 신뢰 가산) — 아직 없음, false = 지금과 같음
 mode = "okf"                   # okf = 번들 개념만 (+ extra_roots) | hybrid = 원본 파일 청크 + LLM 개념
-bundles = ["../OKF/bundles/company"]            # 번들 폴더 (이 파일 기준 상대경로)
+bundles = ["dataset/_okf_bundle/company"]       # [bong][2026-12-10] 번들 폴더 (이 파일 기준) — build-okf(DLL)가 만드는 곳. 예전 Python 생성기 번들은 "../OKF/bundles/company" (DLL 로도 읽힘)
 stage_root = "dataset/_okf_stage"               # 개념을 평범한 .md 로 펼쳐 두는 곳 (색인기가 이 폴더를 읽음)
 extra_roots = ["dataset/회사문서_방해문서"]      # okf 모드에서 함께 색인할 폴더 (방해 문서 — 평가 조건을 파일 색인과 맞춤)
 src_prefixes = ["회사문서/"]   # 원본이 이 폴더인 개념만 (회사문서_새판 은 평가 색인에 없으므로 뺌) — 비우면 전부
@@ -75,6 +75,29 @@ max_open_per_round = 5         # 한 번에 고를 수 있는 파일(쪽) 수
 max_files = 12                 # 근거로 열 수 있는 파일 수 합계
 file_chars = 4000              # 한 쪽 최대 글자 — 넘는 파일은 쪽으로 나눠 id#p2 로 이어 연다 (매뉴얼 절은 8만 자 넘는 것도 있음)
 round_chars = 16000            # 한 왕복에 보여 줄 글자 합계 (넘는 파일은 다음 왕복으로)
+
+# [bong][2026-12-10] OKF 번들 읽기 · 만들기 = OKF-WikiBuilder DLL (예전 Python OKF 패키지 okf · okf_gen 대신)
+# - 읽기(index-okf · eval nav) : okfb_read_bundle — LLM · 파서 없이
+# - 빈 값 = 기본 : 바인딩은 ../OKF-WikiBuilder/bindings/python, DLL 은 환경변수 OKFB_LIB → 그 저장소 target/release
+#   (macOS libokf_builder.dylib · Linux .so · Windows okf_builder.dll — cargo build --release -p okfb-ffi)
+[okf.dll]
+binding_dir = "../OKF-WikiBuilder/bindings/python"   # okf_builder 파이썬 바인딩 폴더 (이 파일 기준)
+lib_path = ""                  # DLL 경로 (비우면 OKFB_LIB → 저장소 target/release)
+
+# [bong][2026-12-10] build-okf — 원본 문서 → OKF 번들 (okfb_build, 증분 · 캐시 · okf.lock.json)
+# - 실행 : .venv/bin/python -m arag_app build-okf            (LLM 계획 + 요약 개념, [llm] qwen4)
+#          .venv/bin/python -m arag_app build-okf --no-llm   (LLM 없이 규칙으로 원문 구조만)
+#          .venv/bin/python -m arag_app --db agentic_rag_okf index-okf --build   (만들고 바로 색인)
+# - 번들 폴더 = bundle (비우면 [okf].bundles 첫 번들), sdp = [parser].lib_path, LLM = [llm] — options 에 쓰면 그 값이 먼저
+[okf.build]
+bundle = ""                    # 만들 번들 폴더 (비우면 [okf].bundles 첫 번들)
+sources = ["dataset/회사문서", "dataset/회사문서_새판"]   # 원본 문서 폴더들 (한 번들로 합침 — 새판은 src_prefixes 로 거름)
+source_root = "dataset"        # 원본 경로 기준 → x-arag-src.path = '회사문서/…' (src_prefixes · 평가 경로와 맞춤)
+
+[okf.build.options]            # DLL 열기 옵션 그대로 (OKF-WikiBuilder doc/연동설명서.md 7.1)
+kinds = "company-v1"           # 문서 종류 표 (regulations · manuals · benefits … 폴더)
+host = {extension_prefix = "x-arag-"}   # 탐색기 · 색인기가 읽는 확장 키 접두어
+llm = {label = "qwen4", required = false}   # required=false : LLM 이 안 되면 규칙으로 물러섬
 
 [embed]                        # 4.2.2 — A30 vLLM 임베딩 서버 (OpenAI 호환 /v1/embeddings)
 url = "http://10.10.4.10:18002/v1/embeddings"   # 임베딩 API 주소

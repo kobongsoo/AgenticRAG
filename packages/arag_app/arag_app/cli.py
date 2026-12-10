@@ -5,6 +5,7 @@
 #          .venv/bin/python -m arag_app index --force         # 모두 다시 (임베딩은 캐시로)
 #          .venv/bin/python -m arag_app index --root dataset/doc --no-prune
 #          .venv/bin/python -m arag_app --db agentic_rag_okf index-okf --mode okf     # [bong][2026-12-09] OKF 번들 색인
+#          .venv/bin/python -m arag_app build-okf [--no-llm]                          # [bong][2026-12-10] OKF 번들 만들기 (DLL)
 #          .venv/bin/python -m arag_app status                # 문서 · 청크 수, 실패 문서
 #          .venv/bin/python -m arag_app obs replay-spool      # MongoDB 장애 때 쌓인 logs/obs-*.jsonl 넣기
 #          [bong][2026-12-01] 2단계
@@ -169,9 +170,32 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
 # -in : config = 설정 dict, args = 명령줄 인자 (mode · force · no_prune · no_obs)
 # -out: exit_code:int
 #----------------------------------------------------------------------
+#------------------------------------------------------------------
+# OKF 번들 색인 (index-okf)
+#=> OKF 번들의 개념을 평범한 .md 로 펼친 뒤, 기존 증분 색인기로 MongoDB 에 넣는다.
+#    [bong][2026-12-10] 번들 읽기는 OKF-WikiBuilder DLL(okfb_read_bundle)로, --build 면 먼저 DLL 로 번들을 만든다.
+#    1) (--build) build-okf 와 같은 빌드
+#    2) 번들마다 펼치기 (export_bundle)
+#    3) 색인 폴더 정하기 → run_index
+#
+# -in: config = 설정 dict
+# -in: args   = 명령줄 인자 (mode · build · no_llm · force · no_prune · no_obs)
+#
+# -out: exit_code = 0 성공, 1 실패 문서 있음, 2 색인 중단 또는 빌드 실패
+# -out: error = DLL 을 못 찾으면 OkfbError / ImportError 전파
+#------------------------------------------------------------------
 async def run_index_okf(config:dict, args)->int:
     from arag_okf.export import DEFAULT_TYPES, LLM_TYPES, export_bundle
     from arag_okf.indexer import OkfIndexer
+    from arag_okf.okfdll import configure_from_config, dll_version
+
+    # [bong][2026-12-10] DLL 위치를 [okf.dll] 로 맞추고, 원하면 번들부터 다시 만든다
+    configure_from_config(config)
+    if getattr(args, "build", False):
+        build_code = run_build_okf(config=config, args=args)
+        if build_code != 0:
+            return 2
+    print(f'*OKF DLL:{dll_version()}')
 
     okf_config = config.get("okf", {})
     mode = args.mode or okf_config.get("mode", "okf")
@@ -206,6 +230,118 @@ async def run_index_okf(config:dict, args)->int:
                           bundle_names=bundle_names, recorder=recorder)
 
     return await run_index(config=config, args=args, roots_override=roots, make_indexer=make_indexer)
+
+
+#------------------------------------------------------------------
+# [bong][2026-12-10] OKF 번들 빌드 옵션 만들기
+#=> config [okf.build] 와 다른 절의 값을 모아 DLL 열기 옵션(dict)으로 만든다.
+#    1) [okf.build.options] 를 그대로 바탕으로 씀 (DLL 옵션 키 그대로)
+#    2) sdp.lib 이 없으면 [parser].lib_path (같은 struct_docparse DLL)
+#    3) llm 이 없으면 [llm] url · model (qwen4)
+#    4) --no-llm 이면 규칙 모드 · 요약 끔 (LLM 서버 없이 원문 구조만)
+#
+# -in: config = 설정 dict
+# -in: no_llm = True 면 LLM 을 부르지 않음 (기본 False)
+#
+# -out: options = DLL 열기 옵션 dict
+# -out: error = 예외 없음
+#------------------------------------------------------------------
+def okf_build_options(config:dict, no_llm:bool=False)->dict:
+    import copy
+
+    build_config = config.get("okf", {}).get("build", {})
+    options = copy.deepcopy(build_config.get("options", {}))
+
+    # 파서는 색인과 같은 struct_docparse 를 쓴다 (판이 다르면 원문 블록이 달라질 수 있어서)
+    sdp_options = options.setdefault("sdp", {})
+    if not sdp_options.get("lib") and config.get("parser", {}).get("lib_path"):
+        sdp_options["lib"] = os.path.normpath(os.path.join(config["_root"], config["parser"]["lib_path"]))
+
+    # LLM 은 답 생성과 같은 qwen4 서버를 기본으로
+    llm_options = options.setdefault("llm", {})
+    if not llm_options.get("url") and config.get("llm", {}).get("url"):
+        llm_options["url"] = config["llm"]["url"]
+        llm_options.setdefault("model", config["llm"].get("model", ""))
+
+    # LLM 이 연결되지 않은 환경에서는 규칙 판정기만으로 만든다 (요약 개념은 생기지 않음)
+    if no_llm:
+        options["plan"] = dict(options.get("plan", {}), mode="rule")
+        options["summary"] = dict(options.get("summary", {}), enabled=False)
+    return options
+
+
+#------------------------------------------------------------------
+# [bong][2026-12-10] build-okf 명령 — 원본 문서 폴더 → OKF 번들 (OKF-WikiBuilder DLL okfb_build)
+#=> 예전에는 Python OKF 생성기(../OKF 의 okf_gen)로 만들던 번들을 DLL 로 만든다.
+#    같은 번들 폴더로 다시 부르면 바뀐 원본만 처리한다(증분 · LLM 캐시 · okf.lock.json).
+#    1) DLL 위치 · 빌드 옵션 정하기
+#    2) 원본 폴더 · 번들 폴더 · source_root 정하기
+#    3) okfb_build → 결과 요약 출력
+#
+# -in: config = 설정 dict
+# -in: args   = 명령줄 인자 (no_llm · files · dry_run 이 있으면 씀)
+#
+# -out: exit_code = 0 성공, 1 문서 실패 · 형식 검사 실패, 2 DLL 오류
+# -out: error = 바인딩을 못 찾으면 ImportError 전파 (DLL 오류는 코드 2 로 바꿈)
+#------------------------------------------------------------------
+def run_build_okf(config:dict, args)->int:
+    from arag_okf.okfdll import build_bundle, configure_from_config
+
+    configure_from_config(config)
+    project_root = config["_root"]
+    okf_config = config.get("okf", {})
+    build_config = okf_config.get("build", {})
+
+    # 번들 폴더 = [okf.build].bundle, 없으면 [okf].bundles 첫 번들 (색인 · 탐색이 읽는 곳과 같게)
+    bundle_rel = build_config.get("bundle") or (okf_config.get("bundles") or [""])[0]
+    assert bundle_rel, f'[okf.build].bundle 과 [okf].bundles 가 모두 비어 있음'
+    bundle_dir = os.path.normpath(os.path.join(project_root, bundle_rel))
+    src_dirs = [os.path.normpath(os.path.join(project_root, path)) for path in build_config.get("sources", [])]
+    assert len(src_dirs) > 0, f'[okf.build].sources 가 비어 있음'
+
+    # 원본 경로 기준 — 'dataset' 이면 x-arag-src.path 가 '회사문서/…' 가 되어 src_prefixes · 평가 경로와 맞는다
+    call:dict = {"source_root": os.path.normpath(os.path.join(project_root, build_config.get("source_root", "dataset")))}
+    if getattr(args, "files", None):
+        call["files"] = list(args.files)
+    if getattr(args, "dry_run", False):
+        call["dry_run"] = True
+
+    options = okf_build_options(config=config, no_llm=getattr(args, "no_llm", False))
+    print('=' * 80)
+    print(f'*OKF 빌드:{src_dirs} → {bundle_dir}')
+    print(f'*계획:{options.get("plan", {}).get("mode", "llm")}  요약:{options.get("summary", {}).get("enabled", True)}'
+          f'  LLM:{options.get("llm", {}).get("url", "")}')
+
+    # 진행은 같은 줄을 덮어 쓰며 보인다 (문서 수가 많아도 화면이 넘치지 않게)
+    def on_progress(stage:str, done:int, total:int, item:str):
+        print(f'\r\t[{stage}] {done + 1}/{total} {item[:60]:<60}', end="", flush=True)
+        return True
+
+    start_time = time.time()
+    try:
+        result = build_bundle(src_dirs=src_dirs, bundle_dir=bundle_dir, options=options, call=call, progress=on_progress)
+    except Exception as e:
+        # 형식 검사 실패(EINVALID)는 번들은 썼으므로 결과를 보여 주고 1 로 끝낸다
+        result = getattr(e, "result", None)
+        print()
+        print(f'[error]run_build_okf=>{e}')
+        if not result or "counts" not in result:
+            return 2
+    print()
+
+    counts = result.get("counts", {})
+    print(f'*문서 {counts.get("documents", 0)}개 · 실패 {counts.get("failed", 0)} · 구조 개념 {counts.get("structure_concepts", 0)}'
+          f' · 요약 개념 {counts.get("summary_concepts", 0)}')
+    print(f'*파일 추가 {counts.get("added", 0)} · 바뀜 {counts.get("updated", 0)} · 지움 {counts.get("removed", 0)}'
+          f' · 그대로 {counts.get("unchanged", 0)}')
+    for failed in result.get("failed", []):
+        print(f'\t[실패] {failed.get("source")} {failed.get("error")}')
+    print(f'*OKF 형식 검사:{"통과" if result.get("conformant") else "실패"}  전체 {time.time() - start_time:.1f}초')
+    print('=' * 80)
+
+    if counts.get("failed", 0) > 0 or not result.get("conformant", False):
+        return 1
+    return 0
 
 
 #----------------------------------------------------------------------
@@ -535,6 +671,14 @@ def build_arg_parser()->argparse.ArgumentParser:
     okf_parser.add_argument("--force", action="store_true", help="지문이 같아도 모두 다시 (임베딩은 캐시)")
     okf_parser.add_argument("--no-prune", action="store_true", help="사라진 문서를 지우지 않음")
     okf_parser.add_argument("--no-obs", action="store_true", help="실행 기록을 남기지 않음")
+    okf_parser.add_argument("--build", action="store_true", help="[bong][2026-12-10] 색인 전에 DLL 로 번들부터 만들기 (build-okf)")
+    okf_parser.add_argument("--no-llm", action="store_true", help="--build 때 LLM 없이 규칙으로만 (요약 개념 없음)")
+
+    # [bong][2026-12-10] build-okf — 원본 문서 → OKF 번들 (OKF-WikiBuilder DLL)
+    build_okf_parser = commands.add_parser("build-okf", help="OKF 번들 만들기 (OKF-WikiBuilder DLL, 증분)")
+    build_okf_parser.add_argument("--no-llm", action="store_true", help="LLM 없이 규칙으로만 (요약 개념 없음)")
+    build_okf_parser.add_argument("--files", action="append", default=None, help="이 글이 이름에 든 원본만 (여러 번 가능)")
+    build_okf_parser.add_argument("--dry-run", action="store_true", help="파일을 쓰지 않고 바뀔 것만 셈")
 
     # status
     commands.add_parser("status", help="색인 현황")
@@ -601,6 +745,9 @@ def main():
     #-------------------------------------------------------------------
     elif args.command == "index-okf":                     # [bong][2026-12-09] OKF 번들 색인
         exit_code = asyncio.run(run_index_okf(config=config, args=args))
+    #-------------------------------------------------------------------
+    elif args.command == "build-okf":                     # [bong][2026-12-10] OKF 번들 만들기 (DLL)
+        exit_code = run_build_okf(config=config, args=args)
     #-------------------------------------------------------------------
     elif args.command == "status":
         exit_code = run_status(config=config)
