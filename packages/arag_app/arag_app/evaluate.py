@@ -35,6 +35,7 @@ from arag_adapters import BgeEmbedder
 from arag_core.textutil import normalize_for_match
 
 from .pipeline import Pipeline, make_query_text
+from .pipeline import okf_search_config     # [bong][2026-12-11] 세 갈래 검색이면 OKF DB 문서 경로도 읽기
 
 __all__ = ["run_eval", "run_eval_nav", "report", "run_search_compare", "make_packets", "score_ac", "SEARCH_VARIANTS"]
 
@@ -267,14 +268,27 @@ def key_value_check(item:dict, answer:str):
 
 #----------------------------------------------------------------------
 # 색인 documents 의 doc_id → path (프로젝트 기준 상대경로)
+# [bong][2026-12-11] 세 갈래 검색([retrieve.okf].enabled)이면 OKF 개념 DB 의 문서도 더함
+#   => OKF 개념 문서의 path 는 원본 파일 경로(dataset/회사문서/…)라 정답 문서 비교가 그대로 된다
 # -in : config
+# -option : overrides = 비교 실험 덮어쓰기 (default=None)
 # -out: path_by_doc_id:dict
 #----------------------------------------------------------------------
-def load_doc_paths(config:dict)->dict:
+def load_doc_paths(config:dict, overrides:dict|None=None)->dict:
     client = MongoClient(config["mongo"]["uri"])
     path_by_doc_id:dict = {}
-    for row in client[config["mongo"]["db"]].documents.find({}, {"path": 1}):
-        path_by_doc_id[row["_id"]] = row.get("path", "")
+
+    # 1) 원본 DB 문서
+    db_names:list = [config["mongo"]["db"]]
+
+    # 2) 세 갈래 검색이면 OKF 개념 DB 문서도
+    okf_config = okf_search_config(config=config, overrides=overrides)
+    if okf_config["enabled"] and okf_config["source"] == "db":      # [bong][2026-12-11] nav 갈래는 DB 가 없음
+        db_names.append(okf_config["db"])
+
+    for db_name in db_names:
+        for row in client[db_name].documents.find({}, {"path": 1}):
+            path_by_doc_id[row["_id"]] = row.get("path", "")
     client.close()
     return path_by_doc_id
 
@@ -396,7 +410,7 @@ async def run_eval(config:dict, set_name:str, name:str, limit:int=0, generate:bo
     items = load_items(config=config, set_name=set_name)
     if limit > 0:
         items = items[:limit]
-    path_by_doc_id = load_doc_paths(config)
+    path_by_doc_id = load_doc_paths(config, overrides=overrides)   # [bong][2026-12-11] 세 갈래면 OKF DB 문서도
 
     kwargs = {}
     if recorder is not None:

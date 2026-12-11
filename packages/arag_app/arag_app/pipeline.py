@@ -21,6 +21,8 @@ import time
 
 from arag_adapters import (BgeEmbedder, JevHttpDecider, MongoChunkStore, MongoGraphStore, MongoSearchStore,
                            OpenAICompatLLM, VllmReranker)
+# [bong][2026-12-11] 세 갈래 검색 — 원본 DB + OKF 개념 DB 를 하나처럼 ([retrieve.okf])
+from arag_adapters import MultiChunkStore, MultiSearchStore
 from arag_aggregate import Aggregate, AggregateConfig, AggregateInput
 from arag_analyze import Analyze, AnalyzeConfig, AnalyzeInput
 from arag_core.contracts import Note
@@ -62,6 +64,47 @@ def make_query_text(question:str, history:list, history_count:int)->str:
 
     parts = recent_questions + [question]
     return " ".join(parts)
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-11] 세 갈래 검색 설정 읽기 => [retrieve.okf] + 덮어쓰기 + 기본값
+# - 덮어쓰기는 --override 'retrieve.okf={"enabled":true}' 처럼 dict 로 준다 (있는 키만 바꿈)
+# -in : config = load_config 결과
+# -option : overrides = {"retrieve": {"okf": {"enabled": true}}} (default=None)
+# -out: okf_config:dict = {"enabled", "db", "mode", "weights", "inner_weights", "dedupe", "dedupe_threshold", "dedupe_min_chars", "dedupe_prefer"}
+#----------------------------------------------------------------------
+def okf_search_config(config:dict, overrides:dict|None=None)->dict:
+    # 1) 기본값 — enabled=false 면 지금과 같은 한 DB 검색
+    okf_config:dict = {
+        "enabled": False,                                   # 세 갈래 검색을 쓸지
+        "db": "",                                           # OKF 개념만 색인한 DB 이름
+        "mode": "hybrid",                                   # OKF 갈래 안의 방식 (hybrid = 벡터 + 전문)
+        "weights": {"vec": 1.0, "txt": 1.0, "okf": 1.0},    # 세 갈래 RRF 가중치
+        "inner_weights": {"vec": 1.0, "txt": 1.0},          # OKF 갈래 안 벡터 · 전문 가중치
+        "dedupe": True,                                     # 출처 다른 중복 없애기
+        "dedupe_threshold": 0.6,                            # 본문 겹침 문턱 (0~1)
+        "dedupe_min_chars": 40,                             # 이보다 짧은 본문은 비교 안 함
+        "dedupe_prefer": "rank",                            # [bong][2026-12-11] 겹칠 때 남길 것 — 'rank'(앞 순위) | 'okf'(OKF 개념)
+        "source": "db",                                     # [bong][2026-12-11] 세 번째 갈래 — 'db'(OKF 개념 DB 검색) | 'nav'(위키 목차 · 링크 탐색)
+        "nav_max_hits": 12,                                 # [bong][2026-12-11] nav 갈래가 넘길 최대 파일(쪽) 수
+        "nav_pin": 0,                                       # [bong][2026-12-11] nav 상위 몇 파일을 리랭커와 상관없이 근거에 얹을지 (0 = 안 함)
+    }
+
+    # 2) 설정 파일 값
+    file_config = config.get("retrieve", {}).get("okf", {})
+    okf_config.update(file_config)
+
+    # 3) 덮어쓰기 값 (비교 실험용)
+    if overrides is not None:
+        override_config = overrides.get("retrieve", {}).get("okf", {})
+        if isinstance(override_config, dict):
+            okf_config.update(override_config)
+
+    # [bong][2026-12-11] nav 갈래는 DB 를 쓰지 않으므로 db 검사는 source='db' 일 때만
+    assert okf_config["source"] in ("db", "nav"), f'[retrieve.okf].source is wrong:{okf_config["source"]}'
+    if okf_config["enabled"] and okf_config["source"] == "db":
+        assert okf_config["db"], f'[retrieve.okf].db is empty'
+    return okf_config
 
 
 #######################################################################################################
@@ -132,6 +175,53 @@ class Pipeline:
                                   vector_index=mongo_config["vector_index"], text_index=mongo_config["text_index"])
         reranker = VllmReranker(url=config["rerank"]["url"], model=config["rerank"]["model"], recorder=recorder)
         chunks = MongoChunkStore(uri=mongo_config["uri"], db=mongo_config["db"])
+        #==============================================================
+        # [bong][2026-12-11] 세 갈래 검색 — [retrieve.okf].enabled 면 원본 · OKF 개념 DB 를 하나처럼 묶는다
+        #   => 검색 : 원본 벡터 + 원본 BM25 + OKF 개념(자체 혼합) 을 RRF 로 합치고 출처 다른 중복 제거
+        #   => 부모 넓히기 · 문서 카드 : doc_id 가 'k_' 로 시작하면 OKF DB 로
+        #==============================================================
+        okf_retrieve_config = okf_search_config(config=config, overrides=overrides)
+        is_nav_branch = okf_retrieve_config["enabled"] and okf_retrieve_config["source"] == "nav"
+        is_db_branch = okf_retrieve_config["enabled"] and okf_retrieve_config["source"] == "db"
+        #==============================================================
+        # [bong][2026-12-11] 세 번째 갈래 = 위키 nav — 원본 BM25 + 원본 벡터 + 위키 목차 · 링크 탐색
+        #   => nav 가 연 파일을 청크로 받아 RRF 에 넣는다. 같은 조항이 원본 청크로도 오면 둘 다 남김 (dedupe 설정대로)
+        #   => 번들 = [okf].bundles 첫 번들, 탐색 설정 = [okf.nav], LLM = [llm] (qwen4) — eval nav 와 같은 탐색기
+        #==============================================================
+        if is_nav_branch:
+            from arag_okf.nav_search import NavChunkStore, NavSearchStore
+            from .evaluate import make_navigator            # 함수 안 import => evaluate 가 pipeline 을 import 하므로 순환을 피함
+            navigator, nav_llm = make_navigator(config)
+            nav_search = NavSearchStore(navigator=navigator, llm=nav_llm, max_hits=okf_retrieve_config["nav_max_hits"])
+            search = MultiSearchStore(primary=search, okf=nav_search, weights=okf_retrieve_config["weights"],
+                                      branch_limit=retrieve_config["branch_limit"], okf_mode="nav",
+                                      dedupe=okf_retrieve_config["dedupe"],
+                                      dedupe_threshold=okf_retrieve_config["dedupe_threshold"],
+                                      dedupe_min_chars=okf_retrieve_config["dedupe_min_chars"],
+                                      dedupe_prefer=okf_retrieve_config["dedupe_prefer"])
+            chunks = MultiChunkStore(primary=chunks, okf=NavChunkStore(nav_search=nav_search))
+            print(f'*세 갈래 검색(nav):원본 {mongo_config["db"]} BM25 + 벡터 + 위키 nav {config["okf"]["bundles"][0]}'
+                  f' (개념 {len(navigator.visible)}) 가중치 {okf_retrieve_config["weights"]} 중복 제거 {okf_retrieve_config["dedupe"]}')
+        #==============================================================
+        if is_db_branch:
+            okf_search = MongoSearchStore(uri=mongo_config["uri"], db=okf_retrieve_config["db"],
+                                          mode=okf_retrieve_config["mode"],
+                                          weights=okf_retrieve_config["inner_weights"],
+                                          num_candidates=retrieve_config["num_candidates"],
+                                          branch_limit=retrieve_config["branch_limit"],
+                                          vector_index=mongo_config["vector_index"], text_index=mongo_config["text_index"])
+            search = MultiSearchStore(primary=search, okf=okf_search, weights=okf_retrieve_config["weights"],
+                                      branch_limit=retrieve_config["branch_limit"], okf_mode=okf_retrieve_config["mode"],
+                                      dedupe=okf_retrieve_config["dedupe"],
+                                      dedupe_threshold=okf_retrieve_config["dedupe_threshold"],
+                                      dedupe_min_chars=okf_retrieve_config["dedupe_min_chars"],
+                                      dedupe_prefer=okf_retrieve_config["dedupe_prefer"])   # [bong][2026-12-11] OKF 우선
+            okf_chunks = MongoChunkStore(uri=mongo_config["uri"], db=okf_retrieve_config["db"])
+            chunks = MultiChunkStore(primary=chunks, okf=okf_chunks)
+            print(f'*세 갈래 검색:원본 {mongo_config["db"]} + OKF {okf_retrieve_config["db"]}'
+                  f' 가중치 {okf_retrieve_config["weights"]} 중복 제거 {okf_retrieve_config["dedupe"]}'
+                  f' ({okf_retrieve_config["dedupe_prefer"]} 우선)')   # [bong][2026-12-11]
+        #==============================================================
         jev = JevHttpDecider(url=config["jev"]["url"], model=config["jev"]["model"],
                              timeout_sec=config["jev"]["timeout_sec"], recorder=recorder)
         llm_config = config["llm"]
@@ -146,11 +236,18 @@ class Pipeline:
                                      timeout_sec=small_config["timeout_sec"], name="qwen_small", recorder=recorder)
 
         # 2) 블록
+        # [bong][2026-12-11] nav 예약 — nav 갈래일 때만 nav 상위 nav_pin 개를 리랭커와 상관없이 남김
+        pin_prefix:str = ""; pin_count:int = 0
+        if is_nav_branch and okf_retrieve_config["nav_pin"] > 0:
+            pin_prefix = "k_nav:"
+            pin_count = okf_retrieve_config["nav_pin"]
+            print(f'*nav 예약:nav 상위 {pin_count}개 — 리랭커 상위에 없어도 J2 문턱만 넘으면 근거 상한 밖에 얹음')
         blocks:dict = {}
         blocks["retrieve"] = Retrieve(embedder=embedder, search=search, reranker=reranker, recorder=recorder,
                                       cfg=RetrieveConfig(candidates=retrieve_config["candidates"],
                                                          top_k=retrieve_config["rerank_top"],
-                                                         use_rerank=retrieve_config["use_rerank"]))
+                                                         use_rerank=retrieve_config["use_rerank"],
+                                                         pin_prefix=pin_prefix, pin_count=pin_count))
         blocks["analyze"] = Analyze(decider=jev, chunks=chunks, recorder=recorder,
                                     cfg=AnalyzeConfig(drop_threshold=analyze_config["drop"],
                                                       min_keep=analyze_config["min_keep"],
@@ -350,7 +447,8 @@ class Pipeline:
 
         # 2) Analyze — 판단 기준 질문은 검색 질의와 같게 (멀티턴 생략 질문을 이전 질문으로 보충)
         start_stage = time.perf_counter()
-        analyze_output = await self.analyze.run(AnalyzeInput(question=query_text, hits=retrieve_output.hits))
+        analyze_output = await self.analyze.run(AnalyzeInput(question=query_text, hits=retrieve_output.hits,
+                                                             pinned_chunk_ids=retrieve_output.pinned))   # [bong][2026-12-11]
         timings["analyze"] = round((time.perf_counter() - start_stage) * 1000, 1)
         degraded.extend(analyze_output.degraded)
 
@@ -458,7 +556,8 @@ class Pipeline:
                 analyze_output = await self.analyze.run(AnalyzeInput(
                     question=query_text, hits=retrieve_output.hits, max_evidence=max(remaining_evidence, 1),
                     total_max_tokens=max(remaining_tokens, 1), eid_start=len(evidence_all) + 1,
-                    used_chunk_ids=used_chunk_ids, round=round_no))
+                    used_chunk_ids=used_chunk_ids, round=round_no,
+                    pinned_chunk_ids=retrieve_output.pinned))           # [bong][2026-12-11] nav 예약
                 timings["analyze"] += (time.perf_counter() - stage_start) * 1000
                 counts["jev"] += analyze_output.jev_calls
                 degraded.extend(analyze_output.degraded)
@@ -631,7 +730,8 @@ class Pipeline:
         stage_start = time.perf_counter()
         analyze_output = await self.analyze.run(AnalyzeInput(question=query_text, hits=retrieve_output.hits,
                                                              max_evidence=agent["complex_max_evidence"],
-                                                             total_max_tokens=agent["complex_total_max_tokens"]))
+                                                             total_max_tokens=agent["complex_total_max_tokens"],
+                                                             pinned_chunk_ids=retrieve_output.pinned))   # [bong][2026-12-11] nav 예약
         timings["analyze"] = (time.perf_counter() - stage_start) * 1000
         counts["jev"] += analyze_output.jev_calls
         degraded.extend(analyze_output.degraded)
@@ -657,9 +757,16 @@ class Pipeline:
         stage_start = time.perf_counter()
         p_j4 = await self._judge_j4(question=query_text, evidence=evidence, counts=counts, degraded=degraded)
         route_info["p_j4"] = p_j4
-        evidence_tokens = self._tokens_of(evidence)
+        # [bong][2026-12-11] 근거 양은 nav 예약 근거를 빼고 잼 — 예약 하나 때문에 complex 로 가지 않게
+        pinned_ids = set(retrieve_output.pinned)
+        routed_evidence:list = []
+        for item in evidence:
+            is_pinned_item = len(pinned_ids.intersection(item.chunk_ids)) > 0
+            if not is_pinned_item:
+                routed_evidence.append(item)
+        evidence_tokens = self._tokens_of(routed_evidence)
         is_simple_type = query_output.qtype is None or query_output.qtype in routing["simple_types"]
-        is_short = len(evidence) <= routing["simple_max_evidence"] and evidence_tokens <= routing["simple_max_tokens"]
+        is_short = len(routed_evidence) <= routing["simple_max_evidence"] and evidence_tokens <= routing["simple_max_tokens"]
         is_easy = p_j4 is not None and p_j4 >= routing["simple_threshold"]
         route = "simple" if (is_simple_type and is_short and is_easy) else "complex"
         # [bong][2026-12-02] 그래프 신호 — 상충 · 여러 규정 · 판 비교면 complex (온톨로지통합 설계서 6.5)
@@ -706,7 +813,7 @@ class Pipeline:
                     result["route"] = "simple"
                     result["sufficient"] = True
                     result["p_sufficient"] = reason_output.p_sufficient
-                    result["counts"]["evidence_tokens"] = evidence_tokens
+                    result["counts"]["evidence_tokens"] = self._tokens_of(evidence)   # [bong][2026-12-11] 예약 근거까지 (경로 판정용 값과 다름)
                     # [bong][2026-12-01] 거절이면 1회 다시 (정답률 개선 4회차) → 검증
                     result, evidence_for_verify = await self._retry_refusal(
                         result=result, question=question, history=history, groups=groups, query_text=query_text,
@@ -856,7 +963,8 @@ class Pipeline:
             question=query_text, hits=retrieve_output.hits, drop_threshold=routing.get("retry_drop", 0.05),
             order=routing.get("retry_order", "rel"),            # [bong][2026-12-01] 재시도 근거 순서 (C003)
             max_evidence=self.agent_config["complex_max_evidence"],
-            total_max_tokens=self.agent_config["complex_total_max_tokens"]))
+            total_max_tokens=self.agent_config["complex_total_max_tokens"],
+            pinned_chunk_ids=retrieve_output.pinned))           # [bong][2026-12-11] nav 예약
         counts["jev"] += analyze_output.jev_calls
         new_evidence = list(analyze_output.evidence)
         trace["evidence"] = len(new_evidence)

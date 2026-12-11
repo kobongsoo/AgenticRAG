@@ -70,6 +70,7 @@ class AnalyzeInput(Contract):
     used_chunk_ids: list[str] = []          # [bong][2026-12-01] 앞 라운드 근거에 이미 들어간 청크 (다시 넣지 않음)
     round: int = 0                          # [bong][2026-12-01] 검색 라운드 번호 (Evidence.round 에 적음)
     drop_threshold: float | None = None     # [bong][2026-12-01] 이번만 J2 버림 문턱 바꾸기 (거절 재시도 — 정답률 개선 4회차)
+    pinned_chunk_ids: list[str] = []        # [bong][2026-12-11] 예약 청크 — J2 문턱만 넘으면 근거 상한 밖에 하나 더 얹음 (Retrieve.pinned)
     order: Literal["rel", "rank"] = "rel"   # [bong][2026-12-01] 근거 고르는 순서 — rel(J2, 기본) | rank(리랭커 순위, 거절 재시도용 — C003)
 
 
@@ -170,9 +171,18 @@ class Analyze:
                 timings["j3"] = round((time.perf_counter() - start_time) * 1000, 1)
 
             # 3) 정렬 — rel 내림차순, 같으면 검색 순위 (판단이 없으면 검색 순위만)
+            #    [bong][2026-12-11] 예약 청크는 따로 뺐다가 4) 뒤에 얹음
+            pinned_ids = set(inp.pinned_chunk_ids)
             kept_pairs:list = []
+            pinned_pairs:list = []
             for hit, row in zip(inp.hits, judged):
-                if row["keep"]:
+                if not row["keep"]:
+                    continue
+                #-------------------------------------------------------------------
+                if hit.chunk_id in pinned_ids:
+                    pinned_pairs.append((hit, row))
+                #-------------------------------------------------------------------
+                else:
                     kept_pairs.append((hit, row))
             #-------------------------------------------------------------------
             if inp.order == "rank":
@@ -188,6 +198,18 @@ class Analyze:
             evidence, tokens_by_eid = await self._expand(kept_pairs=kept_pairs, max_evidence=max_evidence,
                                                          total_max_tokens=total_max_tokens, eid_start=inp.eid_start,
                                                          used_chunk_ids=set(inp.used_chunk_ids), round_no=inp.round)
+            # [bong][2026-12-11] 예약 근거 얹기 — 근거 수 · 토큰 합 상한 밖, 하나는 parent_max_tokens 로 자름
+            used_after = set(inp.used_chunk_ids)
+            for item in evidence:
+                used_after.update(item.chunk_ids)
+            for hit, row in pinned_pairs:
+                if hit.chunk_id in used_after:
+                    continue                # 앞 라운드에 이미 들어감
+                item, item_tokens = self._make_pinned_evidence(eid=f'E{inp.eid_start + len(evidence)}', hit=hit,
+                                                               rel=row["rel"], round_no=inp.round)
+                evidence.append(item)
+                tokens_by_eid[item.eid] = item_tokens
+                used_after.add(hit.chunk_id)
             timings["expand"] = round((time.perf_counter() - start_time) * 1000, 1)
 
             evidence_tokens = 0
@@ -202,6 +224,22 @@ class Analyze:
 
         return AnalyzeOutput(status=status, degraded=degraded, judged=judged, evidence=evidence,
                              evidence_tokens=evidence_tokens, jev_calls=jev_calls, timings_ms=timings)
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-11] 예약 청크 하나 → 근거 (넓히지 않고, parent_max_tokens 를 넘으면 글을 비율대로 자름)
+    # -in : eid = 'E5', hit = 예약 청크, rel = J2 점수, round_no
+    # -out: evidence:Evidence, tokens:int
+    #------------------------------------------------------------------
+    def _make_pinned_evidence(self, eid:str, hit:ChunkRef, rel:float|None, round_no:int=0):
+        limit = self.cfg.parent_max_tokens
+        trimmed = hit
+        if hit.tokens > limit and hit.tokens > 0:
+            keep_chars = int(len(hit.text) * limit / hit.tokens)       # 토큰 비율만큼 글자 수 남김
+            trimmed = hit.model_copy(update={"text": hit.text[:keep_chars], "tokens": limit})
+        item, item_tokens = self._make_evidence(eid=eid, hit=trimmed, window=[trimmed], rel=rel)
+        item.tokens = item_tokens
+        item.round = round_no
+        return item, item_tokens
 
     #------------------------------------------------------------------
     # 정렬 키 => (rel 큰 순, 검색 순위 작은 순)

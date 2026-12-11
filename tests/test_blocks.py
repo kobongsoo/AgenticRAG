@@ -412,3 +412,55 @@ def test_generate_keeps_first_call_speed():
     output = asyncio.run(Generate(llm=SpeedLLM()).run(GenerateInput(question="q", evidence=[make_evidence("E1")])))
     assert output.retried
     assert output.ttft_ms == 900.0 and output.tps == 40.0
+
+
+#======================================================================
+# [bong][2026-12-11] nav 예약 — 리랭커 상위에 없어도 남기고, 근거 상한 밖에 하나 더 얹음
+#======================================================================
+
+def make_nav_chunk(no:int, tokens:int=100)->ChunkRef:
+    return ChunkRef(chunk_id=f'k_nav:f{no}:0', doc_id=f'k_nav:f{no}', doc_title="위키", no=0, section_id=None,
+                    tokens=tokens, hash=f'n{no}', body_hash=f'nav{no}', text=f'[위키 > 파일]\n' + "가" * 400 + f'{no}')   # 끝 글자 = 번호 (FakeDecider 가 읽음)
+
+
+# 리랭커가 nav 1위(점수 낮음)를 상위 밖으로 밀어도 끝에 붙고, pinned 에 적힘
+def test_retrieve_pins_first_nav_hit():
+    hits = [make_nav_chunk(1), make_chunk(5), make_nav_chunk(2), make_chunk(7), make_chunk(8)]
+    block = Retrieve(embedder=FakeEmbedder(), search=FakeSearch(hits), reranker=FakeReranker(),
+                     cfg=RetrieveConfig(top_k=2, pin_prefix="k_nav:", pin_count=1))
+    output = asyncio.run(block.run(RetrieveInput(queries=["q"])))
+    assert [hit.chunk_id for hit in output.hits] == ["d_a:8", "d_a:7", "k_nav:f1:0"]   # 상위 2 + 예약 1
+    assert output.pinned == ["k_nav:f1:0"]                                              # 검색 순서 첫 nav = nav 1위
+    assert output.hits[2].rank == 3
+
+    # 예약을 안 쓰면 그대로
+    plain = Retrieve(embedder=FakeEmbedder(), search=FakeSearch(hits), reranker=FakeReranker(), cfg=RetrieveConfig(top_k=2))
+    plain_output = asyncio.run(plain.run(RetrieveInput(queries=["q"])))
+    assert plain_output.pinned == [] and len(plain_output.hits) == 2
+
+
+# 예약 근거는 근거 수 상한 밖에 얹고, parent_max_tokens 로 자르고, J2 문턱 아래면 버림
+def test_analyze_pinned_on_top_of_limit():
+    hits = [make_chunk(1, section_id=None), make_chunk(2, section_id=None, doc_id="d_b"), make_nav_chunk(3, tokens=3000)]
+    decider = FakeDecider(p_by_text={"1": 0.9, "2": 0.8, "3": 0.5})
+    block = Analyze(decider=decider, chunks=None, cfg=AnalyzeConfig(max_evidence=2, parent_max_tokens=1200))
+    output = asyncio.run(block.run(AnalyzeInput(question="q", hits=hits, pinned_chunk_ids=["k_nav:f3:0"])))
+    assert [item.chunk_ids for item in output.evidence] == [["d_a:1"], ["d_b:2"], ["k_nav:f3:0"]]   # 상한 2 + 예약 1
+    assert output.evidence[2].eid == "E3"
+    assert output.evidence[2].tokens == 1200                                           # 3000 → 1200 으로 자름
+    assert len(output.evidence[2].text) < len(hits[2].text) / 2
+
+    # 예약이 없으면 nav 는 보통 청크 — 상한 2 안에서만
+    plain = asyncio.run(block.run(AnalyzeInput(question="q", hits=hits)))
+    assert len(plain.evidence) == 2
+
+    # J2 문턱(0.2) 아래면 예약이어도 버림
+    low = Analyze(decider=FakeDecider(p_by_text={"1": 0.9, "2": 0.8, "3": 0.1}), chunks=None,
+                  cfg=AnalyzeConfig(max_evidence=2))
+    low_output = asyncio.run(low.run(AnalyzeInput(question="q", hits=hits, pinned_chunk_ids=["k_nav:f3:0"])))
+    assert len(low_output.evidence) == 2
+
+    # 앞 라운드에 이미 쓴 예약 청크는 다시 넣지 않음
+    again = asyncio.run(block.run(AnalyzeInput(question="q", hits=hits, pinned_chunk_ids=["k_nav:f3:0"],
+                                               used_chunk_ids=["k_nav:f3:0"])))
+    assert len(again.evidence) == 2

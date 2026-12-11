@@ -41,6 +41,10 @@ class RetrieveConfig:
     use_rerank:bool = True          # 리랭커 쓸지
     dedupe_body_hash:bool = True    # 같은 본문 청크 하나만
     mode:str|None = None            # None 이면 검색 저장소 기본 방식, 'hybrid' | 'vector' | 'text'
+    # [bong][2026-12-11] 예약 — 이 접두어로 시작하는 청크 중 검색(합친) 순서 앞 pin_count 개는 리랭커 순위와 상관없이 남김
+    #   => 위키 nav 갈래 1위 파일을 근거에 늘 넣으려고 (pin_prefix = 'k_nav:', pin_count = 1). 0 이면 안 씀
+    pin_prefix:str = ""
+    pin_count:int = 0
 
 
 #######################################################################################################
@@ -64,6 +68,7 @@ class RetrieveOutput(Contract):
     candidates: int = 0                     # 리랭커에 넣은 후보 수
     duplicates: list[dict] = []             # [{"chunk_id": 버린 것, "same_as": 남긴 것}]
     timings_ms: dict[str, float] = {}       # {"embed", "search", "rerank"}
+    pinned: list[str] = []                  # [bong][2026-12-11] 예약된 청크 id (Analyze 가 근거 상한 밖에 하나 더 얹음)
 
 
 #######################################################################################################
@@ -147,6 +152,14 @@ class Retrieve:
             if self.cfg.dedupe_body_hash:
                 ranked, duplicates = self._dedupe(hits=ranked)
             hits = ranked[:top_k]
+
+            # 5) [bong][2026-12-11] 예약 청크 — 리랭커 상위에 없으면 끝에 붙임
+            pinned = self._pick_pinned(candidates=candidates)
+            hit_ids = set(hit.chunk_id for hit in hits)        # 이미 남은 청크 id
+            for pinned_hit in pinned:
+                if pinned_hit.chunk_id not in hit_ids:
+                    hits.append(pinned_hit)
+
             for position, hit in enumerate(hits):
                 hit.rank = position + 1
 
@@ -156,7 +169,25 @@ class Retrieve:
                              "duplicates": len(duplicates), "degraded": degraded})
 
         return RetrieveOutput(status=status, degraded=degraded, hits=hits, candidates=len(candidates),
-                              duplicates=duplicates, timings_ms=timings)
+                              duplicates=duplicates, timings_ms=timings,
+                              pinned=[pinned_hit.chunk_id for pinned_hit in pinned])
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-11] 예약 청크 고르기 => 검색(합친) 순서에서 pin_prefix 로 시작하는 앞 pin_count 개
+    #   => nav 갈래는 한 갈래 안 순서가 nav 가 연 순서이므로 첫째 = nav 1위 파일
+    # -in : candidates = 리랭커 전 후보 (검색 순서)
+    # -out: pinned:list[ChunkRef]
+    #------------------------------------------------------------------
+    def _pick_pinned(self, candidates:list)->list:
+        pinned:list = []
+        if self.cfg.pin_count <= 0 or self.cfg.pin_prefix == "":
+            return pinned
+        for hit in candidates:
+            if len(pinned) >= self.cfg.pin_count:
+                break
+            if hit.chunk_id.startswith(self.cfg.pin_prefix):
+                pinned.append(hit)
+        return pinned
 
     #------------------------------------------------------------------
     # 질의마다 검색해서 합치기 => 같은 청크는 먼저(높은 순위로) 나온 것 하나만, 이미 본 청크는 뺌

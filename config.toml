@@ -145,6 +145,28 @@ history_queries = 2            # 검색 질의에 붙일 이전 사용자 질문
 history_mode = "follow_up"
 follow_up_threshold = 0.2      # J_FOLLOW 가 이 이상이면 앞 질문을 붙임 (0~1, 낮출수록 더 자주 붙임 — 0.3 이면 후속 3개 놓침)
 
+#----------------------------------------------------------------------
+# [bong][2026-12-11] 세 갈래 검색 — 원본 벡터 + 원본 BM25 + OKF 개념 (arag_adapters/multi_search.py)
+# - 원본 DB([mongo].db)와 OKF 개념만 색인한 DB(db)를 따로 검색해 RRF 로 합치고, 출처가 다른 후보끼리
+#   본문이 겹치면 하나만 남긴다 (한 색인에 섞은 okf_mix 의 중복 문제 해결용 — OKF/report/OKF_혼합색인평가_보고서_20261210.md)
+# - OKF DB 만들기 : index-okf --mode okf 로, extra_roots = [] · types = 조항 · 절만 (요약 개념은 새판이 섞여 뺌)
+#   예) .venv/bin/python -m arag_app --config config.okf3.toml --db agentic_rag_okf_only index-okf --mode okf
+# - enabled = false 면 지금과 같은 한 DB 검색 (기본)
+#----------------------------------------------------------------------
+[retrieve.okf]
+enabled = false                # true = 세 갈래 검색 (db 필요)
+db = "agentic_rag_okf_only"    # OKF 개념만 색인한 DB 이름 (방해 문서 · 원본 파일은 넣지 않음 — 원본 DB 에 있음)
+mode = "hybrid"                # OKF 갈래 안의 방식 — hybrid(벡터 + 전문) | vector | text
+weights = { vec = 1.0, txt = 1.0, okf = 1.0 }   # 세 갈래 RRF 가중치 — 클수록 그 갈래 순위를 더 믿음
+inner_weights = { vec = 1.0, txt = 1.0 }        # OKF 갈래 안 벡터 · 전문 RRF 가중치
+dedupe = true                  # 출처가 다른(OKF 대 원본) 후보끼리 본문이 겹치면 순위 낮은 쪽을 버림
+dedupe_threshold = 0.6         # 본문 3글자 조각 겹침 비율(짧은 쪽 기준) 이 이상이면 중복 (0~1, 낮출수록 더 많이 버림)
+dedupe_min_chars = 40          # 본문(접두 · 제목 줄 뺀 글자)이 이보다 짧으면 비교하지 않음 — 짧은 글은 우연히 겹치기 쉬워서
+dedupe_prefer = "rank"         # [bong][2026-12-11] 겹칠 때 남길 것 — "rank"(앞 순위, 보통 원본) | "okf"(OKF 개념이 원본 자리를 이어받음)
+source = "db"                  # [bong][2026-12-11] 세 번째 갈래 — "db"(OKF 개념 DB 를 벡터 · BM25 검색) | "nav"(위키 목차 · 링크를 qwen4 가 탐색, [okf].bundles 첫 번들 · [okf.nav])
+nav_max_hits = 12              # [bong][2026-12-11] source = "nav" 일 때 nav 갈래가 넘길 최대 파일(쪽) 수
+nav_pin = 0                    # [bong][2026-12-11] nav 상위 몇 파일을 리랭커와 상관없이 근거에 얹을지 — J2 문턱만 넘으면 근거 상한 밖에 +1, 1200토큰으로 자름 (0 = 안 함)
+
 [rerank]                       # 4.2.3 — A30 vLLM 리랭커 (/v1/rerank)
 url = "http://10.10.4.10:18003/v1/rerank"   # 리랭커 API 주소
 model = "bge-reranker-v2-m3-ko"             # vLLM 에 띄운 리랭커 모델 이름
