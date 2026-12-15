@@ -267,7 +267,9 @@ class Pipeline:
                                                          prompt=generate_config.get("prompt", "g3"),
                                                          # [bong][2026-12-07] config.toml 에 직접 쓴 프롬프트 글
                                                          system_prompt=generate_config.get("system_prompt", ""),
-                                                         complex_prompt=generate_config.get("complex_prompt", "")))
+                                                         complex_prompt=generate_config.get("complex_prompt", ""),
+                                                         # [bong][2026-12-14] 답 첫 줄 '근거: …' 떼기 (소형 SFT 3차, 기본 끔)
+                                                         evidence_line=generate_config.get("evidence_line", False)))
         summarize_config = sections["summarize"]
         blocks["summarize"] = Summarize(llm=qwen_small, recorder=recorder,
                                         cfg=SummarizeConfig(passthrough_tokens=summarize_config["passthrough_tokens"],
@@ -279,7 +281,18 @@ class Pipeline:
                                                             max_tokens=small_config["max_tokens_aggregate"],
                                                             min_claim_overlap=sections["agent"].get("min_claim_overlap", 0.3)))
         reason_config = sections["reason"]
-        blocks["reason"] = Reason(decider=jev, llm=qwen_large, recorder=recorder,
+        #==============================================================
+        # [bong][2026-12-13] Reason 단계에 쓸 모델 고르기 — [reason] llm = "large"(기본) | "small"
+        # => 소형 답 모델 SFT 평가에서 [llm] 은 답 쓰기만 맡기고, 계산 · 비교 따지기는 [llm_small](qwen4) 에 남기려고
+        # => 설정이 없으면 예전처럼 qwen_large 를 씀 (기존 동작 그대로)
+        #==============================================================
+        reason_llm_name:str = reason_config.get("llm", "large")
+        if reason_llm_name == "small":
+            reason_llm = qwen_small                      # [llm_small] 서버로 따지기
+        else:
+            reason_llm = qwen_large                      # [llm] 서버로 따지기 (기본)
+        #==============================================================
+        blocks["reason"] = Reason(decider=jev, llm=reason_llm, recorder=recorder,
                                   cfg=ReasonConfig(sufficient_threshold=config["jev"]["thresholds"]["sufficient"],
                                                    missing_threshold=config["jev"]["thresholds"]["missing"],
                                                    thinking=reason_config["thinking"],

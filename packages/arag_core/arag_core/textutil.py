@@ -198,3 +198,26 @@ def is_refusal_text(answer:str, min_other_chars:int=8)->bool:
     without_citations = CITATION_MARK_PATTERN.sub("", without_refusal)  # 인용 번호 지움
     other_text = re.sub(r"\s", "", without_citations)                 # 공백 지움
     return len(other_text) < min_other_chars
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-14] 답 첫 줄의 '근거: E2, E4' 떼기 => "근거 먼저 고르기" 로 학습한 소형 모델용 (SFT 3차)
+#   => 모델이 먼저 고른 근거 번호는 따로 돌려주고, 사용자에게는 다음 줄부터의 답만 보인다
+# -in : text = '근거: E2, E4\n자녀가 결혼하면 … [E2].'
+# -out: selected:list|None = ['E2', 'E4'] ('근거: 없음' 이면 [], 근거 줄이 없으면 None)
+# -out: body:str = 근거 줄을 뗀 답 (근거 줄이 없으면 text 그대로)
+#----------------------------------------------------------------------
+EVIDENCE_LINE_PATTERN = re.compile(r"^\s*근거\s*[:：]\s*(.*)$")
+EVIDENCE_ID_PATTERN = re.compile(r"E\d+")
+
+
+def split_evidence_line(text:str):
+    first_line, separator, rest = (text or "").partition("\n")
+    match = EVIDENCE_LINE_PATTERN.match(first_line)
+    if match is None:
+        return None, text                                      # 근거 줄이 없음 → 그대로
+    selected:list = []
+    for eid in EVIDENCE_ID_PATTERN.findall(match.group(1)):   # 'E2, E4' → ['E2', 'E4'] ('없음' 이면 빈 목록)
+        if eid not in selected:
+            selected.append(eid)
+    return selected, rest.strip()

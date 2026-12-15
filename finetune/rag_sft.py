@@ -49,7 +49,11 @@ CONFIG_PATH = os.path.join(os.path.dirname(SCRIPT_DIR), "config.toml")
 DOC_EXTENSIONS = {".pdf", ".hwp", ".hwpx", ".doc", ".docx", ".txt", ".md"}   # 파싱할 파일 확장자
 UNIT_MIN_TOKENS = 40            # 이보다 짧은 근거 단위는 질문 만들기 대상에서 뺌 (머리말 · 쪽 번호 조각)
 # [bong][2026-12-04] 평가 문서 폴더 — 여기 있는 파일과 내용이 같은 학습 문서는 뺀다 (평가 점수 부풀림 방지)
-EVAL_DOC_DIRS = ["dataset/doc", "dataset/doc1", "dataset/doc2", "dataset/doc3", "dataset/sample4"]
+# [bong][2026-12-12] 2026-12-05 폴더 이름 변경을 반영 (doc→회사문서, doc1→회사문서_방해문서, doc2→회사문서_새판, doc3→정부문서)
+# => 옛 이름만 있으면 폴더가 없어서 평가 문서 걸러 내기가 조용히 꺼진다
+# => 회사규정개정변경 · _ODL변환사본 은 평가 문서의 다른 판 · 변환 사본이라 같이 뺀다
+EVAL_DOC_DIRS = ["dataset/회사문서", "dataset/회사문서_방해문서", "dataset/회사문서_새판", "dataset/정부문서",
+                 "dataset/회사규정개정변경", "dataset/_ODL변환사본"]
 PACKET_UNITS = 20               # Claude 작업 묶음 하나에 넣을 근거 단위 수 (한 번에 읽기 좋은 양)
 U_CITE_PATTERN = re.compile(r"\[(U:[^\[\]]+)\]")       # 정답 초안의 인용 [U:T01:005] 또는 [U:T01:005, U:T01:006]
 VALID_TYPES = {"single", "procedure", "list", "calc", "compare", "multi"}   # 질문 유형

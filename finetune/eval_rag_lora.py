@@ -228,11 +228,42 @@ def char_bigram_f1(prediction:str, reference:str)->float:
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-14] 답 첫 줄 '근거: E2, E4' 떼기 => "근거 먼저 고르기" 학습본 채점용 (SFT 3차)
+#   => arag_core.textutil.split_evidence_line 과 같은 규칙 (이 스크립트는 ~/mlx/.venv 로 돌아 arag_core 를 못 불러옴)
+# -in : text = '근거: E2\n휴가는 … [E2].'
+# -out: selected:list|None ('근거: 없음' 이면 [], 근거 줄이 없으면 None), body:str
+#----------------------------------------------------------------------
+EVIDENCE_LINE_PATTERN = re.compile(r"^\s*근거\s*[:：]\s*(.*)$")
+
+
+def split_evidence_line(text:str):
+    first_line, separator, rest = (text or "").partition("\n")
+    match = EVIDENCE_LINE_PATTERN.match(first_line)
+    if match is None:
+        return None, text
+    selected:list = []
+    for eid in re.findall(r"E\d+", match.group(1)):
+        if eid not in selected:
+            selected.append(eid)
+    return selected, rest.strip()
+
+
+#----------------------------------------------------------------------
 # 답 하나 자동 채점
 # -in : answer = 모델 답, meta = meta_test 행, reference = 참고 정답
 # -out: result:dict (is_refusal · refusal_ok · cited · gold_hit · wrong_cites · uncited_sentences · f1 ...)
 #----------------------------------------------------------------------
 def score_one(answer:str, meta:dict, reference:str)->dict:
+    # [bong][2026-12-14] 0) 근거 먼저 고르기 줄이 있으면 떼고, 고른 번호가 맞는지 따로 셈 (참고 답도 같은 줄을 뗌)
+    selected, answer = split_evidence_line(answer)
+    _, reference = split_evidence_line(reference)
+    selection_exact = None                                    # 근거 줄이 없는 모델은 None
+    if selected is not None:
+        expected:list = []                                     # 거절 문제는 '없음' 이 정답
+        if meta["kind"] not in REFUSE_KINDS:
+            expected = list(meta["gold_eids"])
+        selection_exact = sorted(selected) == sorted(expected)
+
     # 1) 거절했는지 (공백 차이는 무시하고 거절 문장이 들어 있으면 거절로 봄)
     compact_answer = re.sub(r"\s+", "", answer)
     compact_refusal = re.sub(r"\s+", "", REFUSAL_TEXT)
@@ -277,7 +308,8 @@ def score_one(answer:str, meta:dict, reference:str)->dict:
     return {"qid": meta["qid"], "kind": meta["kind"], "should_refuse": should_refuse, "is_refusal": is_refusal,
             "refusal_ok": refusal_ok, "cited": cited, "gold_eids": gold_eids, "gold_hit": gold_hit,
             "invalid_cites": invalid_cites, "wrong_cites": wrong_cites, "sentence_count": len(sentences),
-            "uncited_sentences": uncited_sentences, "f1": round(f1, 3), "answer_chars": len(answer)}
+            "uncited_sentences": uncited_sentences, "f1": round(f1, 3), "answer_chars": len(answer),
+            "selected": selected, "selection_exact": selection_exact}       # [bong][2026-12-14]
 
 
 #----------------------------------------------------------------------
@@ -325,7 +357,17 @@ def summarize(results:list)->dict:
         f1_sum += result["f1"]
 
     answered_count = max(1, len(answered))
+
+    # [bong][2026-12-14] 근거 먼저 고르기 — 첫 줄 번호가 정답 근거와 똑같은 비율 (근거 줄을 쓴 답만)
+    line_total = 0; line_exact = 0
+    for result in results:
+        if result["selection_exact"] is not None:
+            line_total += 1
+            if result["selection_exact"]:
+                line_exact += 1
+
     return {
+        "evidence_line_total": line_total, "evidence_line_exact": line_exact,
         "refuse_total": len(refuse_items), "refused_correctly": refused_correctly,
         "answer_total": len(answer_items), "refused_wrongly": refused_wrongly,
         "answered": len(answered), "gold_hit": gold_hit, "with_wrong_cites": with_wrong,
@@ -349,7 +391,7 @@ def score(args):
     for index, row in enumerate(test_rows):
         # 같은 질문이 "답하기"와 "정답 근거 빼고 거절하기"로 두 번 들어 있어서 qid + 종류를 키로 씀
         qid = meta_rows[index]["qid"] + "|" + meta_rows[index]["kind"]
-        reference_by_qid[qid] = row["messages"][2]["content"]
+        reference_by_qid[qid] = split_evidence_line(row["messages"][2]["content"])[1]   # [bong][2026-12-14] 참고 답의 근거 줄도 뗌
         question_by_qid[qid] = row["messages"][1]["content"]     # 근거 + 질문 (운영 user 글)
         meta_by_qid[qid] = meta_rows[index]
 
@@ -363,7 +405,7 @@ def score(args):
         answer_by_qid:dict = {}
         for item in answers:
             qid = item["qid"] + "|" + item["kind"]        # 위와 같은 키 (qid + 종류)
-            answer_by_qid[qid] = item["answer"]
+            answer_by_qid[qid] = split_evidence_line(item["answer"])[1]   # [bong][2026-12-14] 판정자에게는 근거 줄 뗀 답
             results.append(score_one(item["answer"], meta_by_qid[qid], reference_by_qid[qid]))
         answers_by_label[label] = answer_by_qid
         summary = summarize(results)

@@ -26,6 +26,7 @@ from arag_core.errors import PortError
 from arag_core.formatting import format_evidence, format_facts   # [bong][2026-12-01] 공용 서식
 from arag_core.recorder import NOOP_RECORDER
 from arag_core.textutil import find_foreign_chars, find_foreign_spans, is_refusal_text   # [bong][2026-12-07] has_cjk_ideograph → 근거에 없는 외국 글자만
+from arag_core.textutil import split_evidence_line   # [bong][2026-12-14] 근거 먼저 고르기 (소형 SFT 3차)
 
 __all__ = ["GenerateConfig", "GenerateInput", "GenerateOutput", "Generate", "REFUSAL_TEXT", "is_refusal",
            "fill_refusal_text", "PROMPTS"]
@@ -176,6 +177,8 @@ class GenerateConfig:
     #   => 모델마다 맞는 프롬프트가 달라서 코드를 고치지 않고 설정에서 글을 바꾸려고
     system_prompt:str = ""          # 지시 (system 메시지)
     complex_prompt:str = ""         # complex 경로에서 지시 뒤에 덧붙이는 말 (비우면 g2 것)
+    # [bong][2026-12-14] 답 첫 줄 '근거: E2, E4' 를 떼어 낼지 — "근거 먼저 고르기" 로 학습한 소형 모델용 (기본 끔 = 예전 그대로)
+    evidence_line:bool = False
 
 
 #######################################################################################################
@@ -216,6 +219,7 @@ class GenerateOutput(Contract):
     ttft_ms: float | None = None            # 첫 토큰까지(ms)
     tps: float | None = None                # 생성 속도(토큰/초)
     prompt_version: str = PROMPT_VERSION
+    selected_evidence: list[str] | None = None   # [bong][2026-12-14] 모델이 첫 줄에 먼저 고른 근거 번호 (evidence_line 켤 때만)
 
 
 #######################################################################################################
@@ -420,7 +424,16 @@ class Generate:
                 return GenerateOutput(status="error", error=str(e))
 
             # 3) 인용 후처리
-            answer, removed = self._clean_citations(answer=result.text.strip(), evidence=inp.evidence)
+            raw_answer = result.text.strip()
+            #==============================================================
+            # [bong][2026-12-14] 근거 먼저 고르기 — 첫 줄 '근거: …' 은 떼어 따로 남기고 답만 쓴다
+            # => 떼지 않으면 '근거: E2' 줄이 사용자 답 · 거절 판정 · 인용 정리에 섞인다
+            #==============================================================
+            if self.cfg.evidence_line:
+                selected, raw_answer = split_evidence_line(raw_answer)
+                output.selected_evidence = selected
+            #==============================================================
+            answer, removed = self._clean_citations(answer=raw_answer, evidence=inp.evidence)
             output.answer = answer
             output.removed_citations = removed
             output.refused = is_refusal(answer)
