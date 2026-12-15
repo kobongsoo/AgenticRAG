@@ -1,1 +1,208 @@
 # AgenticRAG
+
+사내 규정 · 문서를 근거로 답하는 **적응형(Adaptive) Agentic RAG** 입니다.
+질문을 보고 쉬운 질문은 한 번 검색해 바로 답하고(simple), 여러 근거를 엮거나 계산해야 하는 질문은
+근거를 요약 · 통합 · 추론하고 필요하면 다시 검색한 뒤 답합니다(complex).
+
+```
+Retrieve → Analyze → Summarize → Aggregate → Reason → Generate → Verify
+```
+
+- 설계서 : [Plan/AgenticRAG_설계서_20261130.md](Plan/AgenticRAG_설계서_20261130.md)
+- 질문 · 답변 실행 방법 : [report/CLI_질문답변_실행방법_20261207.md](report/CLI_질문답변_실행방법_20261207.md)
+- 측정 · 개선 기록 : [doc/](doc/) (색인 1단계 ~ 보정 5단계, 정답률 개선 1~7회차, 생성 모델 비교 등)
+
+---
+
+## 1. 구성
+
+| 역할 | 구성 | 설정 절 |
+|---|---|---|
+| 문서 파서 | [Struct-DocParse-OCR-rust](https://github.com/kobongsoo/Struct-DocParse-OCR-rust) DLL(`struct_docparse`) **0.7.0** — 블록 + 청크 | `[parser]` |
+| 임베딩 · 리랭커 | bge-m3-ko · bge-reranker-v2-m3-ko (A30 GPU 서버 vLLM) | `[embed]` · `[rerank]` |
+| 판단 모델 | **Jev-Style 2B v4** (`jev_server`) — J0~J9 질문에 확률로 답함 (경로 · 근거 관련도 · 충분성 · 검증) | `[jev]` |
+| 생성 모델 | **qwen4-35b-a3b REAP 25% 판** (Mac `mlx_vlm.server`, 포트 8085) + q2 프롬프트 | `[llm]` · `[generate]` |
+| 요약 · 통합 모델 | **Scout scout-0.8b** — qwen4 응답으로 증류한 0.8B 요약 모델 (Mac `mlx_vlm.server`, 포트 8087). 2026-12-15 부터, 예전 qwen4 · A30 Qwen3.5-4B ([보고서](report/Scout요약모델_적용_보고서_20261215.md)) | `[llm_small]` |
+| 저장소 | MongoDB Atlas Local — `$vectorSearch` + `$search`(lucene.korean) 하이브리드, 기본 DB `agentic_rag_sdp07` | `[mongo]` |
+| 실행 기록 | 질문 · 색인마다 단계 · 시간 · 호출을 MongoDB 에 남김 (장애 때는 `logs/obs-*.jsonl` 예비 파일) | `[obs]` |
+| (선택) OKF 번들 | [OKF-WikiBuilder](https://github.com/kobongsoo/OKF-WikiBuilder) DLL 로 만든 지식 번들 색인 · 세 갈래 검색 · 목차 탐색(okf_nav) | `[okf]` · `[retrieve.okf]` |
+| (선택) 온톨로지 그래프 | 규정에서 엔티티 · 관계를 뽑아 그래프 근거를 더함 — **기본 끔** | `[graph]` |
+
+서버 주소는 모두 `config.toml` 에 있습니다.
+
+### 질문 경로 (`[routing]`)
+
+| 경로 | 언제 | 흐름 |
+|---|---|---|
+| direct | 잡담 · "넌 누구야?" 같은 질문 (J0) | 검색 없이 바로 답 |
+| simple | 단일 사실 · 절차 질문이고 근거가 적을 때 (J1 · J4) | Retrieve → Analyze → Generate → Verify |
+| complex | 그 밖 (여러 근거 · 비교 · 계산) | + Summarize → Aggregate → Reason(계산 유형만) → 부족하면 재검색 (최대 3라운드) |
+
+- simple 에서 거절했는데 근거가 충분해 보이면 complex 로 한 번 다시 갑니다(`refusal_retry`).
+- complex 는 라운드 · Jev 호출 · LLM 호출 · 시간 상한(`[agent]`)을 넘으면 바로 답을 씁니다.
+
+---
+
+## 2. 폴더
+
+| 폴더 | 내용 |
+|---|---|
+| `packages/` | 단계별 파이썬 패키지 (모노레포, 각자 `pyproject.toml`) |
+| `packages/arag_app` | CLI · 파이프라인 조립 · 평가 · 온톨로지 구축 (`python -m arag_app`) |
+| `packages/arag_core` | 공통 계약(contracts) · 포트 · 기록기 · 글 처리 |
+| `packages/arag_adapters` | 바깥 서버 연결 — MongoDB 검색 · 저장, 임베딩, 리랭커, Jev, LLM, 세 갈래 검색 |
+| `packages/arag_parse` | sdp DLL 파싱 · 정규화 · 증분 색인기 |
+| `packages/arag_query` · `arag_retrieve` · `arag_analyze` · `arag_summarize` · `arag_aggregate` · `arag_reason` · `arag_replan` · `arag_generate` · `arag_verify` | 단계 블록 하나씩 |
+| `packages/arag_okf` | OKF 번들 펼치기 · 색인 · 목차 탐색(nav) · DLL 바인딩 |
+| `packages/arag_extract` · `arag_graph` | 온톨로지 추출 · 그래프 근거 |
+| `src/agentic_rag/jev_server` | Jev 판단 서버 (A30 에 띄우는 FastAPI + Dockerfile) |
+| `tests/` | 단위 시험 (pytest) |
+| `tools/` | 측정 도구 — A30 서버 벤치, Jev 문턱 보정, Qwen 속도, 질문 추적(trace), MongoDB 확인 |
+| `eval/` | AC 판정 지침 · 평가 결과(`runs/`, git 제외) |
+| `finetune/` | 답변 모델 LoRA · SFT 실험 (결과 요약 `RAG_LORA_결과.md`) |
+| `dataset/` | 원본 문서 · 평가셋 (회사 규정이라 **git 제외**) |
+| `Plan/` · `doc/` · `report/` | 설계서 · 측정 기록 · 보고서와 사용설명서 |
+| `docker/` | vLLM 이미지 |
+
+---
+
+## 3. 준비
+
+### 3.1 설치
+
+파이썬 3.12 가상환경에 패키지를 편집 모드로 설치합니다.
+
+```bash
+cd AgenticRAG
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python -e packages/arag_core -e packages/arag_adapters -e packages/arag_parse \
+  -e packages/arag_query -e packages/arag_retrieve -e packages/arag_analyze -e packages/arag_summarize \
+  -e packages/arag_aggregate -e packages/arag_reason -e packages/arag_replan -e packages/arag_generate \
+  -e packages/arag_verify -e packages/arag_extract -e packages/arag_graph -e packages/arag_okf -e packages/arag_app
+```
+
+파서 DLL 은 `../Struct-DocParse-OCR-rust/dist/` 의 0.7.0 릴리스 묶음을 씁니다(`[parser].lib_path`, 0.7.0 보다 낮으면 시작할 때 오류).
+
+### 3.2 켜 두어야 할 서버
+
+| 서버 | 쓰임 |
+|---|---|
+| qwen4 생성 서버 (Mac, 8085) | 답 생성 · 추론 |
+| Scout 요약 서버 (Mac, 8087) | 근거 요약 · 통합 (complex 경로) |
+| 임베딩 · 리랭커 · Jev (A30) | 질문 벡터 · 재정렬 · 판단 |
+| MongoDB Atlas Local (도커, 27017) | 색인 · 실행 기록 |
+
+```bash
+mlx_vlm.server --model /Volumes/데이터/model/qwen4-35b-a3b-reap25-ssd --port 8085 --enable-thinking
+mlx_vlm.server --model /Volumes/데이터/model/scout-0.8b-sum --host 127.0.0.1 --port 8087
+```
+
+`[llm].model` · `[llm_small].model` 은 각 서버의 `--model` 값과 글자까지 같아야 합니다(다르면 요청마다 모델을 다시 불러옴). thinking 은 요청마다 끕니다.
+
+### 3.3 설정 파일
+
+- `config.toml` — 기본 설정 (모든 값에 뜻 · 단위 · 측정 근거 주석)
+- `config.local.toml` — 이 컴퓨터에서만 덮어쓸 값 (git 제외)
+- `config.*.toml` — 실험용 사본. `--config` 로 고릅니다.
+  - `config.qwen38.toml` : 생성 모델 Qwen3.8-27B (8080) + g2 프롬프트
+  - `config.reap25.toml` · `config.reap50.toml` : REAP 가지치기 판 비교
+  - `config.okf*.toml` : OKF 번들 · 세 갈래 검색 · 목차 탐색 실험
+  - `config.s2b_*.toml` : 소형(2B · 0.8B) 답변 모델 SFT 시범
+- DB 이름 우선순위 : `--db` > `config.local.toml` > `config.toml`
+
+---
+
+## 4. 쓰기
+
+모든 명령은 저장소 폴더에서 실행합니다. 공통 옵션은 `--config <파일>` · `--db <DB 이름>` 입니다.
+
+### 4.1 색인
+
+```bash
+.venv/bin/python -m arag_app index                 # 증분 색인 ([index].roots — 새 · 바뀐 문서만, 사라진 문서는 지움)
+.venv/bin/python -m arag_app index --force         # 모두 다시 (임베딩은 캐시)
+.venv/bin/python -m arag_app index --root dataset/회사문서 --no-prune
+.venv/bin/python -m arag_app status                # 문서 · 청크 수, 실패 문서
+.venv/bin/python -m arag_app obs replay-spool      # MongoDB 장애 때 쌓인 기록 예비 파일 넣기
+```
+
+### 4.2 질문하기
+
+```bash
+.venv/bin/python -m arag_app ask --mode auto "경조사 휴가는 며칠이야?"   # 질문 하나 (답 · 근거 · 단계별 시간 · 경로)
+.venv/bin/python -m arag_app chat --mode auto --no-obs                   # 대화형 (/new 새 대화 · /detail 자세히 · /quit 끝)
+```
+
+- `--mode auto` 가 운영과 같은 자동 경로입니다. `ask` 는 빼면 simple 입니다.
+- `chat` 은 이어서 묻는 질문일 때만 앞 질문을 검색 질의에 붙입니다.
+
+### 4.3 평가
+
+```bash
+.venv/bin/python -m arag_app eval run --set v2 --mode auto --name base     # 평가셋 돌리기 (끊겨도 이어서) → eval/runs/base.jsonl
+.venv/bin/python -m arag_app eval report --name base                       # 검색 · 경로 · 시간 요약
+.venv/bin/python -m arag_app eval packets --name base                      # AC 판정 묶음 만들기 (판정은 Claude, eval/ac_judge_guide.md)
+.venv/bin/python -m arag_app eval score --name base                        # AC 점수
+.venv/bin/python -m arag_app eval search --set mismatch --name s_mm        # 검색 방식 비교 (답 생성 없음)
+.venv/bin/python -m arag_app eval run --set v2 --name x --override graph.enabled=true   # 설정 한 값만 바꿔 돌리기
+```
+
+| 평가셋 | 내용 | DB |
+|---|---|---|
+| `v2` | 기본 평가셋 (회사 규정 질문 · 정답 · 근거 문서) | 기본 |
+| `mismatch` | v2 질문을 문서와 다른 낱말로 바꾼 것 (검색 강건성) | 기본 |
+| `gov` | 정부문서 새 문항 (과적합 확인용) | `agentic_rag_gov` |
+| `onto` | 다중 홉 · 열거 · 판 비교 · 상충 · 계산 · 답 없음 26문항 | 온톨로지 DB |
+
+점수는 AC(Answer Correctness = 사실 F1 0.75 + 코사인 0.25, RAGAS · DecideRAG 와 같음)입니다.
+
+### 4.4 OKF 번들 (선택)
+
+```bash
+.venv/bin/python -m arag_app build-okf [--no-llm]                          # 원본 문서 → OKF 번들 (OKF-WikiBuilder DLL, 증분)
+.venv/bin/python -m arag_app --db agentic_rag_okf index-okf --mode okf     # 번들 개념 색인 (okf | hybrid)
+.venv/bin/python -m arag_app eval nav --set v2 --name okfnav_v2            # 검색 없이 목차 · 링크를 따라 답하기
+```
+
+세 갈래 검색(원본 BM25 + 원본 벡터 + OKF 갈래) 설정과 7가지 방식 비교는 [report/세갈래검색_사용설명서_20261211.md](report/세갈래검색_사용설명서_20261211.md) 8장에 있습니다. **기본은 OKF 를 쓰지 않습니다**(`[retrieve.okf].enabled = false`).
+
+### 4.5 온톨로지 그래프 (선택, 기본 끔)
+
+```bash
+.venv/bin/python -m arag_app --db agentic_rag_onto onto build [--force] [--doc 경조사]
+.venv/bin/python -m arag_app --db agentic_rag_onto onto status | show 대표이사 | export --out eval/kg/kg.jsonl
+```
+
+### 4.6 시험
+
+```bash
+.venv/bin/python -m pytest tests -q
+```
+
+---
+
+## 5. 지금 성적 (2026-12-12 기준)
+
+| 구성 | v2 AC (90문항) | gov AC (33문항) |
+|---|---|---|
+| qwen4 원본 + q2 | 0.842 (3회 평균) | 0.753 |
+| **qwen4 REAP 25% + q2 (운영)** | **0.833** (3회 평균) | **0.766** |
+| Qwen3.8-27B + g2 | 0.818 | 0.736 |
+| OKF 혼합 색인 최고 (okf_mix2) | 0.862 (시간 +38%) | — |
+
+- REAP 25% 판은 점수 차이가 측정 흔들림 안이고 GPU 메모리를 약 4.5GB 줄여 운영 판으로 씁니다 (`../REAP`).
+- 평균 시간은 simple 약 6초, complex 약 23초이고, complex 시간의 절반 이상이 근거 요약(Summarize)입니다 → 소형 증류 모델로 바꾸는 계획은 `../Scout`.
+- 소형 답변 모델 SFT(2B · 0.8B)는 운영 이득이 없어 보류했습니다 (`../SFT`).
+
+자세한 내용은 [doc/생성모델비교_Qwen38-27B_qwen4-35B-A3B_20261207.md](doc/생성모델비교_Qwen38-27B_qwen4-35B-A3B_20261207.md) · [report/OKF_혼합색인평가_보고서_20261210.md](report/OKF_혼합색인평가_보고서_20261210.md) 를 보세요.
+
+---
+
+## 6. 관련 프로젝트
+
+| 프로젝트 | 관계 |
+|---|---|
+| `../DecideRAG` | 앞선 판 (BM25 + decide 판단). 측정값과 운영 경험을 이어받음 |
+| `../Struct-DocParse-OCR-rust` | 문서 파서 DLL |
+| `../OKF` · `../OKF-WikiBuilder` | OKF 지식 번들 생성 (지금은 WikiBuilder DLL 을 씀) |
+| `../REAP` · `../SFT` · `../Scout` | 생성 · 보조 모델 실험 |
