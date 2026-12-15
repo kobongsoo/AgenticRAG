@@ -43,3 +43,13 @@ tools/qwen_bench/results/
 
 # [bong][2026-12-07] 파서 비교 평가 전용 설정 사본 — 파일 안에 "git 에 올리지 않음" (이 맥에서만 씀)
 /config.sdp*.toml
+
+# [bong][2026-12-15] 소형 RAG SFT(s2b) · 복잡 경로 SFT 시범 산출물 — 학습 문서 원본(LH 규정 PDF) · 질문 · 정답 · 학습된 모델(21GB)
+/finetune/docs_s2b/
+/finetune/work_s2b_*/
+/finetune/out-s2b*/
+/finetune/eval_*/
+/finetune/models/
+
+# [bong][2026-12-15] 설정 파일 손 백업
+*.bak_*
