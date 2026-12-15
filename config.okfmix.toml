@@ -186,7 +186,7 @@ j2_question = "이 문서 조각이 질문과 관련된 규정이나 내용을 �
 # 서버: mlx_vlm.server --model /Volumes/데이터/model/qwen4-35b-a3b-ssd --port 8085 --enable-thinking (MTP 없음)
 #   => thinking 은 요청마다 chat_template_kwargs.enable_thinking 으로 끈다 (arag_adapters/llm.py)
 url = "http://127.0.0.1:8085/v1/chat/completions"   # 채팅 API 주소 (qwen4 서버, 포트 8085)
-model = "/Volumes/데이터/model/qwen4-35b-a3b-ssd"   # 서버의 --model 값과 글자까지 같아야 함 (다르면 요청마다 모델을 다시 불러옴)
+model = "/Volumes/데이터/model/qwen4-35b-a3b-reap25-ssd"   # 서버의 --model 값과 글자까지 같아야 함 (다르면 요청마다 모델을 다시 불러옴)  # [bong][2026-12-12] REAP 25% 판 (원본: qwen4-35b-a3b-ssd)
 concurrency = 2                # 동시에 보낼 요청 수 상한 (Mac 한 대라 크게 하면 서로 느려짐)
 temperature = 0                # 0~2 : 0 = 늘 같은 답 (평가 재현용)
 json_schema = false            # MTP 켠 서버는 response_format 을 못 받는다 (4.5.1) — false 면 프롬프트로 JSON 을 요구
@@ -300,7 +300,7 @@ distractor_prefix = "dataset/회사문서_방해문서/"   # 방해 문서 폴�
 #concurrency = 8                # vLLM 이 한 번에 묶어 처리 — 6건 동시 2.5초, A30 측정
 #json_schema = true             # vLLM 은 response_format json_schema 를 받는다 (A30 측정) — 출력 JSON 모양을 강제
 url = "http://127.0.0.1:8085/v1/chat/completions"   # [bong][2026-12-10] Mac qwen4 서버 ([llm] 과 같은 서버)
-model = "/Volumes/데이터/model/qwen4-35b-a3b-ssd"   # [llm].model 과 글자까지 같아야 함 (다르면 요청마다 모델을 다시 불러옴)
+model = "/Volumes/데이터/model/qwen4-35b-a3b-reap25-ssd"   # [llm].model 과 글자까지 같아야 함 (다르면 요청마다 모델을 다시 불러옴)  # [bong][2026-12-12] REAP 25% 판 (원본: qwen4-35b-a3b-ssd)
 concurrency = 2                # [bong][2026-12-10] Mac 한 대라 [llm] 과 같게 2
 temperature = 0                # 0 = 늘 같은 요약 (평가 재현용)
 json_schema = false            # [bong][2026-12-10] 8085 는 json_schema 를 못 받음 → 프롬프트로 JSON 을 요구
