@@ -67,7 +67,7 @@ SYSTEM_PROMPT = "너는 회사 문서에서 질문에 필요한 사실만 뽑는
 class SummarizeConfig:
     passthrough_tokens:int = 400        # 이 이하이고
     passthrough_rel:float = 0.8         # J2 가 이 이상이면 요약 없이 원문 통과 (6.4)
-    max_tokens:int = 400                # 노트 출력 상한 (250 에서 잘림 1/8 → 400, A30 측정 5.3)
+    max_tokens:int = 400                # 노트 출력 상한 (250 에서 잘림 1/8 → 400, A30 측정 5.3) — [bong][2026-12-15] 768 로 올렸다가 400 으로 되돌림 (768 은 이득 없이 느림, 잘리면 원문 통과)
     use_json_schema:bool = True         # 서버가 json_schema 를 받으면
 
 
@@ -183,7 +183,22 @@ class Summarize:
         output.tokens_in += result.tokens_in
         output.tokens_out += result.tokens_out
 
-        # JSON 꺼내기 — 못 꺼내면(잘림 등) 원문 통과 (근거를 잃지 않게)
+        #==============================================================
+        # [bong][2026-12-15] 출력이 max_tokens 에서 잘렸으면 JSON 을 꺼내 보지 않고 바로 원문 통과
+        #   => 잘린 JSON 에서는 extract_json 이 바깥 { } 를 못 닫고 안쪽 사실 {"claim","quote"} 하나를 돌려줘,
+        #      "facts" 키가 없으니 _verify 가 사실 0개짜리 빈 노트를 만들었다 (원문 통과도 안 됨)
+        #   => qwen4 Summarize 3,304건 중 296건(9%)이 잘렸고 그중 269건이 이렇게 빈 노트가 됨
+        #      (Scout/report/Scout_요약모델평가_보고서_20261215.md 7절). 사실이 많은 긴 근거일수록 잘려서 손해가 큼
+        #   => arag_extract/block.py 의 [2026-12-02] 잘림 처리와 같은 문제
+        #==============================================================
+        was_truncated = result.finish_reason == "length"
+        if was_truncated:
+            if "truncated" not in output.degraded:
+                output.degraded.append("truncated")     # 상태(status)는 바꾸지 않고 기록만 (답은 원문으로 계속 만든다)
+            return Note(eid=item.eid, passthrough=True,
+                        rejected=[{"claim": "", "quote": "", "reason": "JSON 잘림(length)"}])
+
+        # JSON 꺼내기 — 못 꺼내면 원문 통과 (근거를 잃지 않게)
         data = extract_json(result.text)
         if data is None:
             return Note(eid=item.eid, passthrough=True,

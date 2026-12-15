@@ -110,6 +110,31 @@ def test_summarize_failure_passthrough():
     assert output.notes[0].passthrough and output.degraded == ["no_summarizer"]
 
 
+#----------------------------------------------------------------------
+# [bong][2026-12-15] 출력이 max_tokens 에서 잘리면 빈 노트가 아니라 원문 통과
+# => 잘린 JSON 에서 extract_json 이 안쪽 사실 {claim, quote} 하나를 돌려줘 사실 0개 노트가 되던 버그
+#----------------------------------------------------------------------
+class TruncatedLLM(FakeLLM):
+    async def chat(self, messages, *, max_tokens, json_schema=None, thinking=False):
+        self.calls += 1
+        return LLMResult(text=self.texts.pop(0), tokens_in=10, tokens_out=400, finish_reason="length")
+
+
+def test_summarize_truncated_passthrough():
+    # 사실 두 개를 쓰다가 두 번째 사실 중간에서 잘린 응답 (바깥 { } 가 닫히지 않음)
+    truncated_answer = ('```json\n{"facts": [{"claim": "본인 결혼 경조금은 50만원", "quote": "본인 결혼 | 5 | 500,000"},'
+                        ' {"claim": "본인 결혼 휴가는 5일", "quote": "본인 결')
+    llm = TruncatedLLM([truncated_answer])
+    output = asyncio.run(Summarize(llm=llm).run(SummarizeInput(
+        question="q", evidence=[make_evidence("E1", TABLE_TEXT)])))
+    note = output.notes[0]
+    assert llm.calls == 1
+    assert note.passthrough                                 # 근거를 잃지 않고 원문으로 넘김
+    assert note.facts == []
+    assert note.rejected[0]["reason"] == "JSON 잘림(length)"
+    assert output.degraded == ["truncated"]
+
+
 #======================================================================
 # Aggregate
 #======================================================================
