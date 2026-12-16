@@ -205,7 +205,18 @@ docker compose -f docker/otel/docker-compose.yml up -d     # 개발용 Jaeger (c
 
 원문(질문 · 답 · 프롬프트)은 `[obs].level = "full"` 일 때만 span 속성에 들어갑니다. 수신기가 죽어 있어도 답변은 그대로 나갑니다.
 
-### 4.7 시험
+### 4.7 MCP 서버 — Claude Desktop · Claude Code 에서 묻기 (선택)
+
+stdio MCP 서버로 도구 `ask` · `search` · `get_source` 를 엽니다(AR-007). 보기 범위 그룹은 `--groups` 로 정하고, 그룹을 좁히면 ACL 을 못 지키는 OKF · 그래프 경로는 꺼집니다. 자세한 것은 [report/MCP서버_사용설명서_20261216.md](report/MCP서버_사용설명서_20261216.md).
+
+```bash
+uv pip install --python .venv/bin/python "mcp==2.3.0"
+claude mcp add agentic-rag -- /Volumes/데이터/project/AgenticRAG/.venv/bin/python -m arag_app --config /Volumes/데이터/project/AgenticRAG/config/config.toml mcp
+```
+
+`--groups` 는 실행하는 사람이 정하는 **보기 범위 설정**이지 보안 경계가 아닙니다(사용자별 권한은 2단계 HTTP + 토큰).
+
+### 4.8 시험
 
 ```bash
 .venv/bin/python -m pytest tests -q

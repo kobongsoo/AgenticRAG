@@ -20,6 +20,7 @@
 #          .venv/bin/python -m arag_app eval packets --name base              # AC 판정 묶음
 #          .venv/bin/python -m arag_app eval score --name base                # AC 점수
 #          .venv/bin/python -m arag_app eval ragas --name base [--judge-config 설정] [--tag r2]   # [bong][2026-12-16] AR-005 RAGAS (평가 뒤 따로)
+#          .venv/bin/python -m arag_app mcp [--groups 인사팀] [--strict-acl] [--no-obs]   # [bong][2026-12-16] AR-007 MCP 서버 (stdio)
 #          [bong][2026-12-02] 온톨로지 1단계 (온톨로지통합 설계서 5.5)
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto build [--force] [--doc 경조사] [--llm small]
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto status | show 대표이사 | export --out eval/kg/kg.jsonl
@@ -1077,6 +1078,17 @@ def build_arg_parser()->argparse.ArgumentParser:
     onto_parser.add_argument("--no-post", action="store_true", help="build: 후처리(버전 연결 · 합치기 · 상충) 건너뜀")
     onto_parser.add_argument("--out", default="", help="export: 저장할 jsonl 경로")
 
+    #==============================================================
+    # [bong][2026-12-16] AR-007 mcp — stdio MCP 서버 (ask · search · get_source)
+    #==============================================================
+    mcp_parser = commands.add_parser("mcp", help="MCP 서버 (stdio) — Claude Desktop · Code 등에서 질문 · 검색 · 원문 조회")
+    mcp_parser.add_argument("--groups", default=None,
+                            help="보기 범위 그룹, 쉼표로 여러 개 (예: 인사팀,임원). 없으면 환경변수 ARAG_MCP_GROUPS > [mcp].groups")
+    mcp_parser.add_argument("--strict-acl", action="store_true",
+                            help="그룹 제한인데 ACL 미지원 경로(OKF · 그래프)가 켜져 있으면 시작 거부 ([mcp].strict_acl 과 같음)")
+    mcp_parser.add_argument("--no-obs", action="store_true", help="실행 기록을 남기지 않음")
+    #==============================================================
+
     # obs replay-spool
     obs_parser = commands.add_parser("obs", help="실행 기록 관리")
     obs_parser.add_argument("action", choices=["replay-spool"])
@@ -1128,5 +1140,10 @@ def main():
     #-------------------------------------------------------------------
     elif args.command == "obs":
         exit_code = run_replay_spool(config=config)
+    #-------------------------------------------------------------------
+    elif args.command == "mcp":                           # [bong][2026-12-16] AR-007 MCP 서버 (stdio)
+        from .mcp_server import run_mcp                   # mcp 는 선택 설치 — 이 명령에서만 가져옴
+        exit_code = run_mcp(config=config, cli_groups=args.groups, strict=args.strict_acl,
+                            make_recorder=make_recorder, obs_enabled=not args.no_obs)
 
     sys.exit(exit_code)

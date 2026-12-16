@@ -1350,7 +1350,10 @@ class Pipeline:
                                   "chunk_ids": item.chunk_ids, "rel": item.rel, "round": item.round,
                                   "tokens": item.tokens, "text": item.text,
                                   "source": item.source,       # [bong][2026-12-02] search | graph (온톨로지 2단계 — 평가에서 그래프 근거를 가려내려고)
-                                  "version": item.version})    # [bong][2026-12-16] AR-003 판 표시
+                                  "version": item.version,     # [bong][2026-12-16] AR-003 판 표시
+                                  # [bong][2026-12-16] AR-007 MCP 응답의 구조화 출처(절 · 쪽)용 — 계약 Evidence 값 그대로
+                                  "section_id": item.section_id, "path": list(item.path),
+                                  "page_from": item.page_from, "page_to": item.page_to})
 
         answer = ""
         refused = None

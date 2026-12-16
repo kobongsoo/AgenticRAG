@@ -16,6 +16,9 @@ dependencies = ["arag_core", "arag_adapters", "arag_parse", "arag_extract", "ara
 #   uv pip install -e "packages/arag_app[ragas]"
 [project.optional-dependencies]
 ragas = ["ragas==0.4.4"]
+# [bong][2026-12-16] AR-007 선택 설치 — MCP 서버 (mcp 2.x MCPServer API, 판 고정: 1.x FastMCP 와 이름이 다름)
+#   uv pip install -e "packages/arag_app[mcp]"
+mcp = ["mcp==2.3.0"]
 
 [project.scripts]
 agentic-rag = "arag_app.cli:main"

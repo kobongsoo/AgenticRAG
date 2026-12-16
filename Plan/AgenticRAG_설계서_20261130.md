@@ -869,6 +869,19 @@ GET  /v1/admin/...    실행 기록·통계·색인 기록 조회 (15.7, 관리�
 
 - 비밀값(API 키, DB 비밀번호)은 환경변수로만 받는다. 설정 파일·로그·저장소에 쓰지 않는다.
 
+### 8.3 MCP 서버 (AR-007 1단계, 2026-12-16)
+HTTP API(8.1)보다 먼저, Claude Desktop·Claude Code 같은 MCP 클라이언트가 바로 쓰도록 **stdio MCP 서버**를 연다 (`arag_app/mcp_server.py`, `python -m arag_app mcp`).
+```
+ask(question, history?, mode?)       → {answer, refused, evidence[{eid,doc_id,title,page,section_id,section_path,text}],
+                                        citations, status{state,groups,acl_degraded,route,fallback}, run_id}
+search(query, top_k?)                → {results[{id,doc_id,title,page,section_id,section_path,score,text}], status, run_id}
+get_source(doc_id, section_id?, page?) → {doc_id,title,path,section_path,text,truncated, status{state: ok|forbidden|not_found|error}}
+```
+- 이름·모양은 사내 mpower_rag MCP(spec 024 search·fetch)에 맞춤: `results[]`, `status`, 권한 밖은 `forbidden` + "권한 없음".
+- ACL: 서버 그룹(`--groups` > `ARAG_MCP_GROUPS` > `[mcp].groups`, 공개 `all` 자동 추가)을 모든 도구에 적용. 그룹이 `["all"]`이 아니면 ACL 미지원 경로(`[retrieve.okf]`·`[okf]`·`[graph]`·모르는 enabled 절)를 끄고 벡터+BM25로만 검색, `status.acl_degraded`에 표시. `[mcp].strict_acl=true`면 시작 거부.
+- 1단계 그룹은 실행자가 정하는 **보기 범위 설정**이지 보안 경계가 아니다. 사용자별 권한(토큰→그룹)은 2단계 streamable HTTP + OAuth에서.
+- 실행 기록: run `kind="mcp"`, `tool` 필드(ask·search·get_source).
+
 ---
 
 ## 9. 설정 — `config.toml`

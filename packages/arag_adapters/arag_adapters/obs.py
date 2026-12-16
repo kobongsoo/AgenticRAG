@@ -43,7 +43,8 @@ __all__ = ["ObsWriter", "MongoRecorder", "MongoSpan", "ensure_obs_schema", "repl
 # 전역 변수들 선언
 #----------------------------------------------------------------------
 # run 종류 → 저장할 컬렉션 (질문은 runs, 색인은 index_jobs — 15.3)
-RUN_COLLECTION_BY_KIND = {"ask": "runs", "eval": "runs", "index": "index_jobs"}
+# [bong][2026-12-16] AR-007 MCP 서버 호출(mcp)도 질문처럼 runs 에 남김 (tool 이름은 run 필드로)
+RUN_COLLECTION_BY_KIND = {"ask": "runs", "eval": "runs", "index": "index_jobs", "mcp": "runs"}
 
 # 지금 실행 중인 run · span (async 작업마다 따로 보이는 변수)
 g_CURRENT_RUN = contextvars.ContextVar("arag_current_run", default=None)    # 지금 run 의 dict
