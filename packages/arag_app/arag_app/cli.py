@@ -963,6 +963,18 @@ async def run_eval_command(config:dict, args)->int:
                                              tag=args.tag, limit=args.limit)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return exit_code
+    #-------------------------------------------------------------------
+    elif args.action == "jev-calib":              # [bong][2026-12-16] AR-008 Jev 판정 성적표 (+ --fit 보정표 · 문턱 제안)
+        from .calibrate import run_jev_calib      # 이 명령일 때만 가져옴 (numpy · scipy · sklearn · matplotlib 는 선택 설치)
+        names = [name.strip() for name in args.name.split(",") if name.strip()]     # 'run1,run2' → 여러 run
+        result = run_jev_calib(config=config, names=names, fit=args.fit, out_name=args.out,
+                               calib_out=args.calib_out, j7_testset=args.j7_testset)
+        return result["exit_code"]
+    #-------------------------------------------------------------------
+    elif args.action == "jev-drift":              # [bong][2026-12-16] AR-008 운영 중 Jev 확률 분포 감시 (PSI)
+        from .calibrate import run_jev_drift
+        result = run_jev_drift(config=config, name=args.name, days=args.days, calibration_path=args.calibration)
+        return result["exit_code"]
     return 0
 
 
@@ -1051,7 +1063,8 @@ def build_arg_parser()->argparse.ArgumentParser:
 
     # [bong][2026-12-01] eval
     eval_parser = commands.add_parser("eval", help="평가")
-    eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score", "nav", "ragas"])   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005
+    eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score", "nav", "ragas",
+                                                "jev-calib", "jev-drift"])   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005 · jev-calib · jev-drift = AR-008
     eval_parser.add_argument("--set", default="v2", choices=SET_NAMES,
                              help="평가셋 ([bong][2026-12-01] onto = 온톨로지 평가셋, doc2 를 색인한 --db 에서)")
     eval_parser.add_argument("--name", required=True, help="결과 이름 (eval/runs/<이름>.jsonl)")
@@ -1066,6 +1079,13 @@ def build_arg_parser()->argparse.ArgumentParser:
     # [bong][2026-12-16] AR-005 eval ragas 옵션
     eval_parser.add_argument("--judge-config", default="", help="ragas: 채점 모델 설정 파일 ([eval.ragas.judge] 를 이 파일에서 읽음)")
     eval_parser.add_argument("--tag", default="", help="ragas: 결과 파일 꼬리표 (같은 채점 모델로 다시 돌릴 때, 예: r2)")
+    # [bong][2026-12-16] AR-008 eval jev-calib · jev-drift 옵션 (--name 은 쉼표로 여러 run: v2 run 들 + gov run)
+    eval_parser.add_argument("--fit", action="store_true", help="jev-calib: 보정용 30%% 로 판정별 보정표 + 문턱 제안(suggest.toml)")
+    eval_parser.add_argument("--out", default="", help="jev-calib: 결과 폴더 이름 eval/calib/<이름> (default=첫 run 이름)")
+    eval_parser.add_argument("--calib-out", default="", help="jev-calib: 보정표를 이 경로에도 저장 (예: config/jev_calibration/jev-v4-q4_k_m.json)")
+    eval_parser.add_argument("--j7-testset", default="", help="jev-calib: J7 라벨 시험지 jsonl (default=[eval.calib].j7_testset)")
+    eval_parser.add_argument("--days", type=int, default=7, help="jev-drift: 최근 며칠 obs 를 볼지")
+    eval_parser.add_argument("--calibration", default="", help="jev-drift: 기준 분포가 든 보정표 (default=[jev.calibration].file)")
 
     # [bong][2026-12-02] onto — 온톨로지 그래프 구축 · 현황 · 보기 · 내보내기 (온톨로지통합 설계서 5.5)
     onto_parser = commands.add_parser("onto", help="온톨로지 그래프")

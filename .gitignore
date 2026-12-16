@@ -53,3 +53,6 @@ tools/qwen_bench/results/
 
 # [bong][2026-12-15] 설정 파일 손 백업
 *.bak_*
+
+# [bong][2026-12-16] AR-008 Jev 보정 성적표 · 표본 (평가 질문 · 답이 들어 있음) — 운영 보정표는 config/jev_calibration/ 에 따로
+/eval/calib/

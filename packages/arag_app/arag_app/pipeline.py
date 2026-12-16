@@ -42,6 +42,9 @@ from arag_summarize import Summarize, SummarizeConfig, SummarizeInput
 from arag_verify import Verify, VerifyConfig, VerifyInput                      # [bong][2026-12-01] 4단계
 # [bong][2026-12-16] AR-003 판 필터 규칙 (기준일 우선순위 · 방식 · 근거 판 표시)
 from .version_policy import decide_version, fixed_date_warning, resolve_base_date, version_label
+# [bong][2026-12-16] AR-008 Jev 보정표 — 판정 id ↔ 질문 표 · [jev.calibration] 읽기
+from arag_adapters.jev import load_calibration_table
+from .jev_judges import calibration_settings, judge_questions
 
 __all__ = ["Pipeline", "make_query_text", "MODES", "attach_otel"]   # [bong][2026-12-16] AR-005 attach_otel 추가
 
@@ -275,8 +278,23 @@ class Pipeline:
                   f' 가중치 {okf_retrieve_config["weights"]} 중복 제거 {okf_retrieve_config["dedupe"]}'
                   f' ({okf_retrieve_config["dedupe_prefer"]} 우선)')   # [bong][2026-12-11]
         #==============================================================
+        #==============================================================
+        # [bong][2026-12-16] AR-008 Jev 보정표 — [jev.calibration] enabled 일 때만 (기본 끔)
+        #   => 보정표 모델 이름이 [jev].model 과 다르면 경고하고 원래 확률을 씀 (spec US2-2)
+        #==============================================================
+        calibration_table = None
+        calibration_enabled, calibration_file = calibration_settings(config=config)
+        if calibration_enabled:
+            calibration_table, calibration_warning = load_calibration_table(path=calibration_file,
+                                                                            model=config["jev"]["model"])
+            if calibration_table is None:
+                print(f'[warn]Jev 보정표 안 씀:{calibration_warning}')
+            else:
+                print(f'*Jev 보정표:{calibration_file}')
         jev = JevHttpDecider(url=config["jev"]["url"], model=config["jev"]["model"],
-                             timeout_sec=config["jev"]["timeout_sec"], recorder=recorder)
+                             timeout_sec=config["jev"]["timeout_sec"], recorder=recorder,
+                             calibration=calibration_table, judge_questions=judge_questions(config=config))
+        #==============================================================
         llm_config = config["llm"]
         qwen_large = OpenAICompatLLM(url=llm_config["url"], model=llm_config["model"],
                                      concurrency=llm_config["concurrency"], temperature=llm_config["temperature"],

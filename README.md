@@ -216,7 +216,19 @@ claude mcp add agentic-rag -- /Volumes/데이터/project/AgenticRAG/.venv/bin/py
 
 `--groups` 는 실행하는 사람이 정하는 **보기 범위 설정**이지 보안 경계가 아닙니다(사용자별 권한은 2단계 HTTP + 토큰).
 
-### 4.8 시험
+### 4.8 Jev 확률 보정 (선택, 기본 끔)
+
+판정(J2 · J6 · J7 · J9)마다 Jev 확률이 실제 맞을 비율과 맞도록 보정표(온도 스케일링 · Platt)를 만들고, 운영 중에는 정답 없이 분포만 감시합니다(AR-008). 자세한 것은 [report/Jev보정_사용설명서_20261216.md](report/Jev보정_사용설명서_20261216.md).
+
+```bash
+uv pip install -e "packages/arag_app[calib]"
+.venv/bin/python -m arag_app eval jev-calib --name RUN_V2A,RUN_V2B,RUN_GOV --fit --calib-out config/jev_calibration/jev-v4-q4_k_m.json
+.venv/bin/python -m arag_app eval jev-drift --name drift_today --days 7
+```
+
+보정표를 켜는 것(`[jev.calibration].enabled = true`)과 문턱 재확정은 같은 릴리스에서 합니다 — 켜면 `[jev.thresholds]` 의 뜻이 "보정된 확률 기준"으로 바뀝니다.
+
+### 4.9 시험
 
 ```bash
 .venv/bin/python -m pytest tests -q

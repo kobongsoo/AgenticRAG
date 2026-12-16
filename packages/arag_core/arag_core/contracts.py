@@ -99,6 +99,8 @@ class Decision(Contract):
     p_true: float | None = None             # yes 확률 (yes/no 판단)
     probs: dict[str, float] = {}            # 선택지 → 확률 (다중선택 판단)
     service_ms: float = 0.0                 # 서버 계산 시간
+    # [bong][2026-12-16] AR-008 보정 전 원래 yes 확률 — 보정표를 적용했을 때만 채움 (p_true 는 보정된 값)
+    p_raw: float | None = None
 
 
 #######################################################################################################

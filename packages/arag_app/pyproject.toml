@@ -19,6 +19,9 @@ ragas = ["ragas==0.4.4"]
 # [bong][2026-12-16] AR-007 선택 설치 — MCP 서버 (mcp 2.x MCPServer API, 판 고정: 1.x FastMCP 와 이름이 다름)
 #   uv pip install -e "packages/arag_app[mcp]"
 mcp = ["mcp==2.3.0"]
+# [bong][2026-12-16] AR-008 선택 설치 — eval jev-calib · jev-drift (보정 맞춤 · AUROC 확인 · 신뢰도 도표)
+#   uv pip install -e "packages/arag_app[calib]"
+calib = ["numpy>=1.26", "scipy>=1.11", "scikit-learn>=1.4", "matplotlib>=3.8"]
 
 [project.scripts]
 agentic-rag = "arag_app.cli:main"
