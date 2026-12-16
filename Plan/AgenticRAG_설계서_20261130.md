@@ -338,7 +338,11 @@ with DocParser(LIB_PATH, SDP_OPEN) as p:
   content_hash: "…", pages: 12, status: "ok" | "failed" | "partial",
   parser: "struct_docparse 0.5.0", blocks_version: 8, chunk_version: 2, chunk_format: "md",
   acl: { groups: ["hr", "all"], users: [] }, card: "인사규정 — 제1장 총칙 · 제2장 채용 …",
-  card_embedding: [/* 1024 */], indexed_at: ISODate(), updated_at: ISODate() }
+  card_embedding: [/* 1024 */], indexed_at: ISODate(), updated_at: ISODate(),
+  // [2026-12-16 AR-003] 판 메타 — 제목(규정 이름 · 시행일)으로 같은 규정의 판을 묶어 색인 끝에 계산
+  // 판이 2개 이상인 규정만 값이 있고, 나머지는 모두 null (필드는 늘 있어야 한다 — 없으면 판 필터에서 빠짐)
+  version_group: "동호회규정" | null, valid_from: "2011-06-01" | null,
+  valid_to: "2025-03-31" | null /* 다음 판 시행일 전날 */, superseded_by: "d_…" | null }
 
 // chunks — 검색 단위(자식)
 { _id: "d_3f2a…:12", doc_id: "d_3f2a…", no: 12, section_id: 9,
@@ -348,7 +352,8 @@ with DocParser(LIB_PATH, SDP_OPEN) as p:
   text: "[인사규정 > 제9조 …]\n③ …",            // 임베딩·LLM 입력 그대로
   text_morph: "인사 규정 제 9 조 안전 사고 …",     // [선택] Kiwi 형태소
   embedding: [/* 1024 float32 */],
-  acl_groups: ["hr", "all"], format: "docx", doc_title: "인사규정", updated_at: ISODate() }
+  acl_groups: ["hr", "all"], format: "docx", doc_title: "인사규정", updated_at: ISODate(),
+  version_group, valid_from, valid_to, superseded_by }   // [2026-12-16 AR-003] 문서 판 메타 복사 (검색 필터용)
 
 // sections — 부모 절 (doc_id, section_id)
 { _id: "d_3f2a…:9", doc_id: "d_3f2a…", section_id: 9, path: [...], nos: [11, 12, 13],
@@ -373,14 +378,17 @@ with DocParser(LIB_PATH, SDP_OPEN) as p:
       quantization: "scalar" },                           // [제안] 100만 청크 이상에서 메모리 1/4
     { type: "filter", path: "acl_groups" },
     { type: "filter", path: "doc_id" },
-    { type: "filter", path: "format" } ] } }
+    { type: "filter", path: "format" },
+    { type: "filter", path: "valid_from" },               // [2026-12-16 AR-003] 판 필터
+    { type: "filter", path: "valid_to" } ] } }
 
 // 전문 검색 인덱스 (chunks)
 { name: "chunks_text", type: "search",
   definition: { mappings: { dynamic: false, fields: {
     text:       { type: "string", analyzer: "lucene.korean" },
     doc_title:  { type: "string", analyzer: "lucene.korean" },
-    acl_groups: { type: "token" }, doc_id: { type: "token" } } } } }
+    acl_groups: { type: "token" }, doc_id: { type: "token" },
+    valid_from: { type: "token" }, valid_to: { type: "token" } } } } }   // [2026-12-16 AR-003] 'YYYY-MM-DD' 사전순 = 날짜순
 
 // 일반 인덱스
 db.chunks.createIndex({ doc_id: 1, section_id: 1, no: 1 })
@@ -408,6 +416,11 @@ db.chunks.aggregate([
 ```
 - **ACL은 검색 단계에서 거른다.** 권한 없는 청크는 Analyze · Summarize · Generate 어디에도 들어가지 않는다.
 - 재검색에서 문서를 좁힐 때는 `filter` 에 `doc_id: { $in: [...] }` 를 더한다.
+- **[2026-12-16 AR-003] 판 필터도 검색 단계에서 건다** (옛 판이 상위 K 자리를 차지하지 않게). 기준일 d 에 대해
+  `$or: [{valid_from: null}, {$and: [{valid_from: {$lte: d}}, {$or: [{valid_to: null}, {valid_to: {$gte: d}}]}]}]`,
+  전문 쪽은 같은 뜻의 `compound`(`equals null` · `range`). 판 묶음 밖 청크(null)는 늘 통과한다.
+  기존 DB 는 `versions --apply` 가 인덱스 정의에 두 필드를 더하고(데이터 그대로, mongot 재구축) 판 메타를 채운다.
+  판 메타가 덜 채워진 DB 에서는 조립기가 필터를 저절로 끈다(빈 결과 방지).
 
 #### 4.3.5 개발 0단계 확인 결과 [측정 2026-11-30]
 - **환경:** Mac(Apple Silicon) · colima(4CPU · 6GB) 위 `mongodb/mongodb-atlas-local:latest` → **MongoDB 9.0.8** (mongot 포함). 시험 도구 `tools/mongo_check/mongo_check.py` (`load` · `search`).
@@ -688,6 +701,14 @@ class AgentState:
 - 4.3.4 혼합 검색: 벡터 30 + 전문 30 → RRF → 상위 30 → 리랭커 → 상위 10.
 - 재검색 라운드는 질의마다 상위 5, 새 청크 최대 10(이미 `seen_chunks` 인 것 제외).
 - `body_hash` 가 같은 청크는 검색 결과에서 하나만 남긴다(사본·개정 전후 문서, 연동 설명서 "중복 청크 알아보기"). 남기는 쪽은 `updated_at` 이 최신인 문서. 버린 쪽 문서명은 Evidence에 `also_in` 으로 남긴다.
+- **[2026-12-16 AR-003] 판 필터** (`[retrieve].version_filter = "current"` 기본, `"all"` = 끔). 조립기가 질문마다 정한다.
+  - 기준일 = 질문 속 기준일(`resolve_as_of`, 예: "2020년 기준" → 2020-12-31) > `[retrieve].version_today` > `[graph].today` > 오늘.
+  - 방식 = 판 비교 질문("예전과 뭐가 바뀌었어?", 또는 날짜 + `때도 · 당시에도 · 그때도`) → `all`(두 판 모두), 질문에 날짜 → `as_of`, 그 밖 → `current`. DB 에 판 메타가 없으면 `off`.
+  - 근거 줄에 판 표시: `[E1] 07.동호회규정_25.04.01 (2025-04-01 시행 · 현행) > …` (판 묶음 문서만, 상태 글은 그래프 `STATUS_LABEL`).
+  - 실행 기록 retrieve 단계 `version` span · 평가 행 `version` 에 방식 · 기준일 · 출처(question | retrieve | graph | today) · 걸러진 문서를 남긴다.
+  - 평가는 `[eval.version_today]`(onto = 2026-12-01)로 기준일을 고정해 실행 날짜와 상관없이 같은 판이 걸러진다.
+  - 판 규칙(묶기 · 잇기 · 상태)은 `arag_extract/versions.py` 하나 — 그래프 구축(kgbuild)과 일반 색인이 같이 쓴다.
+  - 백로그 AR-004 "규정 개정 타임라인" 은 이 기능에 합쳤다 (근거 판 표시가 "어느 것이 언제부터 유효한지" 를 보여 줌). OKF 부분 재빌드 · 문서중앙화 판 이벤트는 범위 밖.
 
 ### 6.3 Analyze (검색 결과 분석)
 1. 새 청크마다 **J2**(관련성). `p < 0.2` 는 버린다. — 해설의 "문서 D(서버 백업)는 관련이 적다"를 확률로 가린다.

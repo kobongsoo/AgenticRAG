@@ -423,6 +423,7 @@ async def run_eval(config:dict, set_name:str, name:str, limit:int=0, generate:bo
     kwargs = {}
     if recorder is not None:
         kwargs["recorder"] = recorder
+    overrides = eval_version_overrides(config=config, set_name=set_name, overrides=overrides)   # [bong][2026-12-16] AR-003
     pipeline = Pipeline.from_config(config, overrides=overrides, **kwargs)
     print(f'*평가:{set_name} {len(items)}문항 (이미 {len(done_ids)}) → {out_path}')
 
@@ -447,6 +448,33 @@ async def run_eval(config:dict, set_name:str, name:str, limit:int=0, generate:bo
         await pipeline.aclose()
 
     return out_path
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-003 평가 판 기준일 고정 => [eval.version_today] 에 이 평가셋 날짜가 있으면 [retrieve].version_today 로
+#   => 평가셋을 만든 날 기준으로 판 상태를 보게 해서, 실행 날짜가 바뀌어도 같은 판이 걸러진다 (spec SC-004 · plan 결정 5)
+#   => 설정 파일이나 --override 로 version_today 를 이미 줬으면 그 값을 그대로 쓴다
+# -in : config, set_name = 'onto', overrides = {"retrieve": {...}} 또는 None
+# -out: overrides:dict (복사본 — 받은 dict 는 바꾸지 않음)
+#----------------------------------------------------------------------
+# 설정에 [eval.version_today] 가 없을 때 쓰는 기본 기준일 — 평가셋을 만든 날 (onto 는 2026-12-01 에 만듦)
+#   => 설정 파일 없이도 평가 결과가 실행 날짜에 따라 바뀌지 않게 함
+DEFAULT_EVAL_VERSION_TODAY = {"onto": "2026-12-01"}
+
+
+def eval_version_overrides(config:dict, set_name:str, overrides:dict|None)->dict:
+    result:dict = {}
+    for section_name, values in (overrides or {}).items():
+        result[section_name] = dict(values)
+
+    fixed_dates = config.get("eval", {}).get("version_today", DEFAULT_EVAL_VERSION_TODAY)   # {"onto": "2026-12-01", …} (설정에 없으면 기본값)
+    fixed_date = fixed_dates.get(set_name, "")
+    retrieve_values = result.get("retrieve", {})
+    already_set = bool(retrieve_values.get("version_today") or config.get("retrieve", {}).get("version_today"))
+    if fixed_date and not already_set:
+        result.setdefault("retrieve", {})["version_today"] = fixed_date
+        print(f'*판 기준일 고정:{fixed_date} ([eval.version_today].{set_name})')
+    return result
 
 
 #----------------------------------------------------------------------
@@ -495,6 +523,9 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
         "refusal_retry": result.get("refusal_retry"),          # [bong][2026-12-01] 4회차
         "graph": result.get("graph"),                          # [bong][2026-12-02] 온톨로지 2단계 — 그래프 사실 수 · 신호 · 기준일 (켰을 때만)
         "evidence_sources": [evidence.get("source", "search") for evidence in result["evidence"]],   # [bong][2026-12-02] search | graph
+        # [bong][2026-12-16] AR-003 판 필터 — 방식 · 기준일 · 출처 · 걸러진 문서, 근거마다 판 표시
+        "version": result.get("version"),
+        "evidence_versions": [evidence.get("version", "") for evidence in result["evidence"]],
     })
     return row
 

@@ -114,6 +114,8 @@ class SearchStore(Protocol):
     # -in : groups = ['all']   (ACL — 이 그룹이 볼 수 있는 청크만)
     # -option : doc_ids = 문서 좁히기 (재검색)
     # -option : limit = 후보 수 (default=30)
+    # -option : version_date = [bong][2026-12-16] AR-003 판 필터 기준일 'YYYY-MM-DD' — 이 날 유효한 판 청크만
+    #           (판 묶음 밖 청크는 늘 통과). 판 필터를 안 쓰는 호출은 이 인자를 넘기지 않는다 (선택 기능)
     # -out: hits:list[ChunkRef] (순위 순)
     #------------------------------------------------------------------
     async def search(self, query_text:str, query_vector:list[float], groups:list[str], *,

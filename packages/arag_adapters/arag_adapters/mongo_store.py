@@ -32,6 +32,9 @@ __all__ = ["MongoIndexStore"]   # from arag_adapters import * 로 내보낼 이�
 #----------------------------------------------------------------------
 INDEX_WAIT_SEC = 300        # 검색 인덱스가 질의 가능해질 때까지 최대 대기(초)
 CACHE_READ_BATCH = 500      # 임베딩 캐시를 한 번에 몇 개씩 읽을지 ($in 이 너무 길어지지 않게)
+# [bong][2026-12-16] AR-003 판 필터 — 검색 인덱스에 filter 로 올릴 판 필드, 문서 · 청크에 저장하는 판 필드
+VERSION_FILTER_FIELDS = ["valid_from", "valid_to"]
+VERSION_META_FIELDS = ["version_group", "valid_from", "valid_to", "superseded_by"]
 
 
 #######################################################################################################
@@ -104,36 +107,97 @@ class MongoIndexStore:
 
         models:list = []
 
+        vector_definition = self.vector_definition(embed_dim=embed_dim)
+        text_definition = self.text_definition()
+
         # 벡터 인덱스 — 1024차원 cosine, ACL · 문서 · 형식으로 거를 수 있게 (4.3.3)
         if self.vector_index not in existing_names:
-            vector_definition = {
-                "fields": [
-                    {"type": "vector", "path": "embedding", "numDimensions": embed_dim, "similarity": "cosine"},
-                    {"type": "filter", "path": "acl_groups"},
-                    {"type": "filter", "path": "doc_id"},
-                    {"type": "filter", "path": "format"},
-                ]
-            }
             models.append(SearchIndexModel(definition=vector_definition, name=self.vector_index, type="vectorSearch"))
 
         # 전문 인덱스 — lucene.korean (Nori 형태소). ACL · 문서는 token 으로 거른다
         if self.text_index not in existing_names:
-            text_definition = {
-                "mappings": {
-                    "dynamic": False,
-                    "fields": {
-                        "text": {"type": "string", "analyzer": self.text_analyzer},
-                        "doc_title": {"type": "string", "analyzer": self.text_analyzer},
-                        "acl_groups": {"type": "token"},
-                        "doc_id": {"type": "token"},
-                    },
-                }
-            }
             models.append(SearchIndexModel(definition=text_definition, name=self.text_index, type="search"))
 
         if len(models) > 0:
             await self.db.chunks.create_search_indexes(models)
             print(f'*검색 인덱스 만듦:{[model.document["name"] for model in models]}')
+
+        #==============================================================
+        # [bong][2026-12-16] AR-003 이미 있는 인덱스에 판 필드(valid_from · valid_to)가 없으면 정의만 바꾼다
+        #   => 색인 데이터는 그대로, mongot 가 인덱스를 다시 만든다 (그동안은 옛 인덱스로 검색됨)
+        #==============================================================
+        if self.vector_index in existing_names or self.text_index in existing_names:
+            await self.ensure_version_filter_fields(embed_dim=embed_dim)
+        #==============================================================
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-16] 벡터 인덱스 정의 (AR-003 판 필드 valid_from · valid_to 를 filter 로 추가)
+    # -in : embed_dim = 1024
+    # -out: definition:dict
+    #------------------------------------------------------------------
+    def vector_definition(self, embed_dim:int)->dict:
+        fields:list = [
+            {"type": "vector", "path": "embedding", "numDimensions": embed_dim, "similarity": "cosine"},
+            {"type": "filter", "path": "acl_groups"},
+            {"type": "filter", "path": "doc_id"},
+            {"type": "filter", "path": "format"},
+        ]
+        for field_name in VERSION_FILTER_FIELDS:
+            fields.append({"type": "filter", "path": field_name})     # 판 필터 ($vectorSearch filter 에서 범위 · null 비교)
+        return {"fields": fields}
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-16] 전문 인덱스 정의 (AR-003 판 필드를 token 으로 — range · equals(null) 로 거름)
+    # -out: definition:dict
+    #------------------------------------------------------------------
+    def text_definition(self)->dict:
+        fields:dict = {
+            "text": {"type": "string", "analyzer": self.text_analyzer},
+            "doc_title": {"type": "string", "analyzer": self.text_analyzer},
+            "acl_groups": {"type": "token"},
+            "doc_id": {"type": "token"},
+        }
+        for field_name in VERSION_FILTER_FIELDS:
+            fields[field_name] = {"type": "token"}                   # 'YYYY-MM-DD' 글자라 사전순 = 날짜순
+        return {"mappings": {"dynamic": False, "fields": fields}}
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-16] 이미 있는 검색 인덱스에 판 필드가 없으면 정의를 바꾸기 (AR-003)
+    # -in : embed_dim = 1024
+    # -out: changed:list = 정의를 바꾼 인덱스 이름
+    #------------------------------------------------------------------
+    async def ensure_version_filter_fields(self, embed_dim:int)->list:
+        changed:list = []
+        cursor = await self.db.chunks.list_search_indexes()
+        async for index_info in cursor:
+            index_name = index_info["name"]
+            definition = index_info.get("latestDefinition") or {}
+            #-------------------------------------------------------------------
+            if index_name == self.vector_index:
+                filter_paths:list = []
+                for field in definition.get("fields", []):
+                    if field.get("type") == "filter":
+                        filter_paths.append(field.get("path"))
+                has_all = True
+                for field_name in VERSION_FILTER_FIELDS:
+                    if field_name not in filter_paths:
+                        has_all = False
+                if not has_all:
+                    await self.db.chunks.update_search_index(index_name, self.vector_definition(embed_dim=embed_dim))
+                    changed.append(index_name)
+            #-------------------------------------------------------------------
+            elif index_name == self.text_index:
+                mapped_fields = (definition.get("mappings") or {}).get("fields") or {}
+                has_all = True
+                for field_name in VERSION_FILTER_FIELDS:
+                    if field_name not in mapped_fields:
+                        has_all = False
+                if not has_all:
+                    await self.db.chunks.update_search_index(index_name, self.text_definition())
+                    changed.append(index_name)
+        if len(changed) > 0:
+            print(f'*검색 인덱스에 판 필드 추가(다시 만드는 중):{changed}')
+        return changed
 
     #------------------------------------------------------------------
     # 검색 인덱스 2개가 질의 가능(queryable)해질 때까지 기다림
@@ -148,7 +212,11 @@ class MongoIndexStore:
             ready_by_name:dict = {}
             cursor = await self.db.chunks.list_search_indexes()
             async for index_info in cursor:
-                ready_by_name[index_info["name"]] = index_info.get("queryable", False)
+                # [bong][2026-12-16] AR-003 정의를 바꾸면 다시 만드는 동안 queryable 은 True(옛 인덱스)지만 status 가 READY 가 아니다
+                #   => 새 정의(판 필드)로 검색하려면 READY 까지 기다려야 한다 (status 가 없으면 queryable 만 봄)
+                is_queryable = index_info.get("queryable", False) is True
+                is_status_ready = index_info.get("status", "READY") == "READY"
+                ready_by_name[index_info["name"]] = is_queryable and is_status_ready
 
             # 모두 준비됐는지
             all_ready = True
@@ -273,6 +341,98 @@ class MongoIndexStore:
                 await self.db.chunks.delete_many({"doc_id": doc_id}, session=session)
                 await self.db.sections.delete_many({"doc_id": doc_id}, session=session)
                 await self.db.documents.delete_one({"_id": doc_id}, session=session)
+
+    #==================================================================
+    # [bong][2026-12-16] AR-003 판 메타 — 문서 · 청크의 version_group · valid_from · valid_to · superseded_by
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # 판 계산에 쓸 문서 목록 (모든 문서 — 다시 파싱하다 실패한 문서도 이전 판 청크가 검색되므로 넣는다)
+    # -out: docs:list = [{"_id", "title", "path", "status", "counts", "version_group", "valid_from", "valid_to", "superseded_by"}, …]
+    #------------------------------------------------------------------
+    async def list_version_docs(self)->list:
+        projection:dict = {"title": 1, "path": 1, "status": 1, "counts": 1}
+        for field_name in VERSION_META_FIELDS:
+            projection[field_name] = 1
+        cursor = self.db.documents.find({}, projection)
+        return await cursor.to_list()
+
+    #------------------------------------------------------------------
+    # 판 필터를 켜도 되는지 => 검색 인덱스 두 개에 판 필드가 있고, 판 필드가 빠진 청크가 없어야 한다
+    #   => 하나라도 빠지면 $vectorSearch 가 오류를 내거나(인덱스) 청크가 몽땅 빠진다(필드 없음)
+    # -out: (ready:bool, reason:str) = (True, '') | (False, '판 필드 없는 청크 2443개 …')
+    #------------------------------------------------------------------
+    async def version_filter_ready(self)->tuple:
+        # 1) 검색 인덱스 정의에 판 필드가 있는지
+        vector_ok = False
+        text_ok = False
+        cursor = await self.db.chunks.list_search_indexes()
+        async for index_info in cursor:
+            definition = index_info.get("latestDefinition") or {}
+            # 다시 만드는 중(READY 아님)이면 지금 쓰이는 것은 옛 정의 → 아직 준비 안 됨
+            if index_info.get("status", "READY") != "READY":
+                continue
+            #-------------------------------------------------------------------
+            if index_info["name"] == self.vector_index:
+                filter_paths:list = []
+                for field in definition.get("fields", []):
+                    if field.get("type") == "filter":
+                        filter_paths.append(field.get("path"))
+                vector_ok = True
+                for field_name in VERSION_FILTER_FIELDS:
+                    if field_name not in filter_paths:
+                        vector_ok = False
+            #-------------------------------------------------------------------
+            elif index_info["name"] == self.text_index:
+                mapped_fields = (definition.get("mappings") or {}).get("fields") or {}
+                text_ok = True
+                for field_name in VERSION_FILTER_FIELDS:
+                    if field_name not in mapped_fields:
+                        text_ok = False
+        if not vector_ok or not text_ok:
+            return False, f'검색 인덱스에 판 필드 없음 (벡터 {vector_ok} · 전문 {text_ok})'
+
+        # 2) 판 필드가 빠진 청크
+        missing_chunks = await self.db.chunks.count_documents({"valid_from": {"$exists": False}})
+        if missing_chunks > 0:
+            return False, f'판 필드 없는 청크 {missing_chunks}개'
+        return True, ""
+
+    #------------------------------------------------------------------
+    # 판 메타 쓰기 => 문서마다 값이 바뀌었거나 청크에 필드가 없으면 documents · chunks 를 함께 바꾼다
+    #   => 청크에 필드가 아예 없으면 검색 필터({valid_from: null})에 안 잡혀 빠지므로, 판 묶음 밖 문서도 null 을 꼭 쓴다
+    # -in : meta_by_doc = {doc_id: {"version_group", "valid_from", "valid_to", "superseded_by"}}
+    # -out: changed:list = 값을 바꾼 doc_id 목록
+    #------------------------------------------------------------------
+    async def update_version_meta(self, meta_by_doc:dict)->list:
+        changed:list = []
+        if len(meta_by_doc) == 0:
+            return changed
+
+        # 1) 지금 저장된 값
+        stored_by_doc:dict = {}
+        for row in await self.list_version_docs():
+            stored_by_doc[row["_id"]] = row
+
+        # 2) 판 필드가 빠진 청크가 있는 문서 (새로 넣은 청크 · 기능 도입 전 색인)
+        docs_missing_fields = set(await self.db.chunks.distinct("doc_id", {"valid_from": {"$exists": False}}))
+
+        # 3) 바뀐 문서만 쓰기
+        for doc_id, meta in meta_by_doc.items():
+            stored = stored_by_doc.get(doc_id, {})
+            is_same = True
+            for field_name in VERSION_META_FIELDS:
+                if field_name not in stored or stored.get(field_name) != meta.get(field_name):
+                    is_same = False
+            if is_same and doc_id not in docs_missing_fields:
+                continue
+            fields:dict = {}
+            for field_name in VERSION_META_FIELDS:
+                fields[field_name] = meta.get(field_name)            # None 도 그대로 쓴다 (필터 통과용 null)
+            await self.db.documents.update_one({"_id": doc_id}, {"$set": fields})
+            await self.db.chunks.update_many({"doc_id": doc_id}, {"$set": fields})
+            changed.append(doc_id)
+        return changed
 
     #------------------------------------------------------------------
     # 개수 세기 (확인용)

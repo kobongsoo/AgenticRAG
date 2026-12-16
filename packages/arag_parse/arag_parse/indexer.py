@@ -7,6 +7,9 @@
 #   4) 부모 절(sections) · 문서 카드(card) 만들기
 #   5) 트랜잭션으로 documents · chunks · sections 교체
 #   6) 폴더에서 사라진 문서는 색인에서 지움 (prune)
+#   7) [bong][2026-12-16] AR-003 판 메타 다시 계산 — 같은 규정의 판 묶음이 바뀌면(추가 · 삭제 · 개정) 묶음 전체를 고침
+#      => 판 계산 함수는 조립기가 넣어 준다 (version_planner = arag_extract.versions.compute_document_versions)
+#         블록 패키지끼리 import 하지 않는다는 규칙(설계서 16.7) 때문에 여기서 직접 import 하지 않는다
 # - 바깥(모델 · DB · 기록)은 포트로만 부른다: Embedder · IndexStore · Recorder (설계서 16.2)
 #----------------------------------------------------------------------
 
@@ -65,8 +68,11 @@ class Indexer:
     # -in : store = IndexStore 포트 (MongoIndexStore)
     # -in : config = IndexerConfig
     # -option : recorder = Recorder 포트 (default=아무것도 안 함)
+    # -option : version_planner = [bong][2026-12-16] AR-003 판 메타 계산 함수 (default=None → 판 메타 안 씀)
+    #           docs:list[{"_id","title"}] → {doc_id: {"version_group","valid_from","valid_to","superseded_by"}}
     #------------------------------------------------------------------
-    def __init__(self, parser:DocParserWrapper, embedder, store, config:IndexerConfig, recorder=NOOP_RECORDER):
+    def __init__(self, parser:DocParserWrapper, embedder, store, config:IndexerConfig, recorder=NOOP_RECORDER,
+                 version_planner=None):
         assert parser is not None, f'parser is empty'
         assert embedder is not None, f'embedder is empty'
         assert store is not None, f'store is empty'
@@ -78,6 +84,7 @@ class Indexer:
         self.config = config
         self.recorder = recorder
         self.port_down_error:str = ""   # [bong][2026-12-01] 임베딩 서버가 안 되면 여기에 이유를 적고 색인을 멈춘다
+        self.version_planner = version_planner   # [bong][2026-12-16] AR-003 판 메타 계산 함수 (None 이면 안 씀)
 
     #==================================================================
     # 1부. 전체 흐름
@@ -126,8 +133,18 @@ class Indexer:
                                                        job_id=job_id)
             results.extend(removed_results)
 
+        #==============================================================
+        # [bong][2026-12-16] 3-1) AR-003 판 메타 다시 계산 — 중단했으면 하지 않는다 (다음 실행 때 함)
+        #   => 문서 하나가 바뀌어도 같은 규정의 다른 판 상태가 바뀌므로 늘 전체를 다시 계산하고, 바뀐 문서만 쓴다
+        #==============================================================
+        version_changed:list = []
+        if self.version_planner is not None and not is_aborted:
+            version_changed = await self.refresh_version_meta()
+        #==============================================================
+
         # 4) 합계
         summary = self._summarize(job_id=job_id, files=files, results=results)
+        summary["version_changed"] = version_changed     # [bong][2026-12-16] 판 메타를 바꾼 문서 id
         summary["aborted"] = self.port_down_error      # [bong][2026-12-01] 중단 이유 ('' = 끝까지 함)
         job_status = "ok"
         if summary["failed"] > 0:
@@ -333,6 +350,17 @@ class Indexer:
         }
         document.update(self.document_extra(abs_path=abs_path, rel_path=rel_path))   # [bong][2026-12-09] 하위 클래스 추가 필드
 
+        #==============================================================
+        # [bong][2026-12-16] AR-003 판 필드 자리 — 새 청크도 처음부터 null 을 가진다
+        #   => 필드가 아예 없으면 검색 필터({valid_from: null})에 안 잡혀 빠지므로. 실제 값은 색인 끝(3-1)에 채운다
+        #==============================================================
+        if self.version_planner is not None:
+            empty_meta = {"version_group": None, "valid_from": None, "valid_to": None, "superseded_by": None}
+            document.update(empty_meta)
+            for chunk_row in chunk_rows:
+                chunk_row.update(empty_meta)
+        #==============================================================
+
         # 5) 트랜잭션으로 교체
         write_start = time.perf_counter()
         with self.recorder.span("write", stage="index", kind="db") as span:
@@ -477,6 +505,27 @@ class Indexer:
             print(f'\t[지움] {existing_path}')
 
         return results
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-16] AR-003 판 메타 다시 계산 => 모든 문서 제목으로 판 묶음을 다시 만들고, 바뀐 문서만 documents · chunks 에 씀
+    #   예) 2025판 삭제 → 2012판 valid_to · superseded_by 가 None 으로 (현행이 됨)
+    # -out: changed:list = 판 메타를 바꾼 doc_id
+    #------------------------------------------------------------------
+    async def refresh_version_meta(self)->list:
+        start_time = time.perf_counter()
+        docs = await self.store.list_version_docs()
+        meta_by_doc = self.version_planner(docs)
+        changed = await self.store.update_version_meta(meta_by_doc)
+
+        # 판 묶음 수 (확인용 출력)
+        groups:set = set()
+        for meta in meta_by_doc.values():
+            if meta.get("version_group"):
+                groups.add(meta["version_group"])
+        elapsed_ms = (time.perf_counter() - start_time) * 1000
+        print(f'*판 메타:문서 {len(meta_by_doc)}개 · 판 묶음 {len(groups)}개 {sorted(groups)} · 바꾼 문서 {len(changed)}개'
+              f' ({elapsed_ms:.0f}ms)')
+        return changed
 
     #------------------------------------------------------------------
     # 문서 하나 결과를 index_events 에 기록

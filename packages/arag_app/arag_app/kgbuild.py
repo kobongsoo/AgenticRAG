@@ -29,13 +29,14 @@ import math
 import os
 import re
 import time
-from datetime import date, timedelta
 
 import yaml      # pip install PyYAML
 
 from arag_adapters import BgeEmbedder, JevHttpDecider, MongoGraphStore, OpenAICompatLLM
 from arag_extract import Extract, ExtractConfig, ExtractInput, ExtractSection
 from arag_extract.block import PROMPT_VERSION as EXTRACT_PROMPT_VERSION   # 프롬프트 판 (바뀌면 다시 추출)
+# [bong][2026-12-16] AR-003 판 잇기 규칙 · 하루 전 계산을 공유 모듈로 옮김 (일반 색인기도 같은 규칙을 쓰게)
+from arag_extract.versions import chain_versions, day_before
 
 __all__ = ["load_schema", "run_build", "run_status", "run_show", "run_export",
            "resolve_regulation_refs", "link_versions", "find_amount_conflicts"]
@@ -98,15 +99,7 @@ def make_llm(config:dict, which:str):
     return llm, supports_json_schema
 
 
-#----------------------------------------------------------------------
-# 날짜 하루 전 ('2025-04-01' → '2025-03-31'), 형식이 틀리면 None
-#----------------------------------------------------------------------
-def day_before(date_text:str):
-    try:
-        year, month, day = [int(part) for part in date_text.split("-")]
-        return (date(year, month, day) - timedelta(days=1)).isoformat()
-    except (ValueError, AttributeError):
-        return None
+# [bong][2026-12-16] day_before 는 arag_extract.versions 로 옮김 (AR-003, 위 import)
 
 
 #----------------------------------------------------------------------
@@ -385,25 +378,22 @@ def link_versions(regulations:list, articles:list):
         reg_id, _, title_part = article["id"][len("art:"):].rpartition(":")
         articles_by_reg.setdefault(reg_id, {})[title_part] = article["id"]
 
+    #==============================================================
+    # [bong][2026-12-16] AR-003 판 잇기는 공유 함수(chain_versions)로 — 일반 색인기의 판 메타와 같은 규칙
+    #   => 결과는 예전과 같다: 맨 뒤 판 valid_to = None, 앞 판 = 다음 판 시행일 전날, 새 판 SUPERSEDES 앞 판
+    #==============================================================
+    valid_to_by_reg, supersedes = chain_versions(versions_by_name)
     derived:list = []
-    valid_to_by_reg:dict = {}
-    for name_part, versions in versions_by_name.items():
-        versions.sort()
-        for position, (effective_date, reg_id) in enumerate(versions):
-            is_latest = position == len(versions) - 1
-            if is_latest:
-                valid_to_by_reg[reg_id] = None
-                continue
-            next_date, next_id = versions[position + 1]
-            valid_to_by_reg[reg_id] = day_before(next_date)
-            derived.append({"s": next_id, "p": "SUPERSEDES", "o": reg_id, "q": {}, "source": "derived"})
-            # 같은 조항 제목 → CORRESPONDS_TO (새 판 → 앞 판)
-            old_articles = articles_by_reg.get(reg_id, {})
-            new_articles = articles_by_reg.get(next_id, {})
-            for title_part, new_article_id in new_articles.items():
-                if title_part in old_articles:
-                    derived.append({"s": new_article_id, "p": "CORRESPONDS_TO", "o": old_articles[title_part],
-                                    "q": {}, "source": "derived"})
+    for next_id, reg_id in supersedes:
+        derived.append({"s": next_id, "p": "SUPERSEDES", "o": reg_id, "q": {}, "source": "derived"})
+        # 같은 조항 제목 → CORRESPONDS_TO (새 판 → 앞 판)
+        old_articles = articles_by_reg.get(reg_id, {})
+        new_articles = articles_by_reg.get(next_id, {})
+        for title_part, new_article_id in new_articles.items():
+            if title_part in old_articles:
+                derived.append({"s": new_article_id, "p": "CORRESPONDS_TO", "o": old_articles[title_part],
+                                "q": {}, "source": "derived"})
+    #==============================================================
     return derived, valid_to_by_reg
 
 

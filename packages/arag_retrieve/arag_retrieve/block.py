@@ -4,6 +4,8 @@
 #   2) 질의마다 검색(혼합 · 벡터 · 전문) → 후보 합치기 (이미 본 청크 제외)
 #   3) 리랭커로 다시 줄 세워 상위 top_k
 #   4) body_hash 가 같은 청크(사본 · 개정 전후)는 하나만 남김
+#   [bong][2026-12-16] AR-003 입력에 version_date 가 있으면 검색 저장소에 넘겨 그 날 유효한 판 청크만 찾는다
+#     (기준일 · 판 필터 방식은 조립기가 정한다 — 블록은 그대로 전달만)
 # - 필요한 포트 : Embedder · SearchStore (필수), Reranker (없으면 검색 순서 그대로)
 # - 포트가 실패하면 예외 대신 status='degraded' + degraded[] 로 알린다 (16.4)
 #     임베딩 실패 → 전문 검색만, 리랭커 실패 → 검색 순서
@@ -57,6 +59,7 @@ class RetrieveInput(Contract):
     doc_ids: list[str] | None = None        # 문서 좁히기 (재검색)
     exclude_chunk_ids: list[str] = []       # 이미 본 청크 (재검색 라운드)
     top_k: int | None = None                # 이번만 남길 수 바꾸기
+    version_date: str | None = None         # [bong][2026-12-16] AR-003 판 필터 기준일 'YYYY-MM-DD' (None = 모든 판)
 
 
 class RetrieveOutput(Contract):
@@ -164,7 +167,8 @@ class Retrieve:
                 hit.rank = position + 1
 
             status = "degraded" if len(degraded) > 0 else "ok"
-            span.set(input={"queries": list(inp.queries), "mode": mode},
+            span.set(input={"queries": list(inp.queries), "mode": mode,
+                            "version_date": inp.version_date},       # [bong][2026-12-16] AR-003 판 필터 기준일
                      output={"candidates": len(candidates), "hits": [hit.chunk_id for hit in hits],
                              "duplicates": len(duplicates), "degraded": degraded})
 
@@ -198,8 +202,16 @@ class Retrieve:
         # 질의마다 검색 작업을 만들어 동시에
         tasks:list = []
         for query, vector in zip(inp.queries, vectors):
-            task = self.search.search(query, vector, list(inp.groups), doc_ids=inp.doc_ids,
-                                      limit=self.cfg.candidates, mode=mode)
+            #==============================================================
+            # [bong][2026-12-16] AR-003 판 필터 — 기준일이 있을 때만 version_date 를 넘긴다
+            #   => 판 필터를 모르는 검색 저장소(시험용 가짜 · 예전 구현)도 그대로 쓸 수 있게
+            #==============================================================
+            if inp.version_date:
+                task = self.search.search(query, vector, list(inp.groups), doc_ids=inp.doc_ids,
+                                          limit=self.cfg.candidates, mode=mode, version_date=inp.version_date)
+            else:
+                task = self.search.search(query, vector, list(inp.groups), doc_ids=inp.doc_ids,
+                                          limit=self.cfg.candidates, mode=mode)
             tasks.append(task)
         results_per_query = await asyncio.gather(*tasks)
 

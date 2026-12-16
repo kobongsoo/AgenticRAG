@@ -214,6 +214,18 @@ def cross_dedupe(hits:list, threshold:float=0.6, min_chars:int=40, okf_prefix:st
     return kept, dropped
 
 
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-003 판 필터 인자 => 기준일이 있을 때만 version_date 를 넘긴다
+#   => 판 필터를 모르는 저장소(시험용 가짜 · 예전 구현)도 그대로 부를 수 있게
+# -in : version_date = '2026-12-01' 또는 None
+# -out: kwargs:dict = {"version_date": …} 또는 {}
+#----------------------------------------------------------------------
+def version_kwargs(version_date:str|None)->dict:
+    if version_date:
+        return {"version_date": version_date}
+    return {}
+
+
 #######################################################################################################
 # 세 갈래 검색 저장소
 #######################################################################################################
@@ -276,10 +288,11 @@ class MultiSearchStore:
     # -in : groups = ['all']
     # -option : doc_ids = 문서 좁히기 (원본 · OKF id 섞여도 됨), limit = 결과 수 (default=30)
     # -option : mode = None|'hybrid' = 세 갈래, 'vector' = 원본 벡터 + OKF 벡터, 'text' = 원본 전문 + OKF 전문
+    # -option : version_date = [bong][2026-12-16] AR-003 판 필터 기준일 — 원본 DB 갈래에만 건다 (OKF 개념에는 판 필드가 없음)
     # -out: hits:list[ChunkRef] (RRF · 중복 제거 뒤 순위 순, score = RRF 점수)
     #------------------------------------------------------------------
     async def search(self, query_text:str, query_vector:list, groups:list, *, doc_ids:list|None=None,
-                     limit:int=30, mode:str|None=None)->list:
+                     limit:int=30, mode:str|None=None, version_date:str|None=None)->list:
         assert len(groups) > 0, f'groups is empty'
         if mode is None:
             # 따로 주지 않으면 원본 저장소에 설정된 방식 (config [retrieve].mode — 보통 hybrid)
@@ -306,11 +319,11 @@ class MultiSearchStore:
         if use_vec:
             branch_names.append("vec")
             tasks.append(self.primary.search(query_text, query_vector, groups, doc_ids=primary_ids,
-                                             limit=self.branch_limit, mode="vector"))
+                                             limit=self.branch_limit, mode="vector", **version_kwargs(version_date)))
         if use_txt:
             branch_names.append("txt")
             tasks.append(self.primary.search(query_text, query_vector, groups, doc_ids=primary_ids,
-                                             limit=self.branch_limit, mode="text"))
+                                             limit=self.branch_limit, mode="text", **version_kwargs(version_date)))
         if search_okf:
             branch_names.append("okf")
             tasks.append(self.okf.search(query_text, query_vector, groups, doc_ids=okf_ids,

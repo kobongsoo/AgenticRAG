@@ -5,6 +5,8 @@
 #     vector : $vectorSearch 만
 #     text   : $search 만
 # - ACL 은 검색 단계에서 거른다 (벡터 filter · 전문 compound.filter) — 권한 없는 청크는 아예 안 나온다
+# - [bong][2026-12-16] AR-003 판 필터도 검색 단계에서 (version_date 를 주면) — 기준일에 유효한 판 청크만
+#   => 판 묶음 밖 청크(valid_from = null)는 늘 통과. 옛 판이 상위 K 자리를 차지하지 않게 리랭크 전에 거른다
 # - 설치 : pip install pymongo
 # - 출처 : https://www.mongodb.com/docs/manual/reference/operator/aggregation/rankFusion/
 #----------------------------------------------------------------------
@@ -21,7 +23,7 @@ from pymongo import AsyncMongoClient, ASCENDING   # pip install pymongo
 from arag_core.contracts import ChunkRef
 from arag_core.errors import PortError
 
-__all__ = ["MongoSearchStore", "MongoChunkStore", "row_to_chunk_ref"]
+__all__ = ["MongoSearchStore", "MongoChunkStore", "row_to_chunk_ref", "version_vector_filter", "version_text_filter"]
 
 #----------------------------------------------------------------------
 # 전역 변수들 선언
@@ -30,6 +32,35 @@ __all__ = ["MongoSearchStore", "MongoChunkStore", "row_to_chunk_ref"]
 CHUNK_PROJECTION = {"_id": 1, "doc_id": 1, "doc_title": 1, "no": 1, "section_id": 1, "path": 1,
                     "page_from": 1, "page_to": 1, "tokens": 1, "hash": 1, "body_hash": 1, "text": 1}
 SEARCH_MODES = ["hybrid", "vector", "text"]
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-003 판 필터 ($vectorSearch filter 모양) — 기준일 d 에 유효한 판만
+#   식 : valid_from 이 null(판 묶음 밖 · 시행일 미상) 이거나, valid_from ≤ d 이고 (valid_to 가 null 이거나 valid_to ≥ d)
+#   => 날짜는 'YYYY-MM-DD' 글자라 글자 비교 = 날짜 비교. valid_to 는 그 판의 마지막 유효일(다음 판 시행일 전날)이라 ≥
+# -in : version_date = '2026-12-01'
+# -out: filter:dict
+#----------------------------------------------------------------------
+def version_vector_filter(version_date:str)->dict:
+    assert version_date, f'version_date is empty'
+    still_valid = {"$or": [{"valid_to": None}, {"valid_to": {"$gte": version_date}}]}     # 아직 대체 안 됨
+    started = {"valid_from": {"$lte": version_date}}                                    # 이미 시행됨
+    return {"$or": [{"valid_from": None}, {"$and": [started, still_valid]}]}
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-003 판 필터 ($search compound.filter 한 항목 모양) — 위 식과 같은 뜻
+# -in : version_date = '2026-12-01'
+# -out: clause:dict
+#----------------------------------------------------------------------
+def version_text_filter(version_date:str)->dict:
+    assert version_date, f'version_date is empty'
+    still_valid = {"compound": {"should": [{"equals": {"path": "valid_to", "value": None}},
+                                           {"range": {"path": "valid_to", "gte": version_date}}],
+                                "minimumShouldMatch": 1}}
+    started_and_valid = {"compound": {"must": [{"range": {"path": "valid_from", "lte": version_date}}, still_valid]}}
+    return {"compound": {"should": [{"equals": {"path": "valid_from", "value": None}}, started_and_valid],
+                         "minimumShouldMatch": 1}}
 
 
 #----------------------------------------------------------------------
@@ -90,12 +121,19 @@ class MongoSearchStore:
     #------------------------------------------------------------------
     # $vectorSearch 단계 하나
     # -in : query_vector, groups, doc_ids, limit
+    # -option : version_date = [bong][2026-12-16] 판 필터 기준일 (default=None → 판 필터 없음)
     # -out: stage:dict
     #------------------------------------------------------------------
-    def _vector_stage(self, query_vector:list, groups:list, doc_ids:list|None, limit:int)->dict:
+    def _vector_stage(self, query_vector:list, groups:list, doc_ids:list|None, limit:int,
+                      version_date:str|None=None)->dict:
         vector_filter:dict = {"acl_groups": {"$in": groups}}
+        conditions:list = [vector_filter]
         if doc_ids:
-            vector_filter = {"$and": [vector_filter, {"doc_id": {"$in": doc_ids}}]}
+            conditions.append({"doc_id": {"$in": doc_ids}})
+        if version_date:
+            conditions.append(version_vector_filter(version_date))       # [bong][2026-12-16] 기준일에 유효한 판만
+        if len(conditions) > 1:
+            vector_filter = {"$and": conditions}
         return {"$vectorSearch": {"index": self.vector_index, "path": "embedding", "queryVector": query_vector,
                                   "numCandidates": max(self.num_candidates, limit), "limit": limit,
                                   "filter": vector_filter}}
@@ -103,12 +141,15 @@ class MongoSearchStore:
     #------------------------------------------------------------------
     # $search 단계 하나 (한국어 전문 + ACL · 문서 거르기)
     # -in : query_text, groups, doc_ids
+    # -option : version_date = [bong][2026-12-16] 판 필터 기준일 (default=None → 판 필터 없음)
     # -out: stage:dict
     #------------------------------------------------------------------
-    def _text_stage(self, query_text:str, groups:list, doc_ids:list|None)->dict:
+    def _text_stage(self, query_text:str, groups:list, doc_ids:list|None, version_date:str|None=None)->dict:
         filters:list = [{"in": {"path": "acl_groups", "value": groups}}]
         if doc_ids:
             filters.append({"in": {"path": "doc_id", "value": doc_ids}})
+        if version_date:
+            filters.append(version_text_filter(version_date))           # [bong][2026-12-16] 기준일에 유효한 판만
         return {"$search": {"index": self.text_index,
                             "compound": {"must": [{"text": {"query": query_text, "path": ["text", "doc_title"]}}],
                                          "filter": filters}}}
@@ -118,10 +159,11 @@ class MongoSearchStore:
     # -in : query_text = '숙박비 한도', query_vector = [float × 1024], groups = ['all']
     # -option : doc_ids = 문서 좁히기, limit = 결과 수 (default=30)
     # -option : mode = 이번 호출만 방식 바꾸기 (비교 실험용, default=None → 설정값)
+    # -option : version_date = [bong][2026-12-16] AR-003 판 필터 기준일 'YYYY-MM-DD' (default=None → 모든 판)
     # -out: hits:list[ChunkRef] (순위 순, score = 방식별 점수)
     #------------------------------------------------------------------
     async def search(self, query_text:str, query_vector:list, groups:list, *, doc_ids:list|None=None,
-                     limit:int=30, mode:str|None=None)->list:
+                     limit:int=30, mode:str|None=None, version_date:str|None=None)->list:
         assert len(groups) > 0, f'groups is empty'
         if mode is None:
             mode = self.mode
@@ -129,11 +171,11 @@ class MongoSearchStore:
 
         #-------------------------------------------------------------------
         if mode == "vector":
-            pipeline = [self._vector_stage(query_vector, groups, doc_ids, limit),
+            pipeline = [self._vector_stage(query_vector, groups, doc_ids, limit, version_date),
                         {"$addFields": {"score": {"$meta": "vectorSearchScore"}}}]
         #-------------------------------------------------------------------
         elif mode == "text":
-            pipeline = [self._text_stage(query_text, groups, doc_ids),
+            pipeline = [self._text_stage(query_text, groups, doc_ids, version_date),
                         {"$limit": limit},
                         {"$addFields": {"score": {"$meta": "searchScore"}}}]
         #-------------------------------------------------------------------
@@ -142,8 +184,8 @@ class MongoSearchStore:
             pipeline = [
                 {"$rankFusion": {
                     "input": {"pipelines": {
-                        "vec": [self._vector_stage(query_vector, groups, doc_ids, self.branch_limit)],
-                        "txt": [self._text_stage(query_text, groups, doc_ids), {"$limit": self.branch_limit}],
+                        "vec": [self._vector_stage(query_vector, groups, doc_ids, self.branch_limit, version_date)],
+                        "txt": [self._text_stage(query_text, groups, doc_ids, version_date), {"$limit": self.branch_limit}],
                     }},
                     "combination": {"weights": self.weights},
                 }},

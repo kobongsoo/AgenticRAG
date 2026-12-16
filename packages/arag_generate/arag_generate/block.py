@@ -589,7 +589,8 @@ class Generate:
                 seen.add(eid)
                 item = evidence_by_id[eid]
                 citations.append({"eid": eid, "doc_id": item.doc_id, "doc_title": item.doc_title,
-                                  "chunk_ids": item.chunk_ids, "page_from": item.page_from, "page_to": item.page_to})
+                                  "chunk_ids": item.chunk_ids, "page_from": item.page_from, "page_to": item.page_to,
+                                  "version": item.version})      # [bong][2026-12-16] AR-003 판 표시 ('' = 판 묶음 밖)
         return citations
 
     #------------------------------------------------------------------

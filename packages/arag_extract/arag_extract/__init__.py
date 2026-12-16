@@ -3,5 +3,6 @@
 #----------------------------------------------------------------------
 from .block import *
 from .normalize import *
+from .versions import *     # [bong][2026-12-16] AR-003 판 규칙 공유 (kgbuild · 일반 색인기)
 
 __version__ = "0.1.0"

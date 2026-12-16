@@ -8,6 +8,8 @@
 #             끝에 Verify(J9) — 걸린 문장 처리는 [verify].action (mark | regenerate | delete)
 # - 질문 하나 = run 하나 (실행 기록 runs · spans, 15장)
 # - 경로 선택 · 상한 같은 규칙은 블록이 아니라 여기에만 둔다 (16.8)
+# - [bong][2026-12-16] AR-003 판 필터 — 질문마다 기준일 · 방식(current | as_of | all | off)을 정해 모든 Retrieve 에 넘기고,
+#   Generate 직전 근거에 판 표시('2025-04-01 시행 · 현행')를 붙인다 (규칙은 version_policy.py)
 #----------------------------------------------------------------------
 
 #--------------------------------------------------------------------------------
@@ -16,11 +18,13 @@
 # result = await pipeline.ask("부장 출장 숙박비 한도는?", history=[], groups=["all"], mode="complex")
 # await pipeline.aclose()
 #--------------------------------------------------------------------------------
+import contextvars # [bong][2026-12-16] AR-003 질문마다의 판 결정 — 동시에 도는 질문끼리 섞이지 않게 (asyncio 작업마다 따로)
 import hashlib     # [bong][2026-12-07] 설정 프롬프트 글 해시 (실행 기록 versions)
 import time
 
 from arag_adapters import (BgeEmbedder, JevHttpDecider, MongoChunkStore, MongoGraphStore, MongoSearchStore,
                            OpenAICompatLLM, VllmReranker)
+from arag_adapters import MongoIndexStore      # [bong][2026-12-16] AR-003 판 메타 읽기 · 판 필터 준비 확인
 # [bong][2026-12-11] 세 갈래 검색 — 원본 DB + OKF 개념 DB 를 하나처럼 ([retrieve.okf])
 from arag_adapters import MultiChunkStore, MultiSearchStore
 from arag_aggregate import Aggregate, AggregateConfig, AggregateInput
@@ -36,6 +40,8 @@ from arag_replan import Replan, ReplanConfig, ReplanInput
 from arag_retrieve import Retrieve, RetrieveConfig, RetrieveInput
 from arag_summarize import Summarize, SummarizeConfig, SummarizeInput
 from arag_verify import Verify, VerifyConfig, VerifyInput                      # [bong][2026-12-01] 4단계
+# [bong][2026-12-16] AR-003 판 필터 규칙 (기준일 우선순위 · 방식 · 근거 판 표시)
+from .version_policy import decide_version, fixed_date_warning, resolve_base_date, version_label
 
 __all__ = ["Pipeline", "make_query_text", "MODES"]
 
@@ -44,6 +50,8 @@ MODES = ["simple", "complex", "auto"]      # [bong][2026-12-01] auto = 4단계 A
 J4_QUESTION = "남은 근거를 그대로 주면 짧게 정확히 답할 수 있는가?"
 VERIFY_ACTIONS = ["mark", "regenerate", "delete"]
 UNVERIFIED_NOTE = "일부 내용은 문서에서 확인되지 않았습니다."
+# [bong][2026-12-16] AR-003 지금 질문의 판 결정 (ask 가 정하고 _retrieve · _generate 가 읽음)
+VERSION_DECISION = contextvars.ContextVar("arag_version_decision", default=None)
 
 
 #----------------------------------------------------------------------
@@ -142,6 +150,16 @@ class Pipeline:
         self.retrieve_config = dict(config["retrieve"])    # 실행 기록용 (from_config 가 덮어쓴 값으로 바꿈)
         self.analyze_config = dict(config["analyze"])
         self.agent_config = dict(config["agent"])
+        #==============================================================
+        # [bong][2026-12-16] AR-003 판 필터 — version_store 는 from_config 가 넣는다 (없으면 판 필터 off)
+        #==============================================================
+        self.version_setting:str = config["retrieve"].get("version_filter", "current")   # current | all
+        self.version_store = None           # MongoIndexStore (판 메타 읽기)
+        self.version_loaded:bool = False    # 판 메타를 한 번 읽었는지 (실행 동안 캐시)
+        self.version_ready:bool = False     # DB 에 판 메타 · 인덱스 판 필드가 다 있는지
+        self.version_reason:str = ""        # 준비 안 된 이유
+        self.version_docs:dict = {}         # {doc_id: {"version_group","valid_from","valid_to","superseded_by","chunks"}}
+        #==============================================================
 
     #------------------------------------------------------------------
     # 설정으로 조립
@@ -340,7 +358,26 @@ class Pipeline:
                                                                 conflict_edges=graph_config.get("conflict_edges", True)))
             closers.append(graph_store)
         #==============================================================
+        #==============================================================
+        # [bong][2026-12-16] AR-003 판 필터 — 설정 확인 · 운영 설정 고정 날짜 경고 · 판 메타 읽을 저장소
+        #   => 원본 DB([mongo].db)만 본다 (세 갈래의 OKF 개념 DB 에는 판 필드가 없고, 필터도 원본 갈래에만 건다)
+        #==============================================================
+        version_setting = retrieve_config.get("version_filter", "current")
+        assert version_setting in ["current", "all"], f'retrieve.version_filter is wrong:{version_setting}'
+        # 경고는 설정 파일 값만 본다 (평가의 [eval.version_today] · --override 덮어쓰기는 일부러 고정한 것이라 경고하지 않음)
+        warning = fixed_date_warning(config_path=config.get("_config_path", ""), retrieve_config=config.get("retrieve", {}))
+        if warning:
+            print(warning)
+        version_store = None
+        if version_setting != "all":
+            version_store = MongoIndexStore(uri=mongo_config["uri"], db=mongo_config["db"],
+                                            vector_index=mongo_config["vector_index"],
+                                            text_index=mongo_config["text_index"])
+            closers.append(version_store)
+        #==============================================================
         pipeline = Pipeline(blocks=blocks, chunks=chunks, closers=closers, config=config, recorder=recorder)
+        pipeline.version_setting = version_setting       # [bong][2026-12-16] 덮어쓰기(--override) 반영 값
+        pipeline.version_store = version_store
         pipeline.graph_config = graph_config
         pipeline.retrieve_config = retrieve_config
         pipeline.analyze_config = analyze_config
@@ -373,7 +410,10 @@ class Pipeline:
                        "small": self.config["llm_small"]["model"],
                        "embed": self.config["embed"]["model"], "rerank": self.config["rerank"]["model"]},
             "retrieve": {"mode": self.retrieve_config["mode"], "weights": self.retrieve_config["weights"],
-                         "use_rerank": self.retrieve_config["use_rerank"]},
+                         "use_rerank": self.retrieve_config["use_rerank"],
+                         # [bong][2026-12-16] AR-003 판 필터 설정
+                         "version_filter": self.version_setting,
+                         "version_today": self.retrieve_config.get("version_today", "")},
             "analyze": {"drop": self.analyze_config["drop"], "max_evidence": self.analyze_config["max_evidence"]},
         }
 
@@ -413,16 +453,26 @@ class Pipeline:
             query_text = follow_output.query
         #==============================================================
 
-        #-------------------------------------------------------------------
-        if mode == "auto":
-            result = await self._ask_auto(question=question, history=history, groups=groups)
-        #-------------------------------------------------------------------
-        elif mode == "complex":
-            result = await self._ask_complex(question=question, history=history, groups=groups, query_text=query_text)
-        #-------------------------------------------------------------------
-        else:
-            result = await self._ask_simple(question=question, history=history, groups=groups, query_text=query_text,
-                                            generate=generate)
+        #==============================================================
+        # [bong][2026-12-16] AR-003 판 결정 — 이 질문의 모든 검색(재검색 포함)에 같은 기준일을 쓴다
+        #==============================================================
+        version_decision = await self._decide_version(question=question)
+        version_token = VERSION_DECISION.set(version_decision)
+        try:
+            #-------------------------------------------------------------------
+            if mode == "auto":
+                result = await self._ask_auto(question=question, history=history, groups=groups)
+            #-------------------------------------------------------------------
+            elif mode == "complex":
+                result = await self._ask_complex(question=question, history=history, groups=groups, query_text=query_text)
+            #-------------------------------------------------------------------
+            else:
+                result = await self._ask_simple(question=question, history=history, groups=groups, query_text=query_text,
+                                                generate=generate)
+        finally:
+            VERSION_DECISION.reset(version_token)
+        result["version"] = version_decision           # [bong][2026-12-16] 쓴 기준일 · 출처 · 걸러진 문서 (평가 행에도 남김)
+        #==============================================================
         result["run_id"] = run_id
         # [bong][2026-12-07] simple · complex 에서 한 후속 판정을 결과 · 호출 수에 더함
         if follow_output is not None:
@@ -445,8 +495,87 @@ class Pipeline:
             "history_used": result.get("history_used"),
             "degraded": result["degraded"], "rounds": result.get("rounds", 1),
             "citations": result["citations"], "timings_ms": dict(result["timings_ms"]), "counts": result["counts"],
+            "version": result["version"],              # [bong][2026-12-16] AR-003 판 필터 기준일 · 출처
         })
         return result
+
+    #==================================================================
+    # [bong][2026-12-16] AR-003 판 필터
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # 판 메타 읽기 (실행 동안 한 번) => 준비 확인 + 문서별 판 메타
+    # -out: 없음 (self.version_ready · version_reason · version_docs 채움)
+    #------------------------------------------------------------------
+    async def _load_versions(self):
+        if self.version_loaded:
+            return
+        self.version_loaded = True
+        if self.version_store is None:
+            self.version_reason = "판 필터 설정 all 또는 저장소 없음"
+            return
+
+        try:
+            ready, reason = await self.version_store.version_filter_ready()
+            docs = await self.version_store.list_version_docs()
+        except Exception as e:
+            print(f'[error]Pipeline._load_versions=>판 메타 읽기 실패, 판 필터 끔:{e}')
+            self.version_reason = f'판 메타 읽기 실패: {e}'
+            return
+
+        for doc in docs:
+            counts = doc.get("counts") or {}
+            self.version_docs[doc["_id"]] = {"version_group": doc.get("version_group"),
+                                             "valid_from": doc.get("valid_from"), "valid_to": doc.get("valid_to"),
+                                             "superseded_by": doc.get("superseded_by"),
+                                             "chunks": counts.get("chunks", 0)}
+        self.version_ready = ready
+        self.version_reason = reason
+        if not ready:
+            print(f'[warn]판 필터 꺼짐({reason}) — `versions --apply` 나 `index` 를 한 번 돌리면 켜집니다')
+
+    #------------------------------------------------------------------
+    # 질문 하나의 판 결정 => 기준일(질문 > version_today > graph.today > 오늘) · 방식 · 걸러지는 문서
+    # -in : question
+    # -out: decision:dict (version_policy.decide_version 참고)
+    #------------------------------------------------------------------
+    async def _decide_version(self, question:str)->dict:
+        await self._load_versions()
+        base_date, base_source = resolve_base_date(retrieve_config=self.retrieve_config, graph_config=self.graph_config)
+        with self.recorder.span("version", stage="retrieve", kind="stage") as span:
+            decision = decide_version(question=question, setting=self.version_setting, base_date=base_date,
+                                      base_source=base_source, ready=self.version_ready, docs_meta=self.version_docs)
+            # retrieve 단계 기록 — 방식 · 기준일 · 출처 · 걸러진 문서 · 청크 수 (FR-009, plan obs)
+            span.set(input={"setting": self.version_setting, "base_date": base_date, "base_source": base_source,
+                            "ready": self.version_ready, "reason": self.version_reason},
+                     output={"filter": decision["filter"], "date": decision["date"], "source": decision["source"],
+                             "excluded_docs": decision["excluded_docs"],
+                             "excluded_chunks": decision["excluded_chunks"]})
+        return decision
+
+    #------------------------------------------------------------------
+    # Retrieve 부르기 => 이 질문의 판 기준일을 입력에 넣는다 (방식이 all · off 면 None)
+    # -in : inp = RetrieveInput
+    # -out: RetrieveOutput
+    #------------------------------------------------------------------
+    async def _retrieve(self, inp:RetrieveInput):
+        decision = VERSION_DECISION.get()
+        if decision is not None and decision.get("date"):
+            inp.version_date = decision["date"]
+        return await self.retrieve.run(inp)
+
+    #------------------------------------------------------------------
+    # Generate 부르기 => 근거마다 판 표시를 붙인다 (판 묶음 문서만, 기준일 = 질문 기준일 또는 기본 기준일)
+    # -in : inp = GenerateInput
+    # -out: GenerateOutput
+    #------------------------------------------------------------------
+    async def _generate(self, inp:GenerateInput):
+        decision = VERSION_DECISION.get()
+        if decision is not None:
+            for item in inp.evidence:
+                meta = self.version_docs.get(item.doc_id)          # 그래프 · OKF 근거는 없을 수 있음 → ''
+                item.version = version_label(meta=meta, label_date=decision["label_date"])
+        return await self.generate.run(inp)
 
     #==================================================================
     # simple 경로 (2단계)
@@ -461,7 +590,7 @@ class Pipeline:
         degraded:list = []
 
         # 1) Retrieve
-        retrieve_output = await self.retrieve.run(RetrieveInput(queries=[query_text], groups=groups))
+        retrieve_output = await self._retrieve(RetrieveInput(queries=[query_text], groups=groups))
         timings["retrieve"] = round(sum(retrieve_output.timings_ms.values()), 1)
         degraded.extend(retrieve_output.degraded)
 
@@ -476,7 +605,7 @@ class Pipeline:
         generate_output = None
         if generate:
             start_stage = time.perf_counter()
-            generate_output = await self.generate.run(GenerateInput(question=question, history=history,
+            generate_output = await self._generate(GenerateInput(question=question, history=history,
                                                                     evidence=analyze_output.evidence))
             timings["generate"] = round((time.perf_counter() - start_stage) * 1000, 1)
         timings["total"] = round((time.perf_counter() - start_time) * 1000, 1)
@@ -551,7 +680,7 @@ class Pipeline:
             #-------------------------------------------------------------------
             else:
                 top_k = self.retrieve_config["rerank_top"] if round_no == 0 else agent["research_new_max"]
-                retrieve_output = await self.retrieve.run(RetrieveInput(queries=queries, groups=groups,
+                retrieve_output = await self._retrieve(RetrieveInput(queries=queries, groups=groups,
                                                                         doc_ids=doc_filter,
                                                                         exclude_chunk_ids=sorted(seen_chunk_ids),
                                                                         top_k=top_k))
@@ -680,7 +809,7 @@ class Pipeline:
             generate_input.conflicts = aggregate_output.conflicts
         if reason_output is not None:
             generate_input.reasoning = reason_output.reasoning
-        generate_output = await self.generate.run(generate_input)
+        generate_output = await self._generate(generate_input)
         timings["generate"] = (time.perf_counter() - stage_start) * 1000
         timings["total"] = (time.perf_counter() - start_time) * 1000
         # [bong][2026-12-01] auto 의 Verify 뒤 다시 생성용 (결과 dict 에 담아 넘김 — 동시 요청에도 안 섞이게)
@@ -742,7 +871,7 @@ class Pipeline:
         # 2) direct — 잡담이면 검색 없이
         if query_output.is_chitchat:
             stage_start = time.perf_counter()
-            generate_output = await self.generate.run(GenerateInput(question=question, history=history, direct=True))
+            generate_output = await self._generate(GenerateInput(question=question, history=history, direct=True))
             timings["generate"] = (time.perf_counter() - stage_start) * 1000
             timings["total"] = (time.perf_counter() - start_time) * 1000
             result = self._base_result(query_text=query_text, hits=[], evidence=[], judged=[],
@@ -754,7 +883,7 @@ class Pipeline:
 
         # 3) 첫 라운드 Retrieve → Analyze (complex 상한으로 — simple 로 가면 그대로 씀)
         stage_start = time.perf_counter()
-        retrieve_output = await self.retrieve.run(RetrieveInput(queries=[query_text], groups=groups))
+        retrieve_output = await self._retrieve(RetrieveInput(queries=[query_text], groups=groups))
         timings["retrieve"] = (time.perf_counter() - stage_start) * 1000
         degraded.extend(retrieve_output.degraded)
         stage_start = time.perf_counter()
@@ -827,7 +956,7 @@ class Pipeline:
 
             if reason_output.sufficient:
                 stage_start = time.perf_counter()
-                generate_output = await self.generate.run(GenerateInput(question=question, history=history,
+                generate_output = await self._generate(GenerateInput(question=question, history=history,
                                                                         evidence=evidence, prompt=generate_prompt))
                 timings["generate"] = (time.perf_counter() - stage_start) * 1000
 
@@ -987,7 +1116,7 @@ class Pipeline:
             queries.append(rewritten)
 
         # 2) 검색 · 3) 낮은 문턱으로 근거 고르기
-        retrieve_output = await self.retrieve.run(RetrieveInput(queries=queries, groups=groups,
+        retrieve_output = await self._retrieve(RetrieveInput(queries=queries, groups=groups,
                                                                 top_k=routing.get("retry_top", 15)))
         analyze_output = await self.analyze.run(AnalyzeInput(
             question=query_text, hits=retrieve_output.hits, drop_threshold=routing.get("retry_drop", 0.05),
@@ -1009,7 +1138,7 @@ class Pipeline:
         is_enough = p_sufficient is not None and p_sufficient >= routing.get("retry_j6", 0.5)
 
         if is_enough:
-            generate_output = await self.generate.run(GenerateInput(question=question, history=history,
+            generate_output = await self._generate(GenerateInput(question=question, history=history,
                                                                     evidence=new_evidence, prompt=generate_prompt))
             counts["qwen_large"] += generate_output.llm_calls
             counts["tokens_in_large"] += generate_output.tokens_in
@@ -1115,7 +1244,7 @@ class Pipeline:
                 generate_input.topics = extra_input.get("topics", [])
                 generate_input.conflicts = extra_input.get("conflicts", [])
                 generate_input.reasoning = extra_input.get("reasoning")
-            generate_output = await self.generate.run(generate_input)
+            generate_output = await self._generate(generate_input)
             counts["qwen_large"] += generate_output.llm_calls
             counts["tokens_in_large"] += generate_output.tokens_in
             counts["tokens_out_large"] += generate_output.tokens_out
@@ -1185,7 +1314,8 @@ class Pipeline:
             evidence_rows.append({"eid": item.eid, "doc_id": item.doc_id, "doc_title": item.doc_title,
                                   "chunk_ids": item.chunk_ids, "rel": item.rel, "round": item.round,
                                   "tokens": item.tokens, "text": item.text,
-                                  "source": item.source})      # [bong][2026-12-02] search | graph (온톨로지 2단계 — 평가에서 그래프 근거를 가려내려고)
+                                  "source": item.source,       # [bong][2026-12-02] search | graph (온톨로지 2단계 — 평가에서 그래프 근거를 가려내려고)
+                                  "version": item.version})    # [bong][2026-12-16] AR-003 판 표시
 
         answer = ""
         refused = None

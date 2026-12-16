@@ -35,11 +35,15 @@ def format_facts(facts:list, topics:list|None=None)->str:
 
 #----------------------------------------------------------------------
 # 근거 하나 → '[E1] 문서 > 절 (p.3-4)\n본문'
+#   [bong][2026-12-16] AR-003 판 묶음 문서면 '[E1] 문서 (2025-04-01 시행 · 현행) > 절' — 상충 근거가 어느 판인지 보이게
 # -in : item = Evidence
 # -out: text:str
 #----------------------------------------------------------------------
 def format_evidence(item:Evidence)->str:
-    title_parts = [item.doc_title] + list(item.path)
+    doc_part = item.doc_title
+    if item.version:
+        doc_part = f'{item.doc_title} ({item.version})'     # [bong][2026-12-16] 판 표시 (판 묶음 밖 문서는 그대로)
+    title_parts = [doc_part] + list(item.path)
     header = " > ".join(title_parts)
     #-------------------------------------------------------------------
     if item.page_from is not None and item.page_to is not None and item.page_from != item.page_to:

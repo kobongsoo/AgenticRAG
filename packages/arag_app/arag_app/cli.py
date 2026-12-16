@@ -8,6 +8,7 @@
 #          .venv/bin/python -m arag_app build-okf [--no-llm]                          # [bong][2026-12-10] OKF 번들 만들기 (DLL)
 #          .venv/bin/python -m arag_app lint-okf [--fail-on error|warn|never|코드,코드] [--json]   # [bong][2026-12-16] OKF 번들 점검 (AR-002)
 #          .venv/bin/python -m arag_app status                # 문서 · 청크 수, 실패 문서
+#          .venv/bin/python -m arag_app --db agentic_rag_onto versions [--apply] [--as-of 2024-10-01]   # [bong][2026-12-16] 판 메타 보기 · 채우기 (AR-003)
 #          .venv/bin/python -m arag_app obs replay-spool      # MongoDB 장애 때 쌓인 logs/obs-*.jsonl 넣기
 #          [bong][2026-12-01] 2단계
 #          .venv/bin/python -m arag_app ask "부장 출장 숙박비 한도는?"
@@ -48,6 +49,8 @@ from .evaluate import run_eval_nav     # [bong][2026-12-09] OKF 목차 · 링크
 from .evaluate import SET_NAMES     # [bong][2026-12-01] 평가셋 이름 (온톨로지 평가셋 onto 추가)
 from .kgbuild import run_build, run_export, run_show, run_status as run_onto_status   # [bong][2026-12-02] 온톨로지 구축
 from .pipeline import Pipeline
+from .versions_cmd import run_versions     # [bong][2026-12-16] AR-003 판 메타 보기 · 채우기
+from arag_extract.versions import compute_document_versions   # [bong][2026-12-16] AR-003 색인기에 넣을 판 계산 함수
 
 
 #----------------------------------------------------------------------
@@ -127,7 +130,15 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
         # 3) 컬렉션 · 인덱스 준비 → 색인
         await store.ensure_schema(embed_dim=embedder.dim, wait=False)
         if make_indexer is None:
-            indexer = Indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder)
+            #==============================================================
+            # [bong][2026-12-16] AR-003 판 메타 — [index].version_meta (기본 true) 면 색인 끝에 판 묶음을 다시 계산
+            #   => OKF 색인(make_indexer)은 개념 문서라 판 대상이 아니다
+            #==============================================================
+            version_planner = None
+            if index_config.get("version_meta", True):
+                version_planner = compute_document_versions
+            indexer = Indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder,
+                              version_planner=version_planner)
         else:
             # [bong][2026-12-09] OKF 색인기 (arag_okf.OkfIndexer) — 문서 id · 제목 · 추가 필드만 다름
             indexer = make_indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder)
@@ -702,7 +713,19 @@ def print_result(question:str, result:dict, detail:bool=True):
     for evidence in result["evidence"]:
         rel = evidence["rel"]
         rel_text = f'{rel:.2f}' if rel is not None else '-'
-        print(f'\t[{evidence["eid"]}] {evidence["doc_title"]} rel={rel_text} 청크 {evidence["chunk_ids"]}')
+        # [bong][2026-12-16] AR-003 판 묶음 문서면 판 표시 '(2025-04-01 시행 · 현행)' 를 제목 뒤에
+        version_text = f' ({evidence["version"]})' if evidence.get("version") else ''
+        print(f'\t[{evidence["eid"]}] {evidence["doc_title"]}{version_text} rel={rel_text} 청크 {evidence["chunk_ids"]}')
+
+    #==============================================================
+    # [bong][2026-12-16] AR-003 판 필터 — 방식 · 기준일 · 출처 · 걸러진 문서 수 (자세히 보기와 간단히 보기 모두)
+    #==============================================================
+    version = result.get("version") or {}
+    if version:
+        print(f'*판 필터:{version.get("filter")} 기준일:{version.get("date") or version.get("label_date")}'
+              f'({version.get("source")}) 걸러진 문서:{len(version.get("excluded_docs") or [])}개'
+              f' · 청크:{version.get("excluded_chunks", 0)}개')
+    #==============================================================
 
     #==============================================================
     # [bong][2026-12-07] 간단히 보기 => 걸린 시간 한 줄만 보이고 끝
@@ -997,6 +1020,11 @@ def build_arg_parser()->argparse.ArgumentParser:
     # status
     commands.add_parser("status", help="색인 현황")
 
+    # [bong][2026-12-16] versions — 규정 판 메타 보기 · 채우기 (AR-003, 다시 색인하지 않음)
+    versions_parser = commands.add_parser("versions", help="규정 판(버전) 메타 보기 · 채우기 (다시 색인 안 함)")
+    versions_parser.add_argument("--apply", action="store_true", help="검색 인덱스에 판 필드를 더하고 판 메타를 씀 (없으면 보기만)")
+    versions_parser.add_argument("--as-of", default="", help="상태를 볼 기준일 YYYY-MM-DD (없으면 오늘)")
+
     # [bong][2026-12-01] ask
     ask_parser = commands.add_parser("ask", help="질문 하나 답하기 (simple 경로)")
     ask_parser.add_argument("question")
@@ -1068,6 +1096,9 @@ def main():
     #-------------------------------------------------------------------
     elif args.command == "status":
         exit_code = run_status(config=config)
+    #-------------------------------------------------------------------
+    elif args.command == "versions":                      # [bong][2026-12-16] 판 메타 보기 · 채우기 (AR-003)
+        exit_code = asyncio.run(run_versions(config=config, args=args))
     #-------------------------------------------------------------------
     elif args.command == "ask":
         exit_code = asyncio.run(run_ask(config=config, args=args))
