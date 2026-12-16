@@ -265,6 +265,23 @@ def test_question_item_j7_sees_matched_evidence():
     assert "70,000원" not in decider_old.items_seen[1][0]
 
 
+# [bong][2026-12-16] 질문 항목 전용 문턱 — 같은 확률 0.3 이 기본(0.5)이면 부족, 0.2 면 충분
+def test_question_item_threshold():
+    fact_daily = Fact(claim="국내출장 부장이하 일비는 20,000원", quote="일비 20,000", eids=["E1"])
+    evidence = [Evidence(eid="E1", doc_id="d_t", doc_title="출장규정", chunk_ids=["d_t:1"],
+                         text="부장이하 일비 20,000원, 숙박비 상한 서울 70,000원")]
+    question = "국내출장 부장이하 일비와 서울 숙박비 상한액을 알려줘"
+    results:dict = {}
+    for item_threshold in (None, 0.2):
+        decider = FakeDecider(p_values=[0.7, 0.3, 0.3])          # J6, 질문 클레임(J7), 사실 클레임(J6C)
+        cfg = ReasonConfig(claim_mode="facts", use_llm=False, question_item_threshold=item_threshold)
+        output = asyncio.run(Reason(decider=decider, llm=None, cfg=cfg).run(
+            ReasonInput(question=question, evidence=evidence, facts=[fact_daily])))
+        results[item_threshold] = {claim.source: claim.sufficient for claim in output.claims}
+    assert results[None] == {"question": False, "fact": False}
+    assert results[0.2] == {"question": True, "fact": False}      # 사실 클레임은 claim_threshold(0.5) 그대로
+
+
 def test_claim_mode_off_is_unchanged():
     # 회귀: off 면 J6 하나만, 클레임 없음
     decider = FakeDecider(p_values=[0.8])

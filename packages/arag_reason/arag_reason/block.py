@@ -248,6 +248,9 @@ class ReasonConfig:
     # [bong][2026-12-16] AR-001 클레임 단위 충분성 판정 — [agent] claim_mode · claim_threshold · max_claims
     claim_mode:str = "off"              # off(예전 동작) | facts(사실 클레임 판정 켬)
     claim_threshold:float = 0.5         # J6C · J7 확률이 이 미만이면 부족 클레임 → missing (0~1, AR-008 보정 전 초기값)
+    # [bong][2026-12-16] 질문 항목 클레임(J7) 전용 문턱 — None 이면 claim_threshold 를 씀
+    # => J7 시험지(multi 18건): Jev 는 짧은 질문 항목의 확률을 낮게 냄(있는 것도 0.2~0.5) → 0.5 면 있음 7건을 놓침, 0.2 면 0.889
+    question_item_threshold:float|None = None
     max_claims:int = 6                  # 한 번에 판정할 클레임 상한 (batch 1회 ≈ 0.4초)
     claim_merge_overlap:float = 0.3     # 사실 클레임 중복 합치기 낱말 겹침 문턱 ([agent].min_claim_overlap 와 같은 값)
     use_question_items:bool = True      # 질문 열거 항목 보강(US3) 을 할지
@@ -307,6 +310,8 @@ class Reason:
         assert cfg.claim_mode in CLAIM_MODES, f'claim_mode is wrong:{cfg.claim_mode}'
         assert cfg.max_claims > 0, f'max_claims is wrong'
         assert 0.0 <= cfg.claim_threshold <= 1.0, f'claim_threshold is wrong'
+        if cfg.question_item_threshold is not None:                  # [bong][2026-12-16] 질문 항목 전용 문턱
+            assert 0.0 <= cfg.question_item_threshold <= 1.0, f'question_item_threshold is wrong'
         self.decider = decider
         self.llm = llm
         self.cfg = cfg
@@ -590,7 +595,11 @@ class Reason:
             p_true = decision.p_true if decision.p_true is not None else 0.0
             claim.p = round(p_true, 4)
             claim.judged = True
-            claim.sufficient = p_true >= self.cfg.claim_threshold
+            # [bong][2026-12-16] 질문 항목(J7)은 전용 문턱이 있으면 그것으로, 사실 클레임(J6C)은 claim_threshold
+            threshold = self.cfg.claim_threshold
+            if claim.source == "question" and self.cfg.question_item_threshold is not None:
+                threshold = self.cfg.question_item_threshold
+            claim.sufficient = p_true >= threshold
             if not claim.sufficient:
                 weak_texts.append(claim.text)
 

@@ -300,6 +300,8 @@ class Pipeline:
                                                    # [bong][2026-12-16] AR-001 클레임 단위 충분성 판정 (설정 없으면 꺼짐 — 예전 동작)
                                                    claim_mode=sections["agent"].get("claim_mode", "off"),
                                                    claim_threshold=sections["agent"].get("claim_threshold", 0.5),
+                                                   # [bong][2026-12-16] 질문 항목 J7 전용 문턱 (없으면 claim_threshold 와 같음)
+                                                   question_item_threshold=sections["agent"].get("question_item_threshold"),
                                                    max_claims=sections["agent"].get("max_claims", 6),
                                                    claim_merge_overlap=sections["agent"].get("min_claim_overlap", 0.3)))
         blocks["replan"] = Replan(decider=jev, recorder=recorder,
