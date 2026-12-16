@@ -45,6 +45,8 @@ from .version_policy import decide_version, fixed_date_warning, resolve_base_dat
 # [bong][2026-12-16] AR-008 Jev 보정표 — 판정 id ↔ 질문 표 · [jev.calibration] 읽기
 from arag_adapters.jev import load_calibration_table
 from .jev_judges import calibration_settings, judge_questions
+# [bong][2026-12-16] AR-010 답변 스트리밍 — 사건 받는 곳 (on_event 를 줄 때만 쓰임)
+from arag_core.contracts import EVENT_SINK, EventSink, current_sink, emit_reset, emit_stage
 
 __all__ = ["Pipeline", "make_query_text", "MODES", "attach_otel"]   # [bong][2026-12-16] AR-005 attach_otel 추가
 
@@ -529,9 +531,39 @@ class Pipeline:
     # -option : kind = 'ask' | 'eval' (실행 기록 종류), run_fields = runs 에 더 넣을 값
     # -option : generate = False 면 검색 · 판단까지만 (simple 검색 비교용)
     # -out: result:dict = {"run_id","answer","refused","hits","evidence","judged","timings_ms","counts",…}
+    # [bong][2026-12-16] AR-010 -option : on_event = async def on_event(event:dict) — 주면 단계 · 근거 · 토큰 · reset · done
+    #           사건을 차례로 보낸다 (CLI 스트리밍). 안 주면(default=None) 지금과 같은 경로 · 같은 결과 (평가 · MCP)
     #------------------------------------------------------------------
     async def ask(self, question:str, history:list|None=None, groups:list|None=None, mode:str="simple",
-                  kind:str="ask", run_fields:dict|None=None, generate:bool=True)->dict:
+                  kind:str="ask", run_fields:dict|None=None, generate:bool=True, on_event=None)->dict:
+        #==============================================================
+        # [bong][2026-12-16] AR-010 사건 콜백이 없으면 예전 그대로
+        #==============================================================
+        if on_event is None:
+            return await self._ask_core(question=question, history=history, groups=groups, mode=mode,
+                                        kind=kind, run_fields=run_fields, generate=generate)
+
+        # 사건 받는 곳을 이 질문(asyncio 작업)에만 걸고 끝나면 뗀다 — 블록들은 current_sink() 로 꺼내 씀
+        sink = EventSink(on_event)
+        sink_token = EVENT_SINK.set(sink)
+        try:
+            result = await self._ask_core(question=question, history=history, groups=groups, mode=mode,
+                                          kind=kind, run_fields=run_fields, generate=generate)
+        finally:
+            EVENT_SINK.reset(sink_token)
+
+        # 끝 — 최종 결과 그대로 + 스트리밍 기록 (reset 사유 · 잘림 · 빠진 기능)
+        stream_info = {"resets": list(sink.resets), "truncated": sink.truncated, "degraded": list(sink.degraded),
+                       "attempt": sink.attempt}
+        await sink.emit({"type": "done", "result": result, "stream": stream_info})
+        return result
+        #==============================================================
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-16] AR-010 질문 하나 답하기 본체 (예전 ask) — ask 가 사건 받는 곳을 걸고 부른다
+    #------------------------------------------------------------------
+    async def _ask_core(self, question:str, history:list|None=None, groups:list|None=None, mode:str="simple",
+                        kind:str="ask", run_fields:dict|None=None, generate:bool=True)->dict:
         assert question, f'question is empty'
         assert mode in MODES, f'mode is wrong:{mode}'
         if history is None:
@@ -588,6 +620,12 @@ class Pipeline:
         result.pop("_generate_extra", None)
         if "route" not in result:
             result["route"] = mode
+        # [bong][2026-12-16] AR-010 스트리밍이 대체(한 번에 받기)로 바뀌었으면 빠진 기능에 'stream_fallback'
+        stream_sink = current_sink()
+        if stream_sink is not None:
+            for degraded_name in stream_sink.degraded:
+                if degraded_name not in result["degraded"]:
+                    result["degraded"].append(degraded_name)
 
         status = "error" if result.get("error") else "ok"
         self.recorder.end_run(run_id, status, {
@@ -666,7 +704,14 @@ class Pipeline:
         decision = VERSION_DECISION.get()
         if decision is not None and decision.get("date"):
             inp.version_date = decision["date"]
-        return await self.retrieve.run(inp)
+        # [bong][2026-12-16] AR-010 진행 표시 — 검색 시작 · 끝(후보 수). 사건 받는 곳이 없으면 예전 그대로
+        sink = current_sink()
+        if sink is None:
+            return await self.retrieve.run(inp)
+        await sink.stage(name="retrieve", status="start", info={"queries": len(inp.queries)})
+        retrieve_output = await self.retrieve.run(inp)
+        await sink.stage(name="retrieve", status="end", info={"hits": len(retrieve_output.hits)})
+        return retrieve_output
 
     #------------------------------------------------------------------
     # Generate 부르기 => 근거마다 판 표시를 붙인다 (판 묶음 문서만, 기준일 = 질문 기준일 또는 기본 기준일)
@@ -679,7 +724,25 @@ class Pipeline:
             for item in inp.evidence:
                 meta = self.version_docs.get(item.doc_id)          # 그래프 · OKF 근거는 없을 수 있음 → ''
                 item.version = version_label(meta=meta, label_date=decision["label_date"])
-        return await self.generate.run(inp)
+        #==============================================================
+        # [bong][2026-12-16] AR-010 생성 직전 — 근거 목록 사건(인용 번호 범위) + 진행 표시
+        # => 이 질문에서 이미 흘린 답이 있는데 다시 생성하면(정해진 reset 을 안 낸 경로) 안전하게 reset("regenerate")
+        #==============================================================
+        sink = current_sink()
+        if sink is None:
+            return await self.generate.run(inp)
+        if sink.tokens_in_attempt > 0:
+            await sink.reset("regenerate")
+        evidence_items:list = []
+        for item in inp.evidence:
+            evidence_items.append({"eid": item.eid, "doc_name": item.doc_title, "snippet": item.text[:160],
+                                   "version": item.version, "rel": item.rel, "chunk_ids": list(item.chunk_ids)})
+        await sink.emit({"type": "evidence", "items": evidence_items, "direct": inp.direct})
+        await sink.stage(name="generate", status="start", info={"evidence": len(evidence_items)})
+        generate_output = await self.generate.run(inp)
+        await sink.stage(name="generate", status="end", info={"refused": generate_output.refused})
+        return generate_output
+        #==============================================================
 
     #==================================================================
     # simple 경로 (2단계)
@@ -773,6 +836,7 @@ class Pipeline:
                 rounds_trace.append(round_trace)
                 break
             rounds_done = round_no + 1
+            await emit_stage(name="reason", status="start", info={"round": round_no + 1})   # [bong][2026-12-16] AR-010 라운드 진행 표시
 
             # 1) Retrieve — 재검색은 새 청크만, 상한 research_new_max
             #    [bong][2026-12-01] auto 가 넘긴 첫 라운드는 다시 하지 않는다
@@ -960,6 +1024,7 @@ class Pipeline:
 
         # 1) QueryAnalyze — J0 · J1 · 검색 질의
         stage_start = time.perf_counter()
+        await emit_stage(name="route", status="start")      # [bong][2026-12-16] AR-010 진행 표시
         query_output = await self.query.run(QueryAnalyzeInput(question=question, history=history))
         timings["analyze_query"] = (time.perf_counter() - stage_start) * 1000
         counts["jev"] += query_output.jev_calls
@@ -974,6 +1039,7 @@ class Pipeline:
 
         # 2) direct — 잡담이면 검색 없이
         if query_output.is_chitchat:
+            await emit_stage(name="route", status="end", info={"path": "direct"})   # [bong][2026-12-16] AR-010
             stage_start = time.perf_counter()
             generate_output = await self._generate(GenerateInput(question=question, history=history, direct=True))
             timings["generate"] = (time.perf_counter() - stage_start) * 1000
@@ -1047,6 +1113,8 @@ class Pipeline:
         if query_output.qtype == "calc" and routing.get("calc_prompt"):
             generate_prompt = routing["calc_prompt"]
         timings["route"] = (time.perf_counter() - stage_start) * 1000
+        await emit_stage(name="route", status="end", info={"path": route, "qtype": query_output.qtype,
+                                                           "evidence": len(evidence)})   # [bong][2026-12-16] AR-010
 
         first_round = {"start_time": start_time, "retrieve_output": retrieve_output, "analyze_output": analyze_output,
                        "counts": counts, "timings": timings, "degraded": degraded}
@@ -1084,11 +1152,15 @@ class Pipeline:
                     return await self._apply_verify(result=result, question=question, history=history,
                                                     evidence=evidence_for_verify, extra_input=None, counts=counts)
                 route_info["upgrade_reason"] = "refused_with_high_j6"
+                # [bong][2026-12-16] AR-010 거절한 simple 답 대신 complex 로 다시 답함 → 화면의 거절 후보를 버리게
+                await emit_reset("refusal_retry")
+                await emit_stage(name="route", status="end", info={"path": "complex", "upgraded": "refused_with_high_j6"})
                 counts["qwen_large"] += generate_output.llm_calls       # 버린 simple 답의 호출도 센다
                 counts["tokens_in_large"] += generate_output.tokens_in
                 counts["tokens_out_large"] += generate_output.tokens_out
             else:
                 route_info["upgrade_reason"] = "j6_insufficient"
+                await emit_stage(name="route", status="end", info={"path": "complex", "upgraded": "j6_insufficient"})   # [bong][2026-12-16] AR-010
             route_info["route_upgraded"] = True
 
         # 6) complex (처음부터 또는 올림) — 첫 라운드를 이어받는다
@@ -1211,6 +1283,7 @@ class Pipeline:
 
         stage_start = time.perf_counter()
         trace:dict = {"answered": False}
+        await emit_stage(name="retry_refusal", status="start")     # [bong][2026-12-16] AR-010 '다시 찾는 중…'
 
         # 1) 질의 다시 쓰기 (4B) — 실패하면 원 질의만
         rewritten = await self._rewrite_query(question=question, history=history, counts=counts)
@@ -1242,6 +1315,7 @@ class Pipeline:
         is_enough = p_sufficient is not None and p_sufficient >= routing.get("retry_j6", 0.5)
 
         if is_enough:
+            await emit_reset("refusal_retry")                    # [bong][2026-12-16] AR-010 거절 답 대신 새 답을 흘림
             generate_output = await self._generate(GenerateInput(question=question, history=history,
                                                                     evidence=new_evidence, prompt=generate_prompt))
             counts["qwen_large"] += generate_output.llm_calls
@@ -1333,6 +1407,7 @@ class Pipeline:
             return result
 
         stage_start = time.perf_counter()
+        await emit_stage(name="verify", status="start")            # [bong][2026-12-16] AR-010 진행 표시
         verify_output = await self.verify.run(VerifyInput(answer=result["answer"], evidence=evidence))
         counts["jev"] += verify_output.jev_calls
         action = self.verify_config.get("action", "mark")
@@ -1348,6 +1423,7 @@ class Pipeline:
                 generate_input.topics = extra_input.get("topics", [])
                 generate_input.conflicts = extra_input.get("conflicts", [])
                 generate_input.reasoning = extra_input.get("reasoning")
+            await emit_reset("verify")                           # [bong][2026-12-16] AR-010 근거로 다시 쓴 답을 흘림
             generate_output = await self._generate(generate_input)
             counts["qwen_large"] += generate_output.llm_calls
             counts["tokens_in_large"] += generate_output.tokens_in
@@ -1359,6 +1435,13 @@ class Pipeline:
                 for sentence in second_output.failed:
                     new_answer = new_answer.replace(sentence, "").strip()
                 new_answer = (new_answer + "\n" + UNVERIFIED_NOTE).strip()
+                #==============================================================
+                # [bong][2026-12-16] AR-010 delete — 흘린 뒤 문장을 지웠으므로 화면을 다시 (reset + 고친 답 통째로)
+                #==============================================================
+                delete_sink = current_sink()
+                if delete_sink is not None:
+                    await delete_sink.reset("verify")
+                    await delete_sink.token(new_answer)
             result["answer"] = new_answer
             result["refused"] = generate_output.refused
             result["citations"] = generate_output.citations
@@ -1366,6 +1449,8 @@ class Pipeline:
             result["verify"]["second_verdict"] = second_output.verdict
 
         result["timings_ms"]["verify"] = round((time.perf_counter() - stage_start) * 1000, 1)
+        await emit_stage(name="verify", status="end", info={"verdict": verify_output.verdict,
+                                                            "failed": len(verify_output.failed)})   # [bong][2026-12-16] AR-010
         result["timings_ms"]["total"] = round(result["timings_ms"].get("total", 0) + result["timings_ms"]["verify"], 1)
         return result
 

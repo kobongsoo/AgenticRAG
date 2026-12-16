@@ -74,7 +74,9 @@ def run_chat_with_lines(lines:list, pipeline:FakePipeline, monkeypatch)->int:
     monkeypatch.setattr(cli, "make_recorder", lambda config, enabled: FakeRecorder())
 
     config = {"mongo": {"db": "agentic_rag_test"}}                       # run_chat 이 읽는 설정만
-    args = argparse.Namespace(mode="auto", no_obs=True, detail=False)
+    # [bong][2026-12-17] AR-010 스트리밍이 기본 켬이 됨 — 이 시험들은 한 번에 찍는 경로를 보므로 --no-stream 과 같게 끔
+    #   => 스트리밍 chat 은 tests/test_streaming.py 에서 따로 시험
+    args = argparse.Namespace(mode="auto", no_obs=True, detail=False, stream=False)
     return asyncio.run(cli.run_chat(config=config, args=args))
 
 

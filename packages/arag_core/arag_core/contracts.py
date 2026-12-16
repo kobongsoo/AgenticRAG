@@ -89,6 +89,11 @@ class LLMResult(Contract):
     tps: float | None = None                # 생성 속도(토큰/초) = 출력 토큰 ÷ 생성 시간
     prefill_ms: float | None = None         # 서버가 입력(프롬프트)을 처리한 시간 (timings.prompt_ms)
     decode_ms: float | None = None          # 서버가 답 토큰을 만든 시간 (timings.predicted_ms)
+    # [bong][2026-12-16] AR-010 스트리밍 — 어떻게 받았는지 · TTFT 를 어떻게 쟀는지
+    streamed: bool = False                  # True = stream 으로 받음 (chat_stream), False = 한 번에 받음
+    ttft_mode: Literal["stream", "derived"] = "derived"   # stream = 첫 조각 도착 시각으로 직접 잼, derived = 요청~응답 − 생성 시간
+    stream_fallback: bool = False           # stream 이 실패해서 한 번에 받기로 다시 요청했는지
+    tokens_out_estimated: bool = False      # 서버가 usage 를 안 줘서 출력 토큰 수를 조각 수로 어림했는지
 
 
 #######################################################################################################
@@ -250,3 +255,134 @@ class GraphFact(Contract):
     valid_to: str | None = None
     status: Literal["current", "superseded", "future", "unknown"] = "current"   # 기준일에 대한 상태
     kind: Literal["fact", "version", "conflict"] = "fact"
+
+
+#######################################################################################################
+# [bong][2026-12-16] AR-010 답변 스트리밍 — 파이프라인 사건(event) 모델 (spec FR-002 · FR-003, plan 1장)
+# => Pipeline.ask(on_event=콜백) 을 주면 질문 하나를 처리하는 동안 아래 다섯 가지 사건을 차례로 낸다
+#      stage    : 단계 시작 · 끝      {"type":"stage", "name":"retrieve", "status":"start", "info":{…}}
+#      evidence : 생성 직전 근거 목록  {"type":"evidence", "items":[{"eid":"E1","doc_name":…,"snippet":…}]}
+#      token    : 생성 조각 (정리 전)  {"type":"token", "text":"경조", "attempt":1}
+#      reset    : 답을 통째로 다시 만들기 직전 {"type":"reset", "reason":"cjk", "attempt":2}
+#      done     : 끝                  {"type":"done", "result":{ask 결과 dict}, "stream":{…}}
+# => 콜백을 안 주면(평가 · MCP) 사건을 아무 데도 안 보내고 코드 경로도 지금과 같다
+# => 사건은 contextvars 로 넘긴다 — 블록 입력(GenerateInput 등)을 경로마다 고치지 않으려고 (AR-003 VERSION_DECISION 과 같은 방식)
+# => HTTP 서버를 만들 때 'event: <type>' · 'data: <json>' 으로 그대로 옮긴다 (설계서 861줄)
+#######################################################################################################
+import contextvars   # [bong][2026-12-16] AR-010 질문마다 사건 받는 곳 (asyncio 작업마다 따로라 동시 질문끼리 안 섞임)
+from typing import Any, Awaitable, Callable, TypedDict
+
+EVENT_TYPES = ["stage", "evidence", "token", "reset", "done"]          # 사건 종류 (HTTP SSE event: 이름과 같게)
+RESET_REASONS = ["refusal_retry", "cjk", "verify", "fallback", "regenerate"]   # reset 사유 (regenerate = 그 밖의 다시 생성)
+
+
+#----------------------------------------------------------------------
+# 사건 하나의 모양 (TypedDict — 실제 값은 그냥 dict 라 JSON 으로 바로 보낼 수 있음)
+#----------------------------------------------------------------------
+class PipelineEvent(TypedDict, total=False):
+    type: str           # 'stage' | 'evidence' | 'token' | 'reset' | 'done'
+    name: str           # stage: 단계 이름 'route' | 'retrieve' | 'analyze' | 'reason' | 'retry_refusal' | 'generate' | 'verify'
+    status: str         # stage: 'start' | 'end'
+    info: dict          # stage: 덧붙임 {"path": "complex"} · {"round": 2} · {"evidence": 4}
+    items: list         # evidence: [{"eid","doc_name","snippet"}]
+    text: str           # token: 생성 조각 원문 (정리는 받는 쪽 StreamFilter 몫)
+    attempt: int        # token · reset: 몇 번째 답인지 (reset 마다 1씩 오름 — 늦게 온 옛 조각을 버리려고)
+    reason: str         # reset: RESET_REASONS 중 하나
+    result: dict        # done: ask 결과 dict 그대로
+    stream: dict        # done: {"resets": [...], "truncated": bool, "degraded": [...]}
+
+
+#######################################################################################################
+# 사건 받는 곳 — 질문 하나 동안 attempt · reset 기록 · 받은 토큰 수를 가진다
+#######################################################################################################
+class EventSink:
+
+    #------------------------------------------------------------------
+    # 클래스 초기화
+    # -in : callback = async def on_event(event:dict) — CLI 화면 · 평가 확인기 · (나중) HTTP SSE
+    #------------------------------------------------------------------
+    def __init__(self, callback:Callable[[dict], Awaitable[Any]]):
+        assert callback is not None, f'callback is empty'
+        self.callback = callback        # 사건을 받을 비동기 함수
+        self.attempt:int = 1            # 지금 답이 몇 번째인지 (reset 마다 +1)
+        self.tokens_in_attempt:int = 0  # 지금 답에서 보낸 token 사건 수 (0 이면 화면에 나간 답이 없음)
+        self.resets:list = []           # 지금까지 낸 reset 사유 ['cjk', …]
+        self.degraded:list = []         # 스트리밍 쪽 빠진 기능 ['stream_fallback']
+        self.truncated:bool = False     # 마지막 생성이 max_tokens 로 잘렸는지 (화면 끝에 '(길이 제한으로 잘림)')
+
+    #------------------------------------------------------------------
+    # 사건 하나 보내기 — 콜백이 실패해도 답 만들기는 계속 (화면 문제로 질문을 망치지 않으려고)
+    # -in : event = {"type": "stage", …}
+    #------------------------------------------------------------------
+    async def emit(self, event:dict):
+        assert event.get("type") in EVENT_TYPES, f'event type is wrong:{event.get("type")}'
+        try:
+            await self.callback(event)
+        except Exception as e:
+            print(f'[error]EventSink.emit=>{event.get("type")} 콜백 실패:{e}')
+
+    #------------------------------------------------------------------
+    # 생성 조각 하나 => token 사건 (지금 attempt 번호를 붙임)
+    # -in : text = '경조'
+    #------------------------------------------------------------------
+    async def token(self, text:str):
+        if text == "":
+            return
+        self.tokens_in_attempt += 1
+        await self.emit({"type": "token", "text": text, "attempt": self.attempt})
+
+    #------------------------------------------------------------------
+    # 답을 통째로 다시 만들기 직전 => attempt 를 올리고 reset 사건
+    # -in : reason = 'cjk' | 'refusal_retry' | 'verify' | 'fallback' | 'regenerate'
+    #------------------------------------------------------------------
+    async def reset(self, reason:str):
+        assert reason in RESET_REASONS, f'reset reason is wrong:{reason}'
+        self.attempt += 1
+        self.tokens_in_attempt = 0
+        self.resets.append(reason)
+        await self.emit({"type": "reset", "reason": reason, "attempt": self.attempt})
+
+    #------------------------------------------------------------------
+    # 단계 시작 · 끝 => stage 사건
+    # -in : name = 'retrieve', status = 'start' | 'end'
+    # -option : info = {"hits": 30}
+    #------------------------------------------------------------------
+    async def stage(self, name:str, status:str, info:dict|None=None):
+        if info is None:
+            info = {}
+        await self.emit({"type": "stage", "name": name, "status": status, "info": info})
+
+
+# 질문 하나 동안의 사건 받는 곳 (없으면 None = 스트리밍 안 함, 지금과 같은 경로)
+EVENT_SINK:contextvars.ContextVar = contextvars.ContextVar("arag_event_sink", default=None)
+
+
+#----------------------------------------------------------------------
+# 지금 질문의 사건 받는 곳 꺼내기 => 없으면 None
+# -out: sink:EventSink|None
+#----------------------------------------------------------------------
+def current_sink():
+    return EVENT_SINK.get()
+
+
+#----------------------------------------------------------------------
+# 단계 사건 보내기 도우미 => 받는 곳이 없으면 아무 일도 안 함
+# -in : name = 'retrieve', status = 'start'
+# -option : info = {"hits": 30}
+#----------------------------------------------------------------------
+async def emit_stage(name:str, status:str, info:dict|None=None):
+    sink = EVENT_SINK.get()
+    if sink is None:
+        return
+    await sink.stage(name=name, status=status, info=info)
+
+
+#----------------------------------------------------------------------
+# reset 사건 보내기 도우미 => 받는 곳이 없으면 아무 일도 안 함
+# -in : reason = 'verify'
+#----------------------------------------------------------------------
+async def emit_reset(reason:str):
+    sink = EVENT_SINK.get()
+    if sink is None:
+        return
+    await sink.reset(reason)

@@ -27,6 +27,7 @@ from arag_core.formatting import format_evidence, format_facts   # [bong][2026-1
 from arag_core.recorder import NOOP_RECORDER
 from arag_core.textutil import find_foreign_chars, find_foreign_spans, is_refusal_text   # [bong][2026-12-07] has_cjk_ideograph → 근거에 없는 외국 글자만
 from arag_core.textutil import split_evidence_line   # [bong][2026-12-14] 근거 먼저 고르기 (소형 SFT 3차)
+from arag_core.contracts import current_sink   # [bong][2026-12-16] AR-010 답변 스트리밍 — 질문마다의 사건 받는 곳 (없으면 None)
 
 __all__ = ["GenerateConfig", "GenerateInput", "GenerateOutput", "Generate", "REFUSAL_TEXT", "is_refusal",
            "fill_refusal_text", "PROMPTS"]
@@ -220,6 +221,10 @@ class GenerateOutput(Contract):
     tps: float | None = None                # 생성 속도(토큰/초)
     prompt_version: str = PROMPT_VERSION
     selected_evidence: list[str] | None = None   # [bong][2026-12-14] 모델이 첫 줄에 먼저 고른 근거 번호 (evidence_line 켤 때만)
+    # [bong][2026-12-16] AR-010 스트리밍 기록 (사건 받는 곳이 없으면 늘 False · 'derived' · [])
+    streamed: bool = False                  # 본 답을 stream 으로 받았는지
+    ttft_mode: str = "derived"              # 'stream' = 첫 조각 시각으로 직접 잰 TTFT, 'derived' = 요청~응답 − 생성 시간
+    resets: list[str] = []                  # 이 Generate 안에서 낸 reset 사유 ['cjk'] · ['fallback']
 
 
 #######################################################################################################
@@ -410,8 +415,8 @@ class Generate:
         with self.recorder.span("generate", stage="generate", kind="stage") as span:
             output = GenerateOutput(prompt_version=prompt_version)      # [bong][2026-12-01] 실제 쓴 판
             try:
-                # 2) 생성
-                result = await self._chat(messages=messages, output=output)
+                # 2) 생성 — [bong][2026-12-16] AR-010 사건 받는 곳이 있으면 조각을 흘린다 (없으면 지금과 같은 chat())
+                result = await self._chat(messages=messages, output=output, stream=True)
                 #==============================================================
                 # [bong][2026-12-07] 근거에 없는 한자 · 가나가 섞이면 그 부분만 고치게 1회 더
                 # => 예전에는 같은 메시지를 다시 보냈는데 temperature 0 이라 같은 답이 또 나왔다 (q4p2 4문항 그대로)
@@ -443,7 +448,9 @@ class Generate:
                              "citations": [citation["eid"] for citation in output.citations],
                              "removed_citations": removed, "retried": output.retried},
                      tokens_in=output.tokens_in, tokens_out=output.tokens_out,
-                     ttft_ms=output.ttft_ms, tps=output.tps)       # [bong][2026-12-07] 생성 속도
+                     ttft_ms=output.ttft_ms, tps=output.tps,       # [bong][2026-12-07] 생성 속도
+                     # [bong][2026-12-16] AR-010 obs (FR-009) — ttft_ms 의 뜻은 ttft_mode 로 구분
+                     streamed=output.streamed, ttft_mode=output.ttft_mode, resets=list(output.resets))
         return output
 
     #------------------------------------------------------------------
@@ -462,12 +469,13 @@ class Generate:
         output = GenerateOutput()
         with self.recorder.span("generate.direct", stage="generate", kind="stage") as span:
             try:
-                result = await self._chat(messages=messages, output=output)
+                result = await self._chat(messages=messages, output=output, stream=True)   # [bong][2026-12-16] AR-010 잡담도 흘림
             except PortError as e:
                 return GenerateOutput(status="error", error=str(e))
             # [bong][2026-12-07] 잡담 답도 생성 속도 남김
             span.set(tokens_in=output.tokens_in, tokens_out=output.tokens_out,
-                     ttft_ms=output.ttft_ms, tps=output.tps)
+                     ttft_ms=output.ttft_ms, tps=output.tps,
+                     streamed=output.streamed, ttft_mode=output.ttft_mode, resets=list(output.resets))   # [bong][2026-12-16] AR-010
         output.answer = result.text.strip()
         output.refused = False
         return output
@@ -509,6 +517,11 @@ class Generate:
         is_not_empty = rewritten_answer != ""
         same_citations = sorted(CITATION_ID_PATTERN.findall(first_answer)) == sorted(CITATION_ID_PATTERN.findall(rewritten_answer))
         if has_fewer_foreign and is_not_empty and same_citations:
+            #==============================================================
+            # [bong][2026-12-16] AR-010 고친 답을 쓰기로 했으면 화면의 옛 답을 지우게 reset("cjk") → 고친 답을 통째로 보냄
+            # => 고쳐 쓰기 호출은 흘리지 않는다 — 고친 답을 쓸지 끝까지 봐야 알아서 (안 쓰면 화면은 처음 답 그대로 맞음)
+            #==============================================================
+            await self._reset_and_send(reason="cjk", text=rewrite_result.text, output=output)
             return rewrite_result
         return result
 
@@ -531,9 +544,16 @@ class Generate:
     # LLM 한 번 + 출력에 토큰 · 시간 더하기
     # -in : messages, output = 누적할 GenerateOutput
     # -out: LLMResult
+    # [bong][2026-12-16] AR-010 stream=True 이고 질문에 사건 받는 곳이 있으면 chat_stream 으로 조각을 흘린다
+    # -option : stream = 흘려도 되는 호출인지 (본 답 · 잡담 = True, 한자 고쳐 쓰기 = False) (default=False)
     #------------------------------------------------------------------
-    async def _chat(self, messages:list, output:GenerateOutput):
-        result = await self.llm.chat(messages, max_tokens=self.cfg.max_tokens, thinking=self.cfg.thinking)
+    async def _chat(self, messages:list, output:GenerateOutput, stream:bool=False):
+        sink = current_sink()                                    # 사건 받는 곳 (평가 · MCP 는 None)
+        can_stream = hasattr(self.llm, "chat_stream")            # 가짜 LLM 등 chat_stream 이 없으면 한 번에
+        if stream and sink is not None and can_stream:
+            result = await self._chat_streaming(messages=messages, output=output, sink=sink)
+        else:
+            result = await self.llm.chat(messages, max_tokens=self.cfg.max_tokens, thinking=self.cfg.thinking)
         output.llm_calls += 1
         output.tokens_in += result.tokens_in
         output.tokens_out += result.tokens_out
@@ -543,7 +563,42 @@ class Generate:
         if output.llm_calls == 1:
             output.ttft_ms = result.ttft_ms
             output.tps = result.tps
+            output.streamed = result.streamed                    # [bong][2026-12-16] AR-010
+            output.ttft_mode = result.ttft_mode
         return result
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-16] AR-010 스트리밍 호출 하나 => 조각은 sink.token 으로, 실패해서 한 번에 받았으면 그 답을 통째로 보냄
+    # -in : messages, output = GenerateOutput (resets 기록), sink = EventSink
+    # -out: LLMResult
+    #------------------------------------------------------------------
+    async def _chat_streaming(self, messages:list, output:GenerateOutput, sink):
+        # 조각을 이미 보낸 뒤 실패하면 → 화면을 비우게 reset("fallback")
+        async def on_fallback():
+            output.resets.append("fallback")
+            await sink.reset("fallback")
+
+        result = await self.llm.chat_stream(messages, max_tokens=self.cfg.max_tokens, thinking=self.cfg.thinking,
+                                            on_token=sink.token, on_fallback=on_fallback)
+        # 대체(한 번에 받기)였으면 → 받은 답을 조각 하나로 보냄 (화면에 아무것도 없거나 reset 뒤라 처음부터)
+        if result.stream_fallback:
+            if "stream_fallback" not in sink.degraded:
+                sink.degraded.append("stream_fallback")
+            await sink.token(result.text)
+        sink.truncated = result.finish_reason == "length"        # max_tokens 로 잘림 → 화면 끝 '(길이 제한으로 잘림)'
+        return result
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-16] AR-010 답을 통째로 바꿨을 때 => reset 사건 + 새 답을 조각 하나로 (사건 받는 곳이 없으면 아무 일도 안 함)
+    # -in : reason = 'cjk', text = 새 답 원문, output = GenerateOutput (resets 기록)
+    #------------------------------------------------------------------
+    async def _reset_and_send(self, reason:str, text:str, output:GenerateOutput):
+        sink = current_sink()
+        if sink is None:
+            return
+        output.resets.append(reason)
+        await sink.reset(reason)
+        await sink.token(text)
 
     #------------------------------------------------------------------
     # 없는 근거 번호 지우기

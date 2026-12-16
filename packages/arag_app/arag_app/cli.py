@@ -14,6 +14,9 @@
 #          .venv/bin/python -m arag_app ask "부장 출장 숙박비 한도는?"
 #          [bong][2026-12-07] 대화형 — 앞 대화를 이어 가며 계속 묻기 (/new 새 대화, /detail 자세히, /quit 끝)
 #          .venv/bin/python -m arag_app chat --mode auto --no-obs
+#          [bong][2026-12-16] AR-010 답변 스트리밍 — --stream 켬 · --no-stream 끔 (없으면 [cli].stream, 기본 끔)
+#          .venv/bin/python -m arag_app ask "경조휴가 며칠?" --stream [--timing-log eval/runs/ttft.jsonl]
+#          .venv/bin/python -m arag_app eval run --set v2 --name s_chk --mode auto --stream-check   # 화면 답 = 저장 답 확인
 #          .venv/bin/python -m arag_app eval run --set v2 --name base        # 평가셋 돌리기 (이어서 가능)
 #          .venv/bin/python -m arag_app eval report --name base
 #          .venv/bin/python -m arag_app eval search --set mismatch --name s_mm # 검색 방식 비교
@@ -35,6 +38,7 @@ import argparse
 import asyncio
 import json
 import os
+import signal      # [bong][2026-12-16] AR-010 chat 에서 답 흘리는 중 Ctrl+C 로 그 답만 멈추기
 import sys
 import time
 
@@ -54,6 +58,7 @@ from .config import DEFAULT_CONFIG_NAME, load_config
 from .evaluate import make_packets, report, run_eval, run_search_compare, score_ac   # [bong][2026-12-01] 2단계 평가
 from .evaluate import run_eval_nav     # [bong][2026-12-09] OKF 목차 · 링크 탐색 평가 (okf_nav)
 from .evaluate import SET_NAMES     # [bong][2026-12-01] 평가셋 이름 (온톨로지 평가셋 onto 추가)
+from .stream_view import StreamView   # [bong][2026-12-16] AR-010 답변 스트리밍 화면
 from .kgbuild import run_build, run_export, run_show, run_status as run_onto_status   # [bong][2026-12-02] 온톨로지 구축
 from .pipeline import Pipeline
 from .pipeline import attach_otel     # [bong][2026-12-16] AR-005 OTel 내보내기
@@ -727,18 +732,25 @@ def run_replay_spool(config:dict)->int:
 # -in : question = '경조사 휴가는 며칠이야?'
 # -in : result = pipeline.ask(...) 의 결과 dict
 # -option : detail = True 면 시간 · 호출 · 경로 · 라운드까지 모두, False 면 답과 근거만 (default=True)
+# [bong][2026-12-16] AR-010 -option : streamed = True 면 머리(질문 · 답)를 안 찍음 — StreamView 가 이미 흘려 찍었으므로
+#           show_evidence = False 면 근거 목록을 안 찍음 — 흘리기 전에 같은 근거를 찍었을 때 (default=True)
 #----------------------------------------------------------------------
-def print_result(question:str, result:dict, detail:bool=True):
-    print('=' * 80)
-    print(f'*질문:{question}')
-    print(f'*답:{result["answer"]}')
-    print('*근거:')
-    for evidence in result["evidence"]:
-        rel = evidence["rel"]
-        rel_text = f'{rel:.2f}' if rel is not None else '-'
-        # [bong][2026-12-16] AR-003 판 묶음 문서면 판 표시 '(2025-04-01 시행 · 현행)' 를 제목 뒤에
-        version_text = f' ({evidence["version"]})' if evidence.get("version") else ''
-        print(f'\t[{evidence["eid"]}] {evidence["doc_title"]}{version_text} rel={rel_text} 청크 {evidence["chunk_ids"]}')
+def print_result(question:str, result:dict, detail:bool=True, streamed:bool=False, show_evidence:bool=True):
+    if not streamed:
+        print('=' * 80)
+        print(f'*질문:{question}')
+        print(f'*답:{result["answer"]}')
+    if show_evidence:
+        if streamed:
+            print('*근거(최종):')                 # [bong][2026-12-16] AR-010 흘리기 전 근거와 달라졌을 때 (거절 재시도 등)
+        else:
+            print('*근거:')
+        for evidence in result["evidence"]:
+            rel = evidence["rel"]
+            rel_text = f'{rel:.2f}' if rel is not None else '-'
+            # [bong][2026-12-16] AR-003 판 묶음 문서면 판 표시 '(2025-04-01 시행 · 현행)' 를 제목 뒤에
+            version_text = f' ({evidence["version"]})' if evidence.get("version") else ''
+            print(f'\t[{evidence["eid"]}] {evidence["doc_title"]}{version_text} rel={rel_text} 청크 {evidence["chunk_ids"]}')
 
     #==============================================================
     # [bong][2026-12-16] AR-003 판 필터 — 방식 · 기준일 · 출처 · 걸러진 문서 수 (자세히 보기와 간단히 보기 모두)
@@ -808,14 +820,82 @@ def print_result(question:str, result:dict, detail:bool=True):
 async def run_ask(config:dict, args)->int:
     recorder = make_recorder(config=config, enabled=not args.no_obs)
     pipeline = Pipeline.from_config(config, recorder=recorder)
+    #==============================================================
+    # [bong][2026-12-16] AR-010 스트리밍이면 사건을 받아 답을 흘려 찍고, 끝에 상세 꼬리만
+    #==============================================================
+    use_stream = cli_stream_enabled(config=config, args=args)
+    view = None
     try:
-        result = await pipeline.ask(args.question, mode=args.mode)
+        if use_stream:
+            view = make_stream_view(config=config, question=args.question, detail=True)
+            result = await pipeline.ask(args.question, mode=args.mode, on_event=view.on_event)
+        else:
+            result = await pipeline.ask(args.question, mode=args.mode)
     finally:
         await pipeline.aclose()
         recorder.close()
 
-    print_result(question=args.question, result=result, detail=True)
+    if view is not None:
+        print_result(question=args.question, result=result, detail=True, streamed=True,
+                     show_evidence=view.evidence_changed(result["evidence"]))
+    else:
+        print_result(question=args.question, result=result, detail=True)
+    #==============================================================
+
+    # [bong][2026-12-16] AR-010 SC-001 측정 — 첫 글자 · 끝 시각을 한 줄 JSON 으로 덧붙임
+    if getattr(args, "timing_log", ""):
+        write_timing_log(path=args.timing_log, question=args.question, result=result, view=view, mode=args.mode)
     return 0
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-010 이번 실행에서 스트리밍을 쓸지 => --stream · --no-stream 이 있으면 그것, 없으면 [cli].stream
+#   => 설정에 없으면 켬 (DEFAULT_CLI_STREAM) — 끄려면 config/config.toml [cli] stream = false 또는 --no-stream
+#   => [bong][2026-12-17] 사용자 결정으로 기본 끔 → 켬 (스펙 FR-008 대로)
+# -in : config, args (args.stream = True | False | None)
+# -out: use_stream:bool
+#----------------------------------------------------------------------
+DEFAULT_CLI_STREAM = True     # [bong][2026-12-17] 기본 켬 (사용자 결정)
+
+
+def cli_stream_enabled(config:dict, args)->bool:
+    flag = getattr(args, "stream", None)
+    if flag is not None:
+        return bool(flag)
+    cli_config = config.get("cli") or {}
+    return bool(cli_config.get("stream", DEFAULT_CLI_STREAM))
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-010 화면 만들기 => 근거 줄 떼기 설정([generate].evidence_line)을 화면 정리에도 씀
+# -in : config, question = '경조휴가 며칠?', detail = 자세히 보기
+# -out: StreamView
+#----------------------------------------------------------------------
+def make_stream_view(config:dict, question:str, detail:bool)->StreamView:
+    evidence_line = bool((config.get("generate") or {}).get("evidence_line", False))
+    return StreamView(question=question, detail=detail, evidence_line=evidence_line)
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-010 첫 글자 · 끝 시각 기록 (SC-001) => 파일 끝에 JSON 한 줄
+# -in : path = 'eval/runs/ttft.jsonl', question, result, view = StreamView 또는 None (비스트리밍), mode
+#----------------------------------------------------------------------
+def write_timing_log(path:str, question:str, result:dict, view, mode:str):
+    timings = result.get("timings_ms") or {}
+    row = {"question": question, "mode": mode, "route": result.get("route"), "stream": view is not None,
+           "total_ms": timings.get("total"), "generate_ms": timings.get("generate"),
+           "answer_chars": len(result.get("answer") or ""), "refused": result.get("refused")}
+    if view is not None:
+        row.update(view.timing())
+    else:
+        # 비스트리밍은 답 전체가 한 번에 찍히므로 첫 글자 시각 = 끝 시각 (ask 가 끝난 뒤)
+        row["first_char_ms"] = timings.get("total")
+        row["done_ms"] = timings.get("total")
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
 #----------------------------------------------------------------------
@@ -825,6 +905,7 @@ CHAT_HELP = """[대화형] 질문을 입력하고 Enter. 앞 대화를 이어서
   /new     새 대화 (앞 대화 지움)
   /detail  자세히 보기 켜기 · 끄기 (시간 · 호출 · 경로 · 라운드)
   /history 지금까지 대화 보기
+  Ctrl+C   답을 흘려 쓰는 중이면 그 답만 멈춤 (대화 기록에 안 넣음), 질문 입력 중이면 끝
   /help    이 안내
   /quit    끝 (Ctrl+D 도 됨)"""
 
@@ -845,7 +926,8 @@ async def run_chat(config:dict, args)->int:
     # 1) 파이프라인 준비 (DB · 서버 연결)
     recorder = make_recorder(config=config, enabled=not args.no_obs)
     pipeline = Pipeline.from_config(config, recorder=recorder)
-    print(f'*DB:{config["mongo"]["db"]} 경로:{args.mode}')
+    use_stream = cli_stream_enabled(config=config, args=args)      # [bong][2026-12-16] AR-010
+    print(f'*DB:{config["mongo"]["db"]} 경로:{args.mode} 스트리밍:{"켬" if use_stream else "끔"}')
     print(CHAT_HELP)
 
     try:
@@ -895,15 +977,38 @@ async def run_chat(config:dict, args)->int:
                 continue
             #-------------------------------------------------------------------
 
+            #==============================================================
             # 3) 답 받기 — 앞 대화를 같이 넘김
+            # [bong][2026-12-16] AR-010 질문 하나를 작업(Task)으로 돌리고, 그동안 Ctrl+C 는 그 작업만 취소 (앱은 안 끝남)
+            #   => 취소하면 LLM 스트림 연결이 닫혀 서버 생성도 멈춤. 답은 대화 기록에 안 넣음
+            #==============================================================
+            view = None
+            if use_stream:
+                view = make_stream_view(config=config, question=question, detail=detail)
+                ask_coroutine = pipeline.ask(question, history=history, mode=args.mode, on_event=view.on_event)
+            else:
+                ask_coroutine = pipeline.ask(question, history=history, mode=args.mode)
+            ask_task = asyncio.create_task(ask_coroutine)
+            cancel_installed = install_cancel_handler(ask_task)
             try:
-                result = await pipeline.ask(question, history=history, mode=args.mode)
+                result = await ask_task
+            except asyncio.CancelledError:
+                print('\n(답변 중단)')
+                continue
             except Exception as e:
                 print(f'[error]run_chat=>{e}')
                 continue
+            finally:
+                if cancel_installed:
+                    asyncio.get_running_loop().remove_signal_handler(signal.SIGINT)
+            #==============================================================
 
             # 4) 보여 주고, 이번 질문 · 답을 앞 대화에 더함
-            print_result(question=question, result=result, detail=detail)
+            if view is not None:
+                print_result(question=question, result=result, detail=detail, streamed=True,
+                             show_evidence=view.evidence_changed(result["evidence"]))   # [bong][2026-12-16] AR-010
+            else:
+                print_result(question=question, result=result, detail=detail)
             # [bong][2026-12-07] topic_start = 이 질문이 앞 대화를 이어받지 않은 새 주제인지 (검색 질의에 그 앞 질문을 안 붙이려고)
             #   => history_used 가 없으면(판정 안 함) 예전처럼 이어진 것으로 본다
             is_topic_start = len(history) == 0 or result.get("history_used") is False
@@ -915,6 +1020,20 @@ async def run_chat(config:dict, args)->int:
 
     print('*대화를 끝냅니다.')
     return 0
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-010 Ctrl+C(SIGINT) 를 받으면 질문 작업만 취소하게 걸기
+# => 이벤트 루프의 신호 처리기라 Windows 처럼 못 거는 곳에서는 False (그때는 Ctrl+C 가 예전처럼 앱을 끝냄)
+# -in : ask_task = asyncio.Task
+# -out: installed:bool = 걸었으면 True (끝나면 remove_signal_handler 로 뗀다)
+#----------------------------------------------------------------------
+def install_cancel_handler(ask_task)->bool:
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGINT, ask_task.cancel)
+        return True
+    except (NotImplementedError, RuntimeError):
+        return False
 
 
 #----------------------------------------------------------------------
@@ -950,7 +1069,8 @@ async def run_eval_command(config:dict, args)->int:
         try:
             await run_eval(config=config, set_name=args.set, name=args.name, limit=args.limit,
                            generate=not args.no_generate, recorder=recorder,
-                           overrides=parse_overrides(args.override), mode=args.mode)
+                           overrides=parse_overrides(args.override), mode=args.mode,
+                           stream_check=args.stream_check)     # [bong][2026-12-16] AR-010
         finally:
             recorder.close()
         summary = report(config=config, name=args.name)
@@ -1080,10 +1200,16 @@ def build_arg_parser()->argparse.ArgumentParser:
     ask_parser.add_argument("question")
     ask_parser.add_argument("--mode", default="simple", choices=["simple", "complex", "auto"], help="[bong][2026-12-01] 경로")
     ask_parser.add_argument("--no-obs", action="store_true", help="실행 기록을 남기지 않음")
+    # [bong][2026-12-16] AR-010 답변 스트리밍 — 없으면 [cli].stream (기본 끔)
+    ask_parser.add_argument("--stream", action=argparse.BooleanOptionalAction, default=None,
+                            help="답을 만들어지는 대로 흘려 찍기 (--no-stream 이면 한 번에)")
+    ask_parser.add_argument("--timing-log", default="", help="첫 글자 · 끝 시각을 JSON 한 줄로 덧붙일 파일 (SC-001 측정)")
 
     # [bong][2026-12-07] chat — 대화형으로 계속 묻기 (앞 대화를 이어 감)
     chat_parser = commands.add_parser("chat", help="대화형으로 계속 묻기 (멀티턴)")
     chat_parser.add_argument("--mode", default="auto", choices=["simple", "complex", "auto"], help="경로 (default=auto, 운영과 같음)")
+    chat_parser.add_argument("--stream", action=argparse.BooleanOptionalAction, default=None,
+                             help="[bong][2026-12-16] AR-010 답을 흘려 찍기 (--no-stream 이면 한 번에, 없으면 [cli].stream)")
     chat_parser.add_argument("--no-obs", action="store_true", help="실행 기록을 남기지 않음")
     chat_parser.add_argument("--detail", action="store_true", help="처음부터 자세히 보기 (시간 · 호출 · 경로 · 라운드)")
 
@@ -1103,6 +1229,8 @@ def build_arg_parser()->argparse.ArgumentParser:
                              help="[bong][2026-12-01] 경로 강제 (11.3-1 경로 비교)")
     eval_parser.add_argument("--override", action="append", default=[],
                              help="설정 덮어쓰기 '절.키=값' (예: analyze.max_evidence=4, 여러 번 가능)")
+    eval_parser.add_argument("--stream-check", action="store_true",
+                             help="[bong][2026-12-16] AR-010 run: 스트리밍으로 돌려 화면 답 = 저장 답 확인 (요약 stream_mismatch)")
     # [bong][2026-12-16] AR-005 eval ragas 옵션
     eval_parser.add_argument("--judge-config", default="", help="ragas: 채점 모델 설정 파일 ([eval.ragas.judge] 를 이 파일에서 읽음)")
     eval_parser.add_argument("--tag", default="", help="ragas: 결과 파일 꼬리표 (같은 채점 모델로 다시 돌릴 때, 예: r2)")

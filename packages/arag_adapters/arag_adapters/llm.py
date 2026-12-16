@@ -13,8 +13,11 @@
 # llm = OpenAICompatLLM(url="http://127.0.0.1:8080/v1/chat/completions", model="mlx-community/Qwen3.8-27B-4bit",
 #                       concurrency=2, supports_json_schema=False)
 # result = await llm.chat([{"role":"user","content":"안녕"}], max_tokens=100)
+# [bong][2026-12-16] AR-010 스트리밍 — 조각마다 콜백, 결과 모양은 chat() 과 같음
+# result = await llm.chat_stream([{"role":"user","content":"안녕"}], max_tokens=100, on_token=print_piece)
 #--------------------------------------------------------------------------------
 import asyncio
+import json    # [bong][2026-12-16] AR-010 SSE 조각 읽기
 import time
 
 import httpx    # pip install httpx
@@ -205,6 +208,182 @@ class OpenAICompatLLM:
             span.set(status="error", error=last_error, wait_ms=round(wait_ms, 2))
 
         raise PortError(self.name, last_error)
+
+    #==================================================================
+    # [bong][2026-12-16] AR-010 스트리밍 호출 (spec FR-001, plan 2장)
+    # => mlx_vlm.server 8085 확인(T001): 'data: {…}' 조각마다 choices[0].delta.content,
+    #    마지막 조각(choices=[])에 usage · timings(prompt_ms · predicted_ms · predicted_per_second · cache_n),
+    #    끝은 'data: [DONE]'. stream_options.include_usage 를 받는다. 연결을 끊으면 생성이 멈춘다(끊은 직후 짧은 요청 0.22초)
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # SSE 한 줄 → 조각 dict => 'data: {…}' 가 아니면 None, '[DONE]' 이면 {"done": True}
+    # -in : line = 'data: {"choices":[{"delta":{"content":"안"}}]}'
+    # -out: chunk:dict|None
+    #------------------------------------------------------------------
+    @staticmethod
+    def _parse_sse_line(line:str):
+        line = line.strip()
+        if not line.startswith("data:"):
+            return None                                     # 빈 줄 · 주석(':') · event: 줄은 건너뜀
+        payload = line[len("data:"):].strip()
+        if payload == "[DONE]":
+            return {"done": True}
+        return json.loads(payload)
+
+    #------------------------------------------------------------------
+    # 채팅 한 번을 스트리밍으로 => 조각이 올 때마다 on_token(조각) 을 부르고, 끝나면 chat() 과 같은 LLMResult
+    # => TTFT 는 요청 보낸 시각 → 첫 content 조각 도착 시각으로 직접 잰다 (ttft_mode="stream")
+    # => 첫 조각 전에 실패하면 chat() 으로 다시(한 번에 받기). 조각을 이미 보냈으면 on_fallback() 을 먼저 부른 뒤 다시
+    #    => 어느 쪽이든 result.stream_fallback=True, result.streamed=False (부른 쪽이 그 답을 통째로 화면에 보냄)
+    # => 호출자가 작업을 취소하면(Ctrl+C) async with 가 응답 스트림을 닫아 서버 생성도 멈춘다 (취소는 다시 올려 보냄)
+    # -in : messages = [{"role":"user","content":"…"}]
+    # -in : max_tokens = 600
+    # -in : on_token = async def on_token(text:str)
+    # -option : thinking = thinking 켬 (default=False)
+    # -option : on_fallback = async def on_fallback() — 조각을 보낸 뒤 실패해 다시 받을 때 (default=None)
+    # -out: LLMResult (streamed=True, ttft_mode='stream') — 대체했으면 chat() 결과 + stream_fallback=True
+    #------------------------------------------------------------------
+    async def chat_stream(self, messages:list, *, max_tokens:int, on_token, thinking:bool=False,
+                          on_fallback=None)->LLMResult:
+        assert len(messages) > 0, f'messages is empty'
+        assert max_tokens > 0, f'max_tokens is wrong'
+        assert on_token is not None, f'on_token is empty'
+
+        # 1) 요청 몸통 — stream 켬 + 마지막 조각에 usage 를 달라고 (json_schema 는 답 생성에 안 씀)
+        body = self._make_body(messages=messages, max_tokens=max_tokens, json_schema=None, thinking=thinking)
+        body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
+
+        # 받는 동안 모을 값들
+        text_parts:list = []            # content 조각들
+        thinking_parts:list = []        # reasoning 조각들 (thinking 켤 때)
+        finish_reason:str = ""
+        usage:dict = {}
+        timings:dict = {}
+        chunk_count:int = 0             # content 조각 수 (usage 가 없을 때 출력 토큰 수 어림)
+        first_token_time = None         # 첫 content 조각 도착 시각
+        last_token_time = None          # 마지막 content 조각 도착 시각
+        error_text:str = ""
+        wait_ms:float = 0.0
+
+        with self.recorder.span(f'{self.name}.chat_stream', kind="model") as span:
+            # 2) 세마포어 줄 서기 — chat() 과 같은 상한
+            wait_start = time.perf_counter()
+            async with self.semaphore:
+                wait_ms = (time.perf_counter() - wait_start) * 1000
+                start_time = time.perf_counter()
+                try:
+                    # 3) SSE 받기 — 줄마다 조각
+                    async with self.client.stream("POST", self.url, json=body) as response:
+                        if response.status_code >= 400:
+                            error_body = await response.aread()
+                            raise httpx.HTTPStatusError(f'{response.status_code} {error_body[:300]!r}',
+                                                        request=response.request, response=response)
+                        async for line in response.aiter_lines():
+                            chunk = self._parse_sse_line(line)
+                            if chunk is None:
+                                continue
+                            if chunk.get("done"):
+                                break
+                            # 마지막 조각(choices=[])에 usage · timings 가 온다 — 값이 있을 때만 바꿈
+                            if chunk.get("usage"):
+                                usage = chunk["usage"]
+                            chunk_timings = chunk.get("timings") or {}
+                            if chunk_timings.get("predicted_ms") is not None:
+                                timings = chunk_timings
+                            choices = chunk.get("choices") or []
+                            if len(choices) == 0:
+                                continue
+                            choice = choices[0]
+                            if choice.get("finish_reason"):
+                                finish_reason = choice["finish_reason"]
+                            delta = choice.get("delta") or {}
+                            reasoning_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            if reasoning_piece:
+                                thinking_parts.append(reasoning_piece)
+                            content_piece = delta.get("content") or ""
+                            if content_piece == "":
+                                continue
+                            # 첫 content 조각 = TTFT
+                            now = time.perf_counter()
+                            if first_token_time is None:
+                                first_token_time = now
+                            last_token_time = now
+                            chunk_count += 1
+                            text_parts.append(content_piece)
+                            await on_token(content_piece)
+                except Exception as e:
+                    error_text = f'{type(e).__name__}: {e}'
+                    print(f'[error]OpenAICompatLLM.chat_stream=>{self.name} 스트리밍 실패, 한 번에 받기로 다시:{error_text}')
+            service_ms = (time.perf_counter() - start_time) * 1000
+
+            #==============================================================
+            # 4) 실패 → chat() 으로 다시 (세마포어를 놓은 뒤라 chat() 이 다시 줄 선다)
+            #==============================================================
+            if error_text:
+                span.set(status="error", error=error_text, wait_ms=round(wait_ms, 2), streamed=False,
+                         target={"service": self.name, "url": self.url, "model": self.model_name})
+                already_sent = len(text_parts) > 0                # 화면에 조각이 이미 나갔는지
+                if already_sent and on_fallback is not None:
+                    await on_fallback()
+                result = await self.chat(messages, max_tokens=max_tokens, thinking=thinking)
+                result.stream_fallback = True
+                return result
+            #==============================================================
+
+            # 5) 결과 만들기 — chat() 의 _to_result 와 같은 필드
+            text = "".join(text_parts)
+            tokens_out = usage.get("completion_tokens") or 0
+            tokens_out_estimated = False
+            if tokens_out == 0 and chunk_count > 0:
+                tokens_out = chunk_count                         # usage 가 없으면 조각 수로 어림 (조각 ≈ 토큰)
+                tokens_out_estimated = True
+            cached_tokens = timings.get("cache_n")
+            if cached_tokens is None:
+                details = usage.get("prompt_tokens_details") or {}
+                cached_tokens = details.get("cached_tokens") or 0
+
+            # TTFT · TPS — 첫 조각 시각으로 직접, TPS 는 서버 값이 있으면 그대로 아니면 토큰 ÷ (마지막 − 첫 조각)
+            ttft_ms = None
+            tps = None
+            if first_token_time is not None:
+                ttft_ms = round((first_token_time - start_time) * 1000, 1)
+                server_tps = timings.get("predicted_per_second")
+                decode_seconds = last_token_time - first_token_time
+                if server_tps is not None:
+                    tps = round(float(server_tps), 2)
+                elif decode_seconds > 0 and tokens_out > 1:
+                    tps = round((tokens_out - 1) / decode_seconds, 2)    # 첫 토큰 뒤로 만든 토큰 ÷ 걸린 시간
+            prefill_ms = timings.get("prompt_ms")
+            decode_ms = timings.get("predicted_ms")
+
+            result = LLMResult(
+                text=text,
+                thinking="".join(thinking_parts),
+                finish_reason=finish_reason,
+                tokens_in=usage.get("prompt_tokens") or 0,
+                tokens_out=tokens_out,
+                cached_tokens=int(cached_tokens or 0),
+                service_ms=round(service_ms, 1),
+                raw_timings=timings,
+                ttft_ms=ttft_ms,
+                tps=tps,
+                prefill_ms=round(float(prefill_ms), 1) if prefill_ms is not None else None,
+                decode_ms=round(float(decode_ms), 1) if decode_ms is not None else None,
+                streamed=True,
+                ttft_mode="stream",
+                tokens_out_estimated=tokens_out_estimated,
+            )
+            span.set(wait_ms=round(wait_ms, 2), service_ms=result.service_ms,
+                     tokens_in=result.tokens_in, tokens_out=result.tokens_out,
+                     ttft_ms=result.ttft_ms, tps=result.tps, prefill_ms=result.prefill_ms, decode_ms=result.decode_ms,
+                     streamed=True, ttft_mode="stream",
+                     target={"service": self.name, "url": self.url, "model": self.model_name},
+                     output={"finish_reason": result.finish_reason, "cached_tokens": result.cached_tokens,
+                             "thinking": thinking, "chunks": chunk_count,
+                             "tokens_out_estimated": tokens_out_estimated})
+        return result
 
     #------------------------------------------------------------------
     # HTTP 연결 닫기

@@ -39,6 +39,7 @@ from arag_adapters import BgeEmbedder
 from arag_core.textutil import normalize_for_match
 
 from .pipeline import Pipeline, make_query_text
+from .stream_view import StreamCheck        # [bong][2026-12-16] AR-010 --stream-check (화면 답 = 저장 답 확인)
 from .pipeline import okf_search_config     # [bong][2026-12-11] 세 갈래 검색이면 OKF DB 문서 경로도 읽기
 
 __all__ = ["run_eval", "run_eval_nav", "report", "run_search_compare", "make_packets", "score_ac", "SEARCH_VARIANTS",
@@ -444,8 +445,10 @@ def judge_question(item:dict)->str:
 # -option : limit = 문항 수 제한 (0=전부), generate = 답 생성까지, overrides = 설정 덮어쓰기, recorder
 # -out: path:str = 결과 파일
 #----------------------------------------------------------------------
+# [bong][2026-12-16] AR-010 -option : stream_check = True 면 사건 콜백으로 화면 정리기(StreamFilter)를 돌려
+#           "화면 마지막 답 = 저장된 답" 을 문항마다 확인 (결과 줄 stream_check, 요약 stream_mismatch) (default=False)
 async def run_eval(config:dict, set_name:str, name:str, limit:int=0, generate:bool=True,
-                   overrides:dict|None=None, recorder=None, mode:str="simple")->str:
+                   overrides:dict|None=None, recorder=None, mode:str="simple", stream_check:bool=False)->str:
     runs_dir = config["eval"]["runs_dir"]
     os.makedirs(runs_dir, exist_ok=True)
     out_path = os.path.join(runs_dir, f'{name}.jsonl')
@@ -475,7 +478,8 @@ async def run_eval(config:dict, set_name:str, name:str, limit:int=0, generate:bo
             if item["id"] in done_ids:
                 continue
             row = await evaluate_item(pipeline=pipeline, item=item, set_name=set_name, name=name,
-                                      generate=generate, path_by_doc_id=path_by_doc_id, config=config, mode=mode)
+                                      generate=generate, path_by_doc_id=path_by_doc_id, config=config, mode=mode,
+                                      stream_check=stream_check)      # [bong][2026-12-16] AR-010
             with open(out_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -538,12 +542,22 @@ def save_evidence_text_enabled(config:dict)->bool:
 # -out: row:dict = 결과 한 줄
 #----------------------------------------------------------------------
 async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, generate:bool,
-                        path_by_doc_id:dict, config:dict, mode:str="simple")->dict:
+                        path_by_doc_id:dict, config:dict, mode:str="simple", stream_check:bool=False)->dict:
     row = {"id": item["id"], "set": set_name, "type": item.get("type", ""), "answerable": item.get("answerable", True)}
+    #==============================================================
+    # [bong][2026-12-16] AR-010 --stream-check — 콜백을 줄 때만 스트리밍 경로 (안 주면 지금과 같은 경로)
+    #==============================================================
+    checker = None
+    ask_kwargs:dict = {}
+    if stream_check:
+        evidence_line = bool((config.get("generate") or {}).get("evidence_line", False))
+        checker = StreamCheck(evidence_line=evidence_line)
+        ask_kwargs["on_event"] = checker.on_event
+    #==============================================================
     try:
         result = await pipeline.ask(item["question"], history=item.get("history") or [], kind="eval", mode=mode,
                                     run_fields={"eval": {"name": name, "set": set_name, "id": item["id"]}, "keep": True},
-                                    generate=generate)
+                                    generate=generate, **ask_kwargs)
     except Exception as e:
         row["error"] = f'{type(e).__name__}: {e}'[:500]
         return row
@@ -586,6 +600,9 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
         "version": result.get("version"),
         "evidence_versions": [evidence.get("version", "") for evidence in result["evidence"]],
     })
+    # [bong][2026-12-16] AR-010 화면 답 = 저장 답 확인 결과 (mismatch 0 · screen_equals True 여야 정상)
+    if checker is not None:
+        row["stream_check"] = checker.summary(final_answer=result["answer"])
     return row
 
 
@@ -812,6 +829,21 @@ def report(config:dict, name:str)->dict:
     summary["tokens_out_mean"] = mean([row["counts"]["tokens_out_large"] for row in rows
                                        if row["counts"]["qwen_large"] > 0])
     summary["degraded"] = sum(1 for row in rows if row.get("degraded"))
+    #==============================================================
+    # [bong][2026-12-16] AR-010 --stream-check 요약 (그 옵션으로 돌린 run 에만)
+    #==============================================================
+    stream_rows = [row["stream_check"] for row in rows if row.get("stream_check")]   # 확인한 문항만
+    if len(stream_rows) > 0:
+        summary["stream_checked"] = len(stream_rows)
+        summary["stream_mismatch"] = sum(1 for check in stream_rows if check.get("mismatch"))
+        summary["stream_screen_equals"] = sum(1 for check in stream_rows if check.get("screen_equals"))
+        reset_hist:dict = {}
+        for check in stream_rows:
+            for reason in check.get("resets") or []:
+                reset_hist[reason] = reset_hist.get(reason, 0) + 1
+        summary["stream_resets"] = reset_hist
+        summary["stream_fallback"] = sum(1 for check in stream_rows if "stream_fallback" in (check.get("degraded") or []))
+    #==============================================================
 
     # Answer Correctness (score 를 돌렸으면)
     ac_path = os.path.join(config["eval"]["runs_dir"], f'{name}.ac.json')
