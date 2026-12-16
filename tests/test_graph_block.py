@@ -77,6 +77,8 @@ def test_resolve_as_of():
     assert resolve_as_of("2024년에 지원금 얼마였어?", "2026-12-02") == ("2024-12-31", False)
     assert resolve_as_of("2025년 5월 기준으로", "2026-12-02") == ("2025-05-15", False)
     assert resolve_as_of("작년에는?", "2026-12-02") == ("2025-12-31", False)
+    assert resolve_as_of("재작년에는?", "2026-12-02") == ("2024-12-31", False)   # [bong][2026-12-16] 재작년이 작년으로 잡히던 버그
+    assert resolve_as_of("지난해에는?", "2026-12-02") == ("2025-12-31", False)
     assert resolve_as_of("지원금이 예전이랑 바뀌었어?", "2026-12-02") == ("2026-12-02", True)
 
 
