@@ -153,6 +153,36 @@ def okf_search_config(config:dict, overrides:dict|None=None)->dict:
     return okf_config
 
 
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-009 리랭커 생략 설정 읽기 => [retrieve.adaptive_rerank] + 덮어쓰기 + 기본값 (기본 끔)
+# - 덮어쓰기는 --override 'retrieve.adaptive_rerank={"enabled":true,"rule":"vec_gap","threshold":0.02}' (있는 키만 바꿈)
+# -in : config = load_config 결과
+# -option : overrides = {"retrieve": {"adaptive_rerank": {...}}} (default=None)
+# -out: adaptive_config:dict = {"enabled", "rule", "threshold", "agree_k", "agree_m"}
+#----------------------------------------------------------------------
+def adaptive_rerank_config(config:dict, overrides:dict|None=None)->dict:
+    # 1) 기본값 — enabled=false 면 지금처럼 늘 리랭커
+    adaptive_config:dict = {
+        "enabled": False,                    # 생략 규칙을 쓸지
+        "rule": "vec_gap_and_agree",         # rrf_gap | vec_gap | branch_agree | vec_gap_and_agree
+        "threshold": 0.02,                   # rrf_gap · vec_gap 문턱
+        "agree_k": 3,                        # 두 갈래 상위 몇 개를 비교
+        "agree_m": 2,                        # 그중 몇 개 이상 같으면 일치
+    }
+
+    # 2) 설정 파일 값
+    file_config = config.get("retrieve", {}).get("adaptive_rerank", {})
+    if isinstance(file_config, dict):
+        adaptive_config.update(file_config)
+
+    # 3) 덮어쓰기 값 (비교 실험용)
+    if overrides is not None:
+        override_config = overrides.get("retrieve", {}).get("adaptive_rerank", {})
+        if isinstance(override_config, dict):
+            adaptive_config.update(override_config)
+    return adaptive_config
+
+
 #######################################################################################################
 # 조립기
 #######################################################################################################
@@ -225,10 +255,20 @@ class Pipeline:
         # 1) 포트 (어댑터)
         embedder = BgeEmbedder(url=config["embed"]["url"], model=config["embed"]["model"], dim=config["embed"]["dim"],
                                batch=config["embed"]["batch"], recorder=recorder)
+        #==============================================================
+        # [bong][2026-12-16] AR-009 전문 분석기 변형 — 덮어쓰기 retrieve.text_variant > [mongo].text_variant > 'nori'
+        #   => 'nori' 면 지금과 같은 인덱스 · 질의. 다른 변형은 그 인덱스가 있는 시험 DB 에서만 (index-text-variant)
+        #==============================================================
+        text_variant = retrieve_config.get("text_variant", mongo_config.get("text_variant", "nori"))
+        text_weights = retrieve_config.get("text_weights", None)          # nori+bigram 때 {"nori":1.0,"bigram":0.3}
         search = MongoSearchStore(uri=mongo_config["uri"], db=mongo_config["db"], mode=retrieve_config["mode"],
                                   weights=retrieve_config["weights"], num_candidates=retrieve_config["num_candidates"],
                                   branch_limit=retrieve_config["branch_limit"],
-                                  vector_index=mongo_config["vector_index"], text_index=mongo_config["text_index"])
+                                  vector_index=mongo_config["vector_index"], text_index=mongo_config["text_index"],
+                                  text_variant=text_variant, text_weights=text_weights)
+        if text_variant != "nori":
+            print(f'*전문 분석기 변형:{text_variant} 인덱스:{search.variant_text_index} 가중치:{search.text_weights}')
+        #==============================================================
         reranker = VllmReranker(url=config["rerank"]["url"], model=config["rerank"]["model"], recorder=recorder)
         chunks = MongoChunkStore(uri=mongo_config["uri"], db=mongo_config["db"])
         #==============================================================
@@ -314,11 +354,22 @@ class Pipeline:
             pin_count = okf_retrieve_config["nav_pin"]
             print(f'*nav 예약:nav 상위 {pin_count}개 — 리랭커 상위에 없어도 J2 문턱만 넘으면 근거 상한 밖에 얹음')
         blocks:dict = {}
+        adaptive_config = adaptive_rerank_config(config=config, overrides=overrides)   # [bong][2026-12-16] AR-009
+        if adaptive_config["enabled"]:
+            print(f'*리랭커 생략 규칙:{adaptive_config["rule"]} 문턱 {adaptive_config["threshold"]} '
+                  f'(상위 {adaptive_config["agree_k"]} 중 {adaptive_config["agree_m"]} 일치)')
         blocks["retrieve"] = Retrieve(embedder=embedder, search=search, reranker=reranker, recorder=recorder,
                                       cfg=RetrieveConfig(candidates=retrieve_config["candidates"],
                                                          top_k=retrieve_config["rerank_top"],
                                                          use_rerank=retrieve_config["use_rerank"],
-                                                         pin_prefix=pin_prefix, pin_count=pin_count))
+                                                         pin_prefix=pin_prefix, pin_count=pin_count,
+                                                         # [bong][2026-12-16] AR-009 리랭커 생략 (기본 끔) · 후보 내보내기
+                                                         adaptive_rerank=adaptive_config["enabled"],
+                                                         skip_rule=adaptive_config["rule"],
+                                                         skip_threshold=float(adaptive_config["threshold"]),
+                                                         agree_k=int(adaptive_config["agree_k"]),
+                                                         agree_m=int(adaptive_config["agree_m"]),
+                                                         keep_branches=bool(retrieve_config.get("keep_branches", False))))
         blocks["analyze"] = Analyze(decider=jev, chunks=chunks, recorder=recorder,
                                     cfg=AnalyzeConfig(drop_threshold=analyze_config["drop"],
                                                       min_keep=analyze_config["min_keep"],

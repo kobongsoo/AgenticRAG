@@ -2,5 +2,6 @@
 # arag_retrieve — Retrieve 블록 (설계서 6.2)
 #----------------------------------------------------------------------
 from .block import *
+from .rerank_skip import *   # [bong][2026-12-16] AR-009 리랭커 생략 규칙
 
 __version__ = "0.1.0"

@@ -13,6 +13,10 @@
 #     · doc_recall@10 · doc_recall_final = 정답 문서 중 들어온 비율 (다중 홉 · 열거는 문서가 다 있어야 답함)
 #     · key_value_acc = 답에 must_include 값이 다 있고 must_not_include 값이 없는 비율 (판정 없이 자동)
 #     · packets · score 는 결과 줄의 set 으로 평가셋을 고른다 (v2 고정이던 것)
+# - [bong][2026-12-16] AR-009 검색 비교 확장
+#     · 분석기 변형 이름 '<방식>@<분석기>' (예: hybrid_1_1+rerank@nori+bigram_0.3, text@kiwi) — eval search --variants
+#     · --dump-candidates : 갈래 정보 · 후보 · 리랭커 점수를 eval/runs/<이름>.candidates.jsonl 로 (eval rerank-sim 입력)
+#     · spacing 평가셋 (띄어쓰기 · 고유명사 · 조사 · 오타 20문항, Claude 작성) — 운영 DB 문서로 답함
 #----------------------------------------------------------------------
 
 #--------------------------------------------------------------------------------
@@ -37,15 +41,18 @@ from arag_core.textutil import normalize_for_match
 from .pipeline import Pipeline, make_query_text
 from .pipeline import okf_search_config     # [bong][2026-12-11] 세 갈래 검색이면 OKF DB 문서 경로도 읽기
 
-__all__ = ["run_eval", "run_eval_nav", "report", "run_search_compare", "make_packets", "score_ac", "SEARCH_VARIANTS"]
+__all__ = ["run_eval", "run_eval_nav", "report", "run_search_compare", "make_packets", "score_ac", "SEARCH_VARIANTS",
+           "variant_overrides", "ANALYZER_NAMES"]   # [bong][2026-12-16] AR-009
 
 #----------------------------------------------------------------------
 # 전역 변수들 선언
 #----------------------------------------------------------------------
 TYPES = ["single", "multi", "reasoning"]   # v2 유형 — [bong][2026-12-01] 집계는 types_of() 로 결과에 나온 유형을 모두 본다 (이 순서가 앞)
-SET_NAMES = ["v2", "mismatch", "onto", "gov", "multi"]     # [bong][2026-12-01] 평가셋 이름 (cli --set 선택지) · [bong][2026-12-02] gov = 정부문서 새 문항(E1)
+SET_NAMES = ["v2", "mismatch", "onto", "gov", "multi", "spacing"]     # [bong][2026-12-01] 평가셋 이름 (cli --set 선택지) · [bong][2026-12-02] gov = 정부문서 새 문항(E1)
                                                            # [bong][2026-12-16] multi = 다항목 질문 20문항 (AR-001 클레임 판정 측정용)
+                                                           # [bong][2026-12-16] spacing = 띄어쓰기 · 고유명사 · 조사 · 오타 20문항 (AR-009 분석기 비교)
 DEFAULT_EVALSET_MULTI = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 설정에 [eval].evalset_multi 가 없을 때 (실험 설정 파일들)
+DEFAULT_EVALSET_SPACING = "dataset/eval/evalset_spacing_v1.jsonl"   # [bong][2026-12-16] AR-009 설정에 [eval].evalset_spacing 이 없을 때
 W_FACT = 0.75           # Answer Correctness 사실 F1 비중 (RAGAS, DecideRAG 와 같음)
 W_SIM = 0.25            # 코사인 비중
 
@@ -59,6 +66,35 @@ SEARCH_VARIANTS = {
     "hybrid_1_1+rerank": {"mode": "hybrid", "weights": {"vec": 1.0, "txt": 1.0}, "use_rerank": True},
     "hybrid_2_1+rerank": {"mode": "hybrid", "weights": {"vec": 2.0, "txt": 1.0}, "use_rerank": True},
 }
+
+# [bong][2026-12-16] AR-009 분석기 변형 이름 (방식 이름 뒤 '@' 로 붙임) → retrieve 덮어쓰기
+#   nori+bigram_0.3 = Nori 1.0 + 바이그램 0.3 가중치. 다른 이름은 가중치 없음
+ANALYZER_NAMES = ["nori", "nori+bigram_0.3", "nori+bigram_0.5", "bigram", "kiwi"]
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-009 검색 비교 방식 이름 → retrieve 덮어쓰기
+#   => '<방식>' 은 SEARCH_VARIANTS 그대로, '<방식>@<분석기>' 는 text_variant · text_weights 를 더함
+# -in : variant_name = 'hybrid_1_1+rerank@nori+bigram_0.3'
+# -out: overrides:dict = {"mode": "hybrid", …, "text_variant": "nori+bigram", "text_weights": {"nori": 1.0, "bigram": 0.3}}
+#----------------------------------------------------------------------
+def variant_overrides(variant_name:str)->dict:
+    base_name, _, analyzer_name = variant_name.partition("@")
+    assert base_name in SEARCH_VARIANTS, f'variant is wrong:{variant_name}'
+    overrides = dict(SEARCH_VARIANTS[base_name])
+    if analyzer_name == "":
+        return overrides                                  # 분석기를 안 적으면 설정 그대로 (지금 동작)
+    assert analyzer_name in ANALYZER_NAMES, f'analyzer is wrong:{analyzer_name}'
+
+    #-------------------------------------------------------------------
+    if analyzer_name.startswith("nori+bigram_"):
+        bigram_weight = float(analyzer_name.split("_", 1)[1])     # 'nori+bigram_0.3' → 0.3
+        overrides["text_variant"] = "nori+bigram"
+        overrides["text_weights"] = {"nori": 1.0, "bigram": bigram_weight}
+    #-------------------------------------------------------------------
+    else:
+        overrides["text_variant"] = analyzer_name             # nori | bigram | kiwi
+    return overrides
 
 
 #======================================================================
@@ -100,6 +136,12 @@ def load_items(config:dict, set_name:str)->list:
         if not os.path.isabs(multi_path):
             multi_path = os.path.join(config["_root"], multi_path)       # 프로젝트 폴더 기준
         return read_jsonl(multi_path)
+    # [bong][2026-12-16] AR-009 띄어쓰기 · 고유명사 · 조사 · 오타 평가셋 — 회사문서가 근거라 운영 DB(또는 그 복사본)에서
+    if set_name == "spacing":
+        spacing_path = config["eval"].get("evalset_spacing", DEFAULT_EVALSET_SPACING)
+        if not os.path.isabs(spacing_path):
+            spacing_path = os.path.join(config["_root"], spacing_path)   # 프로젝트 폴더 기준
+        return read_jsonl(spacing_path)
 
     v2_items = read_jsonl(config["eval"]["evalset_v2"])
     if set_name == "v2":
@@ -817,31 +859,56 @@ def load_ragas_summaries(runs_dir:str, name:str)->dict:
 # 검색 방식 비교 => 방식마다 Retrieve 블록만 돌려 점수
 # -in : config, set_name, name
 # -option : variants = 방식 이름 목록 (default=SEARCH_VARIANTS 전부)
+#           [bong][2026-12-16] AR-009 '<방식>@<분석기>' 도 받음 (variant_overrides)
+# -option : dump_candidates = [bong][2026-12-16] AR-009 True 면 갈래 정보 · 후보 · 리랭커 점수를
+#           eval/runs/<name>.candidates.jsonl 로 (방식 1개만, default=False → variants 기본 ['hybrid_1_1+rerank'])
 # -out: summary:dict = {방식: {"doc_hit@10", "mrr", "evidence@10", "distractors@10", "ms_mean"}}
 #----------------------------------------------------------------------
-async def run_search_compare(config:dict, set_name:str, name:str, variants:list|None=None)->dict:
+async def run_search_compare(config:dict, set_name:str, name:str, variants:list|None=None,
+                             dump_candidates:bool=False)->dict:
     from arag_retrieve import RetrieveInput
 
-    if variants is None:
+    if variants is None or len(variants) == 0:
         variants = list(SEARCH_VARIANTS.keys())
+        if dump_candidates:
+            variants = ["hybrid_1_1+rerank"]          # [bong][2026-12-16] 후보 내보내기는 운영과 같은 방식 하나로
+    assert not dump_candidates or len(variants) == 1, f'dump_candidates 는 방식 1개만:{variants}'
+    for variant_name in variants:
+        variant_overrides(variant_name)               # [bong][2026-12-16] 이름이 틀리면 돌리기 전에 멈춤
     items = load_items(config=config, set_name=set_name)
     answerable_items = [item for item in items if item.get("answerable", True)]   # 답 있는 문항만
     path_by_doc_id = load_doc_paths(config)
     history_count = config["retrieve"].get("history_queries", 2)
 
+    # [bong][2026-12-16] AR-009 후보 내보내기 파일 (처음부터 새로)
+    dump_file = None
+    if dump_candidates:
+        os.makedirs(config["eval"]["runs_dir"], exist_ok=True)
+        dump_path = os.path.join(config["eval"]["runs_dir"], f'{name}.candidates.jsonl')
+        dump_file = open(dump_path, "w", encoding="utf-8")
+
     summary:dict = {}
     for variant_name in variants:
-        pipeline = Pipeline.from_config(config, overrides={"retrieve": SEARCH_VARIANTS[variant_name]})
+        retrieve_overrides = variant_overrides(variant_name)          # [bong][2026-12-16] AR-009 분석기 변형 포함
+        if dump_candidates:
+            retrieve_overrides["keep_branches"] = True                # 갈래 정보 · 후보를 출력에 담게
+        pipeline = Pipeline.from_config(config, overrides={"retrieve": retrieve_overrides})
         scores_list:list = []
         elapsed_list:list = []
+        rerank_ms_list:list = []                                      # [bong][2026-12-16] 리랭커 단계 ms
         try:
             for item in answerable_items:
                 query_text = make_query_text(item["question"], item.get("history") or [], history_count)
                 start_time = time.perf_counter()
                 output = await pipeline.retrieve.run(RetrieveInput(queries=[query_text], groups=["all"]))
                 elapsed_list.append((time.perf_counter() - start_time) * 1000)
+                rerank_ms_list.append(output.timings_ms.get("rerank"))
                 hits = [{"doc_id": hit.doc_id, "text": hit.text} for hit in output.hits]   # 점수 계산용 모양
                 scores_list.append(score_hits(item=item, hits=hits, path_by_doc_id=path_by_doc_id, config=config))
+                if dump_file is not None:
+                    dump_row = candidate_dump_row(set_name=set_name, item=item, query_text=query_text,
+                                                  output=output, path_by_doc_id=path_by_doc_id)
+                    dump_file.write(json.dumps(dump_row, ensure_ascii=False) + "\n")
         finally:
             await pipeline.aclose()
 
@@ -852,6 +919,7 @@ async def run_search_compare(config:dict, set_name:str, name:str, variants:list|
             "evidence@10": mean([scores.get("evidence_hits") for scores in scores_list]),
             "distractors@10": mean([scores.get("distractors") for scores in scores_list]),
             "ms_mean": mean(elapsed_list),
+            "rerank_ms_mean": mean(rerank_ms_list),                  # [bong][2026-12-16] AR-009 리랭커 단계 ms
         }
         # [bong][2026-12-01] 유형별 정답 문서 재현율 (온톨로지 평가셋은 유형마다 필요한 문서 수가 다름)
         for type_name in types_of([item.get("type", "") for item in answerable_items]):
@@ -866,6 +934,10 @@ async def run_search_compare(config:dict, set_name:str, name:str, variants:list|
               f'근거@10 {line["evidence@10"]:.3f}  방해@10 {line["distractors@10"]:.2f}  {line["ms_mean"]:.0f}ms',
               flush=True)
 
+    if dump_file is not None:
+        dump_file.close()
+        print(f'*후보 저장:{dump_path}')                              # [bong][2026-12-16] AR-009
+
     # 저장
     os.makedirs(config["eval"]["runs_dir"], exist_ok=True)
     out_path = os.path.join(config["eval"]["runs_dir"], f'{name}.search.json')
@@ -873,6 +945,24 @@ async def run_search_compare(config:dict, set_name:str, name:str, variants:list|
         json.dump({"set": set_name, "count": len(answerable_items), "variants": summary}, f, ensure_ascii=False, indent=2)
     print(f'*저장:{out_path}')
     return summary
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-009 후보 내보내기 한 줄 (CandidateDump) => eval rerank-sim 이 DB 없이 다시 점수를 낼 수 있게
+#   후보마다 문서 경로 · body_hash(같은 본문 하나만) · 글 · 리랭커 점수를 담는다 (검색 순서 그대로)
+# -in : set_name, item, query_text, output = RetrieveOutput (keep_branches=True 로 돌린 것), path_by_doc_id
+# -out: row:dict = {"id","set","query","vec","txt","rrf","candidates","timings_ms","top_k"}
+#----------------------------------------------------------------------
+def candidate_dump_row(set_name:str, item:dict, query_text:str, output, path_by_doc_id:dict)->dict:
+    branches = output.branches or {}
+    candidates:list = []
+    for candidate_row in output.candidate_rows:
+        entry = dict(candidate_row)
+        entry["path"] = path_by_doc_id.get(candidate_row["doc_id"], "")     # 정답 문서 비교용 경로
+        candidates.append(entry)
+    return {"id": item["id"], "set": set_name, "query": query_text,
+            "vec": branches.get("vec", []), "txt": branches.get("txt", []), "rrf": branches.get("rrf", []),
+            "candidates": candidates, "timings_ms": dict(output.timings_ms), "top_k": len(output.hits)}
 
 
 #======================================================================

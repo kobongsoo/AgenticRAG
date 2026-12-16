@@ -21,6 +21,11 @@
 #          .venv/bin/python -m arag_app eval score --name base                # AC 점수
 #          .venv/bin/python -m arag_app eval ragas --name base [--judge-config 설정] [--tag r2]   # [bong][2026-12-16] AR-005 RAGAS (평가 뒤 따로)
 #          .venv/bin/python -m arag_app mcp [--groups 인사팀] [--strict-acl] [--no-obs]   # [bong][2026-12-16] AR-007 MCP 서버 (stdio)
+#          [bong][2026-12-16] AR-009 리랭커 생략 · BM25 분석기 비교
+#          .venv/bin/python -m arag_app eval search --set v2 --name c_v2 --dump-candidates         # 후보 · 갈래 정보 저장
+#          .venv/bin/python -m arag_app eval rerank-sim --name c_v2,c_mismatch                      # 생략 규칙 모의 실험
+#          .venv/bin/python -m arag_app --db agentic_rag_ar009 index-text-variant --variant all     # 시험 DB 에 변형 인덱스
+#          .venv/bin/python -m arag_app --db agentic_rag_ar009 eval search --set v2 --name s --variants text@nori,text@kiwi
 #          [bong][2026-12-02] 온톨로지 1단계 (온톨로지통합 설계서 5.5)
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto build [--force] [--doc 경조사] [--llm small]
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto status | show 대표이사 | export --out eval/kg/kg.jsonl
@@ -53,6 +58,7 @@ from .kgbuild import run_build, run_export, run_show, run_status as run_onto_sta
 from .pipeline import Pipeline
 from .pipeline import attach_otel     # [bong][2026-12-16] AR-005 OTel 내보내기
 from .versions_cmd import run_versions     # [bong][2026-12-16] AR-003 판 메타 보기 · 채우기
+from .text_variant_cmd import run_index_text_variant   # [bong][2026-12-16] AR-009 BM25 분석기 변형 인덱스 (시험 DB)
 from arag_extract.versions import compute_document_versions   # [bong][2026-12-16] AR-003 색인기에 넣을 판 계산 함수
 
 
@@ -142,8 +148,20 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
             version_planner = None
             if index_config.get("version_meta", True):
                 version_planner = compute_document_versions
+            #==============================================================
+            # [bong][2026-12-16] AR-009 [index].extra_text_fields (기본 없음) — 색인 때 text_morph · text_bigram 필드
+            #   => kiwi 변형 인덱스(chunks_text_morph)를 쓰는 DB 만 필요. 인덱스는 index-text-variant 로 만든다
+            #==============================================================
+            text_field_maker = None
+            extra_text_fields = index_config.get("extra_text_fields", [])
+            if extra_text_fields:
+                from arag_adapters.text_variants import make_extra_text_fields
+
+                def text_field_maker(chunk_rows:list):
+                    make_extra_text_fields(chunk_rows=chunk_rows, field_names=extra_text_fields)
+                print(f'*검색용 추가 필드:{extra_text_fields}')
             indexer = Indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder,
-                              version_planner=version_planner)
+                              version_planner=version_planner, text_field_maker=text_field_maker)
         else:
             # [bong][2026-12-09] OKF 색인기 (arag_okf.OkfIndexer) — 문서 id · 제목 · 추가 필드만 다름
             indexer = make_indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder)
@@ -943,7 +961,15 @@ async def run_eval_command(config:dict, args)->int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     #-------------------------------------------------------------------
     elif args.action == "search":
-        await run_search_compare(config=config, set_name=args.set, name=args.name)
+        # [bong][2026-12-16] AR-009 --variants (분석기 변형 '<방식>@<분석기>' 포함) · --dump-candidates
+        variant_names = [variant.strip() for variant in args.variants.split(",") if variant.strip()]   # 'a,b' → ['a','b']
+        await run_search_compare(config=config, set_name=args.set, name=args.name, variants=variant_names,
+                                 dump_candidates=args.dump_candidates)
+    #-------------------------------------------------------------------
+    elif args.action == "rerank-sim":             # [bong][2026-12-16] AR-009 저장한 후보로 리랭커 생략 규칙 모의 실험
+        from .rerank_sim import run_rerank_sim
+        names = [name.strip() for name in args.name.split(",") if name.strip()]     # 'c_v2,c_gov' → 여러 평가셋
+        run_rerank_sim(config=config, names=names, out_name=args.out)
     #-------------------------------------------------------------------
     elif args.action == "packets":
         make_packets(config=config, name=args.name, batches=args.batches)
@@ -1064,7 +1090,8 @@ def build_arg_parser()->argparse.ArgumentParser:
     # [bong][2026-12-01] eval
     eval_parser = commands.add_parser("eval", help="평가")
     eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score", "nav", "ragas",
-                                                "jev-calib", "jev-drift"])   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005 · jev-calib · jev-drift = AR-008
+                                                "jev-calib", "jev-drift",
+                                                "rerank-sim"])   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005 · jev-calib · jev-drift = AR-008 · rerank-sim = AR-009
     eval_parser.add_argument("--set", default="v2", choices=SET_NAMES,
                              help="평가셋 ([bong][2026-12-01] onto = 온톨로지 평가셋, doc2 를 색인한 --db 에서)")
     eval_parser.add_argument("--name", required=True, help="결과 이름 (eval/runs/<이름>.jsonl)")
@@ -1086,6 +1113,23 @@ def build_arg_parser()->argparse.ArgumentParser:
     eval_parser.add_argument("--j7-testset", default="", help="jev-calib: J7 라벨 시험지 jsonl (default=[eval.calib].j7_testset)")
     eval_parser.add_argument("--days", type=int, default=7, help="jev-drift: 최근 며칠 obs 를 볼지")
     eval_parser.add_argument("--calibration", default="", help="jev-drift: 기준 분포가 든 보정표 (default=[jev.calibration].file)")
+    # [bong][2026-12-16] AR-009 eval search · rerank-sim 옵션
+    eval_parser.add_argument("--variants", default="",
+                             help="search: 방식 이름 쉼표 목록 (예: hybrid_1_1,hybrid_1_1+rerank@nori+bigram_0.3, 없으면 전부)")
+    eval_parser.add_argument("--dump-candidates", action="store_true",
+                             help="search: 갈래 정보 · 후보 · 리랭커 점수를 eval/runs/<이름>.candidates.jsonl 로 (rerank-sim 입력)")
+
+    # [bong][2026-12-16] AR-009 index-text-variant — 시험 DB 에 BM25 분석기 변형 인덱스 · 필드 (운영 DB 는 거부)
+    variant_parser = commands.add_parser("index-text-variant", help="시험 DB 에 BM25 분석기 변형 인덱스 만들기 (AR-009)")
+    variant_parser.add_argument("--variant", default="all", choices=["all", "nori+bigram", "bigram", "kiwi"],
+                                help="만들 변형 (all = 셋 다)")
+    variant_parser.add_argument("--rebuild", action="store_true", help="이미 있는 변형 인덱스를 지우고 다시 (색인 시간 재기)")
+    variant_parser.add_argument("--force-fields", action="store_true", help="text_morph 등 필드를 이미 있어도 다시 씀")
+    variant_parser.add_argument("--fields", default="", choices=["", "text_bigram"],
+                                help="2안 필드도 쓰기 (사용자 정의 분석기를 못 쓰는 mongot 용)")
+    variant_parser.add_argument("--size-container", default="agentic-mongo",
+                                help="인덱스 크기를 잴 mongodb-atlas-local 도커 컨테이너 이름 (비우면 안 잼)")
+    variant_parser.add_argument("--allow-service-db", action="store_true", help="운영 DB 에도 허용 (쓰지 말 것)")
 
     # [bong][2026-12-02] onto — 온톨로지 그래프 구축 · 현황 · 보기 · 내보내기 (온톨로지통합 설계서 5.5)
     onto_parser = commands.add_parser("onto", help="온톨로지 그래프")
@@ -1145,6 +1189,9 @@ def main():
     #-------------------------------------------------------------------
     elif args.command == "versions":                      # [bong][2026-12-16] 판 메타 보기 · 채우기 (AR-003)
         exit_code = asyncio.run(run_versions(config=config, args=args))
+    #-------------------------------------------------------------------
+    elif args.command == "index-text-variant":            # [bong][2026-12-16] AR-009 BM25 분석기 변형 인덱스 (시험 DB)
+        exit_code = run_index_text_variant(config=config, args=args)
     #-------------------------------------------------------------------
     elif args.command == "ask":
         exit_code = asyncio.run(run_ask(config=config, args=args))

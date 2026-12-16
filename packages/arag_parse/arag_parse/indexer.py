@@ -70,9 +70,11 @@ class Indexer:
     # -option : recorder = Recorder 포트 (default=아무것도 안 함)
     # -option : version_planner = [bong][2026-12-16] AR-003 판 메타 계산 함수 (default=None → 판 메타 안 씀)
     #           docs:list[{"_id","title"}] → {doc_id: {"version_group","valid_from","valid_to","superseded_by"}}
+    # -option : text_field_maker = [bong][2026-12-16] AR-009 청크 행에 검색용 필드를 더하는 함수 (default=None → 안 씀)
+    #           chunk_rows:list → 없음 (제자리에서 text_morph · text_bigram 등을 더함, [index].extra_text_fields)
     #------------------------------------------------------------------
     def __init__(self, parser:DocParserWrapper, embedder, store, config:IndexerConfig, recorder=NOOP_RECORDER,
-                 version_planner=None):
+                 version_planner=None, text_field_maker=None):
         assert parser is not None, f'parser is empty'
         assert embedder is not None, f'embedder is empty'
         assert store is not None, f'store is empty'
@@ -85,6 +87,7 @@ class Indexer:
         self.recorder = recorder
         self.port_down_error:str = ""   # [bong][2026-12-01] 임베딩 서버가 안 되면 여기에 이유를 적고 색인을 멈춘다
         self.version_planner = version_planner   # [bong][2026-12-16] AR-003 판 메타 계산 함수 (None 이면 안 씀)
+        self.text_field_maker = text_field_maker # [bong][2026-12-16] AR-009 검색용 추가 필드 함수 (None 이면 안 씀)
 
     #==================================================================
     # 1부. 전체 흐름
@@ -303,6 +306,9 @@ class Indexer:
             # 글이 하나도 안 나온 문서 (그림만 있고 OCR 도 비었거나, 빈 문서)
             return await self._mark_failed(doc_id=doc_id, rel_path=rel_path, content_hash=content_hash,
                                            rc=0, error="청크 0개 (글 없음)", timings=timings, now=now)
+        # [bong][2026-12-16] AR-009 검색용 추가 필드 (Kiwi 형태소 text_morph 등) — 설정했을 때만
+        if self.text_field_maker is not None:
+            await asyncio.to_thread(self.text_field_maker, chunk_rows)     # 형태소 분석은 CPU 일이라 스레드로
         section_rows = make_section_rows(chunk_rows=chunk_rows)
         card = make_card(doc_title=doc_title, chunk_rows=chunk_rows, max_chars=self.config.card_chars)
 

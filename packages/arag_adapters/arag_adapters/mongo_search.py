@@ -7,6 +7,9 @@
 # - ACL 은 검색 단계에서 거른다 (벡터 filter · 전문 compound.filter) — 권한 없는 청크는 아예 안 나온다
 # - [bong][2026-12-16] AR-003 판 필터도 검색 단계에서 (version_date 를 주면) — 기준일에 유효한 판 청크만
 #   => 판 묶음 밖 청크(valid_from = null)는 늘 통과. 옛 판이 상위 K 자리를 차지하지 않게 리랭크 전에 거른다
+# - [bong][2026-12-16] AR-009 전문 분석기 변형 (text_variant, 기본 'nori' = 지금 그대로) — text_variants.py
+#   => search_detailed() 는 혼합 검색 결과와 함께 갈래별(벡터 · BM25) 순위 · 원점수와 RRF 점수를 준다
+#      ($rankFusion scoreDetails) — 리랭커 생략 규칙 · 후보 내보내기(eval search --dump-candidates)용
 # - 설치 : pip install pymongo
 # - 출처 : https://www.mongodb.com/docs/manual/reference/operator/aggregation/rankFusion/
 #----------------------------------------------------------------------
@@ -22,6 +25,8 @@ from pymongo import AsyncMongoClient, ASCENDING   # pip install pymongo
 
 from arag_core.contracts import ChunkRef
 from arag_core.errors import PortError
+
+from .text_variants import DEFAULT_TEXT_WEIGHTS, TEXT_VARIANTS, text_variant_operator, variant_index_name   # [bong][2026-12-16] AR-009
 
 __all__ = ["MongoSearchStore", "MongoChunkStore", "row_to_chunk_ref", "version_vector_filter", "version_text_filter"]
 
@@ -101,11 +106,16 @@ class MongoSearchStore:
     # -option : num_candidates = $vectorSearch HNSW 탐색 폭 (default=300)
     # -option : branch_limit = 혼합 때 갈래(벡터 · 전문)마다 후보 수 (default=30)
     # -option : vector_index · text_index = 인덱스 이름
+    # -option : text_variant = [bong][2026-12-16] AR-009 전문 분석기 변형 'nori' | 'nori+bigram' | 'bigram' | 'kiwi' (default='nori')
+    # -option : text_weights = [bong][2026-12-16] nori+bigram 갈래 가중치 {"nori":1.0, "bigram":0.3} (default=DEFAULT_TEXT_WEIGHTS)
+    # -option : variant_indexes = [bong][2026-12-16] 변형별 인덱스 이름 바꾸기 (default=None → text_variants.VARIANT_INDEX_NAMES)
     #------------------------------------------------------------------
     def __init__(self, uri:str, db:str, mode:str="hybrid", weights:dict|None=None, num_candidates:int=300,
-                 branch_limit:int=30, vector_index:str="chunks_vec", text_index:str="chunks_text"):
+                 branch_limit:int=30, vector_index:str="chunks_vec", text_index:str="chunks_text",
+                 text_variant:str="nori", text_weights:dict|None=None, variant_indexes:dict|None=None):
         assert uri, f'uri is empty'
         assert mode in SEARCH_MODES, f'mode is wrong:{mode}'
+        assert text_variant in TEXT_VARIANTS, f'text_variant is wrong:{text_variant}'   # [bong][2026-12-16] AR-009
         if weights is None:
             weights = {"vec": 1.0, "txt": 1.0}
 
@@ -117,6 +127,16 @@ class MongoSearchStore:
         self.branch_limit = branch_limit
         self.vector_index = vector_index
         self.text_index = text_index
+        #==============================================================
+        # [bong][2026-12-16] AR-009 전문 분석기 변형 — nori 면 text_index 를 그대로 (지금과 같은 질의)
+        #==============================================================
+        if text_weights is None:
+            text_weights = dict(DEFAULT_TEXT_WEIGHTS)
+        self.text_variant = text_variant
+        self.text_weights = text_weights
+        self.variant_text_index = variant_index_name(variant=text_variant, base_index=text_index,
+                                                     index_names=variant_indexes)   # 이 변형이 쓸 전문 인덱스
+        #==============================================================
 
     #------------------------------------------------------------------
     # $vectorSearch 단계 하나
@@ -150,9 +170,14 @@ class MongoSearchStore:
             filters.append({"in": {"path": "doc_id", "value": doc_ids}})
         if version_date:
             filters.append(version_text_filter(version_date))           # [bong][2026-12-16] 기준일에 유효한 판만
-        return {"$search": {"index": self.text_index,
-                            "compound": {"must": [{"text": {"query": query_text, "path": ["text", "doc_title"]}}],
-                                         "filter": filters}}}
+        #==============================================================
+        # [bong][2026-12-16] AR-009 분석기 변형 — nori 는 예전과 글자 하나 다르지 않은 질의 (SC-005 회귀 없음)
+        #   => 다른 변형은 인덱스 · 경로 · 가중치만 바뀌고 filter 는 같다
+        #==============================================================
+        compound = text_variant_operator(variant=self.text_variant, query_text=query_text, weights=self.text_weights)
+        compound["filter"] = filters
+        return {"$search": {"index": self.variant_text_index, "compound": compound}}
+        #==============================================================
 
     #------------------------------------------------------------------
     # 검색
@@ -207,6 +232,74 @@ class MongoSearchStore:
         for position, row in enumerate(rows):
             hits.append(row_to_chunk_ref(row=row, rank=position + 1))
         return hits
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-16] AR-009 혼합 검색 + 갈래별 상세 => 리랭커 생략 규칙 · 후보 내보내기용
+    #   => $rankFusion 에 scoreDetails 를 켜고, 두 갈래 후보 전체(최대 2 × branch_limit)를 받아
+    #      갈래마다 (순위 · 원점수) 목록을 만든 뒤 RRF 순서 앞 limit 개를 hits 로 준다
+    #   => RRF 순서는 search() 와 같다 (같은 단계 · 같은 가중치, 자르는 위치만 뒤로) — limit 밖은 hits 에 안 들어감
+    #   => mode 가 hybrid 가 아니면 갈래 상세 없이 search() 결과만 (branches = None)
+    # -in : query_text, query_vector, groups
+    # -option : doc_ids · limit · mode · version_date = search() 와 같음
+    # -out: hits:list[ChunkRef], branches:dict|None =
+    #       {"vec": [{"chunk_id","rank","score"}], "txt": [...], "rrf": [{"chunk_id","score"}]} (순위 순)
+    #------------------------------------------------------------------
+    async def search_detailed(self, query_text:str, query_vector:list, groups:list, *, doc_ids:list|None=None,
+                              limit:int=30, mode:str|None=None, version_date:str|None=None):
+        assert len(groups) > 0, f'groups is empty'
+        if mode is None:
+            mode = self.mode
+        if mode != "hybrid":
+            hits = await self.search(query_text, query_vector, groups, doc_ids=doc_ids, limit=limit, mode=mode,
+                                     version_date=version_date)
+            return hits, None
+
+        # 1) 혼합 검색 — 두 갈래 후보를 모두 받도록 자르는 수를 2배로
+        all_limit = self.branch_limit * 2
+        pipeline = [
+            {"$rankFusion": {
+                "input": {"pipelines": {
+                    "vec": [self._vector_stage(query_vector, groups, doc_ids, self.branch_limit, version_date)],
+                    "txt": [self._text_stage(query_text, groups, doc_ids, version_date), {"$limit": self.branch_limit}],
+                }},
+                "combination": {"weights": self.weights},
+                "scoreDetails": True,
+            }},
+            {"$limit": all_limit},
+            {"$addFields": {"score": {"$meta": "score"}, "score_details": {"$meta": "scoreDetails"}}},
+        ]
+        projection = dict(CHUNK_PROJECTION)
+        projection["score"] = 1
+        projection["score_details"] = 1
+        pipeline.append({"$project": projection})
+        try:
+            cursor = await self.collection.aggregate(pipeline)
+            rows = await cursor.to_list()
+        except Exception as e:
+            raise PortError("mongo", f'검색 실패(hybrid 상세): {e}')
+
+        # 2) 갈래별 순위 · 원점수 모으기 (벡터 원점수 = vectorSearchScore, 전문 = BM25 searchScore)
+        branches:dict = {"vec": [], "txt": [], "rrf": []}
+        for row in rows:
+            branches["rrf"].append({"chunk_id": row["_id"], "score": row.get("score")})
+            details = (row.get("score_details") or {}).get("details") or []
+            for detail in details:
+                branch_name = detail.get("inputPipelineName")
+                if branch_name not in ("vec", "txt"):
+                    continue
+                if not isinstance(detail.get("rank"), int):
+                    continue                    # 그 갈래에 없는 청크는 rank 가 'NA' (점수 없음) — 갈래 목록에서 뺌
+                branches[branch_name].append({"chunk_id": row["_id"], "rank": detail.get("rank"),
+                                              "score": detail.get("value")})
+        branches["vec"] = sorted(branches["vec"], key=lambda entry: entry["rank"])     # 갈래 안 순위 순
+        branches["txt"] = sorted(branches["txt"], key=lambda entry: entry["rank"])
+
+        # 3) RRF 순서 앞 limit 개만 hits 로 (search() 와 같은 모양)
+        hits:list = []
+        for position, row in enumerate(rows[:limit]):
+            row.pop("score_details", None)
+            hits.append(row_to_chunk_ref(row=row, rank=position + 1))
+        return hits, branches
 
     #------------------------------------------------------------------
     # 연결 닫기
