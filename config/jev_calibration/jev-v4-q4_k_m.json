@@ -1,0 +1,300 @@
+{
+  "model": "jev-v4-q4_k_m",
+  "fitted_at": "2026-12-16",
+  "split_file": "eval/runs/split.json",
+  "split_seed": 7,
+  "source_runs": [
+    "scout08bq4_r2_v2a",
+    "scout08bq4_r2_v2b",
+    "scout08bq4_r2_v2c",
+    "scout08bq4_r2_gov",
+    "scout08bq4_r2_gov_b",
+    "scout08bq4_r2_gov_c"
+  ],
+  "n_bins": 10,
+  "judges": {
+    "J0": {
+      "question_fp": "a0487787806f",
+      "method": "none",
+      "params": {},
+      "baseline_n": 414,
+      "baseline_hist": [
+        0.123188,
+        0.405797,
+        0.297101,
+        0.130435,
+        0.028986,
+        0.014493,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reason": "라벨 없음 (기준 분포만)"
+    },
+    "J2": {
+      "question_fp": "fd12aabc346c",
+      "method": "platt",
+      "params": {
+        "a": 1.052289,
+        "b": -1.366805
+      },
+      "baseline_n": 5495,
+      "baseline_hist": [
+        0.486078,
+        0.1596,
+        0.071156,
+        0.054959,
+        0.038217,
+        0.035669,
+        0.032211,
+        0.034759,
+        0.037671,
+        0.049682
+      ],
+      "n": 1236,
+      "ece_before": 0.10282271009193956,
+      "ece_after": 0.016883181472084667,
+      "stability_width": 0.2114,
+      "significant_points": 5,
+      "bootstrap": [
+        {
+          "p": 0.0248,
+          "low": 0.0006,
+          "high": 0.0125
+        },
+        {
+          "p": 0.0458,
+          "low": 0.0016,
+          "high": 0.0213
+        },
+        {
+          "p": 0.0837,
+          "low": 0.0044,
+          "high": 0.0363
+        },
+        {
+          "p": 0.1845,
+          "low": 0.017,
+          "high": 0.0815
+        },
+        {
+          "p": 0.5644,
+          "low": 0.1731,
+          "high": 0.3845
+        }
+      ],
+      "reason": "ok",
+      "check_n": 2659,
+      "check_ece_before": 0.13179438961425635,
+      "check_ece_after": 0.030704596059834433,
+      "gov_n": 1600,
+      "gov_ece_before": 0.22634383843312278,
+      "gov_ece_after": 0.08903420297840987
+    },
+    "J3": {
+      "question_fp": "8cfa485014e1",
+      "method": "none",
+      "params": {},
+      "baseline_n": 924,
+      "baseline_hist": [
+        0.003247,
+        0.0,
+        0.035714,
+        0.084416,
+        0.136364,
+        0.183983,
+        0.200216,
+        0.158009,
+        0.13961,
+        0.058442
+      ],
+      "reason": "라벨 없음 (기준 분포만)"
+    },
+    "J6": {
+      "question_fp": "7414930f39f1",
+      "method": "none",
+      "params": {},
+      "baseline_n": 479,
+      "baseline_hist": [
+        0.031315,
+        0.052192,
+        0.068894,
+        0.08977,
+        0.068894,
+        0.114823,
+        0.104384,
+        0.139875,
+        0.204593,
+        0.125261
+      ],
+      "n": 90,
+      "ece_before": 0.296204987169545,
+      "ece_after": null,
+      "stability_width": 0.3605,
+      "significant_points": 0,
+      "bootstrap": [
+        {
+          "p": 0.2398,
+          "low": 0.1387,
+          "high": 0.4451
+        },
+        {
+          "p": 0.4565,
+          "low": 0.4314,
+          "high": 0.4917
+        },
+        {
+          "p": 0.6195,
+          "low": 0.5233,
+          "high": 0.6838
+        },
+        {
+          "p": 0.8327,
+          "low": 0.576,
+          "high": 0.9268
+        },
+        {
+          "p": 0.8595,
+          "low": 0.5856,
+          "high": 0.9461
+        }
+      ],
+      "reason": "보정이 우연 수준 (분위수 5지점 모두 원래 확률이 95% 구간 안)",
+      "check_n": 204,
+      "check_ece_before": 0.09667100249339387,
+      "check_ece_after": 0.09667100249339387,
+      "gov_n": 114,
+      "gov_ece_before": 0.22718626745078316,
+      "gov_ece_after": 0.22718626745078316
+    },
+    "J7": {
+      "question_fp": "3e668a2bfc28",
+      "method": "none",
+      "params": {},
+      "baseline_n": 103,
+      "baseline_hist": [
+        0.009709,
+        0.135922,
+        0.106796,
+        0.145631,
+        0.281553,
+        0.106796,
+        0.087379,
+        0.106796,
+        0.019417,
+        0.0
+      ],
+      "n": 15,
+      "ece_before": 0.3077162860834501,
+      "ece_after": null,
+      "stability_width": null,
+      "significant_points": null,
+      "bootstrap": [],
+      "reason": "표본 부족 (n=15, 1=10, 0=5)",
+      "check_n": 17,
+      "check_ece_before": 0.2099166908288951,
+      "check_ece_after": 0.2099166908288951,
+      "gov_n": 8,
+      "gov_ece_before": 0.37041490172631636,
+      "gov_ece_after": 0.37041490172631636
+    },
+    "J9": {
+      "question_fp": "a57e85f0e10e",
+      "method": "temperature",
+      "params": {
+        "T": 1.997352
+      },
+      "baseline_n": 1071,
+      "baseline_hist": [
+        0.005602,
+        0.013072,
+        0.039216,
+        0.029879,
+        0.047619,
+        0.073763,
+        0.073763,
+        0.128852,
+        0.153128,
+        0.435107
+      ],
+      "n": 192,
+      "ece_before": 0.15300735982964603,
+      "ece_after": 0.1003166450418391,
+      "stability_width": 0.1976,
+      "significant_points": 5,
+      "bootstrap": [
+        {
+          "p": 0.61,
+          "low": 0.5351,
+          "high": 0.5891
+        },
+        {
+          "p": 0.7937,
+          "low": 0.6043,
+          "high": 0.7475
+        },
+        {
+          "p": 0.9181,
+          "low": 0.6813,
+          "high": 0.8751
+        },
+        {
+          "p": 0.959,
+          "low": 0.7292,
+          "high": 0.9268
+        },
+        {
+          "p": 0.9796,
+          "low": 0.7715,
+          "high": 0.9576
+        }
+      ],
+      "reason": "ok",
+      "check_n": 463,
+      "check_ece_before": 0.20559320760011698,
+      "check_ece_after": 0.07596218522086694,
+      "gov_n": 213,
+      "gov_ece_before": 0.2921963334378562,
+      "gov_ece_after": 0.22973097615102694
+    },
+    "J_META": {
+      "question_fp": "4d256bdb09a4",
+      "method": "none",
+      "params": {},
+      "baseline_n": 414,
+      "baseline_hist": [
+        0.775362,
+        0.181159,
+        0.028986,
+        0.014493,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reason": "라벨 없음 (기준 분포만)"
+    },
+    "J_SELF": {
+      "question_fp": "be6d3c8fe228",
+      "method": "none",
+      "params": {},
+      "baseline_n": 414,
+      "baseline_hist": [
+        0.942029,
+        0.043478,
+        0.014493,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reason": "라벨 없음 (기준 분포만)"
+    }
+  }
+}
