@@ -180,6 +180,22 @@ class Reasoning(Contract):
     conflict_policy: str = ""
 
 
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-001 클레임 하나 (Reason 의 클레임 단위 충분성 판정)
+# - source = "fact"     : Summarize · Aggregate 가 만든 사실(Fact.claim) → J6C "근거가 이 주장을 뒷받침하는가?"
+# - source = "question" : 질문에 열거된 요구 항목 중 대응하는 사실이 없는 것 → J7 "이 항목은 근거에서 확인되는가?"
+# - judged = False 면 판정하지 않음 (Jev 호출 상한 · Jev 장애) → 재검색 대상에서 뺀다
+#----------------------------------------------------------------------
+class Claim(Contract):
+    schema_: Literal["arag.claim/0"] = Field("arag.claim/0", alias="schema")
+    text: str                               # 클레임 글 ("출장비 한도는 1일 10만원" 또는 "정산 기한")
+    source: Literal["fact", "question"] = "fact"
+    eids: list[str] = []                    # 근거 번호 (사실이 나온 근거, 질문 항목이면 빈 목록)
+    p: float | None = None                  # Jev 확률 (판정 안 했으면 None)
+    sufficient: bool | None = None          # p ≥ claim_threshold 이면 True (판정 안 했으면 None)
+    judged: bool = False                    # Jev 로 판정했는지
+
+
 #######################################################################################################
 # [bong][2026-12-02] 온톨로지 그래프 계약 — 엔티티 · 관계 (온톨로지통합 설계서 3장 · 4.2)
 # - Extract 블록의 출력이자 GraphWriteStore 포트의 입력

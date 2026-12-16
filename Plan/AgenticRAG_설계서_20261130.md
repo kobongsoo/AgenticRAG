@@ -742,6 +742,14 @@ class AgentState:
    - J6 < 0.5 또는 `missing` 이 있으면, `missing` 항목마다 **J7**로 정말 빠졌는지 확인한다.
    - 빠진 항목 → 하위 질의 = `원 질의 + 항목`. **J8**로 문서를 좁혀 그 문서 안에서도 검색한다. → 6.2로.
    - 상한(7장)에 걸리면 지금 근거로 Generate. trace에 `sufficient: false`.
+4. **[2026-12-16] 클레임 단위 충분성 판정 (AR-001, `[agent].claim_mode = "facts"`, 기본 off)** — `specs/AR-001-claim-sufficiency-replan/`
+   - J7 다음에 한다. 클레임은 새로 분해하지 않고 Aggregate 사실(`Fact.claim`)과 질문 열거 항목에서 얻는다(`arag_reason/claims.py`, 규칙만).
+   - 사실 클레임 → **J6C** "제시된 근거가 다음 주장을 그대로 뒷받침하는가?" (state = `주장: … + 그 사실의 근거`).
+   - 질문 열거 항목("A와 B, C" · "A·B" · "A 및 B") 중 낱말이 모두 들어 있는 사실이 없는 것 → **J7** (state = `항목: … + 근거 전체`).
+   - "…근거에 명시되어 있지 않음" 같은 '없음' 사실은 클레임 · 항목 대응에서 뺀다 (긴 문장이 재검색 질의가 되는 것을 막음).
+   - 한 번의 batch 로 판정(≤ `max_claims` 6개). `p < claim_threshold`(0.5) 인 클레임만 `missing` 앞쪽에 넣는다 → Replan 이 그 항목만 다시 찾는다.
+   - 사실이 없으면(`use_summarize = false` 등) 판정하지 않고 예전 판정 그대로. Jev 상한(`max_jev_calls`)이 남은 만큼만 판정하고 나머지는 미판정(재검색 안 함).
+   - reason span output · trace(`rounds_trace[].claims`) · 결과(`claims`)에 클레임마다 `text · source · eids · p · sufficient · judged` 를 남긴다.
 
 ### 6.7 Generate (답변 생성)
 - simple 경로는 Analyze+Aggregate+Generate를 한 프롬프트로 처리한다:

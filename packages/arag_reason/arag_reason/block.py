@@ -5,7 +5,10 @@
 #      => thinking 은 기본 끔 (켜면 45~72초 — 4.5.1 측정). 27B 는 JSON 강제가 안 되어 프롬프트로 요구 → 꺼내기 → 실패 시 1회 다시
 #   3) 계산 재확인: calc 의 '식 = 값' 을 앱이 다시 계산해 다르면 calc_ok=False · calc_value=맞는 값
 #   4) J7: missing 항목마다 "이 항목은 근거에서 확인되는가?" → p < missing_threshold 인 것만 진짜 빠진 항목
-#   5) sufficient = J6 ≥ sufficient_threshold 이고 진짜 빠진 항목이 없음
+#   5) [bong][2026-12-16] AR-001 클레임 판정 (claim_mode = "facts" 일 때만)
+#      사실(Fact.claim) → J6C "근거가 이 주장을 뒷받침하는가?", 질문 열거 항목 중 대응 사실 없는 것 → J7
+#      문턱 미만 클레임만 missing 앞쪽에 넣어 Replan 이 그 항목만 다시 찾게 한다
+#   6) sufficient = J6 ≥ sufficient_threshold 이고 진짜 빠진 항목(부족 클레임 포함)이 없음
 # - 필요한 포트 : Decider (J6 · J7 — 없으면 LLM answerable 로), LLM (없으면 J6 만)
 #----------------------------------------------------------------------
 
@@ -25,19 +28,26 @@ from typing import Literal
 
 from pydantic import Field   # pip install pydantic
 
-from arag_core.contracts import Conflict, Contract, Evidence, Fact, Note, Reasoning, Topic
+from arag_core.contracts import Claim, Conflict, Contract, Evidence, Fact, Note, Reasoning, Topic
 from arag_core.errors import PortError
 from arag_core.formatting import format_evidence, format_facts
 from arag_core.recorder import NOOP_RECORDER
 from arag_core.textutil import extract_json, extract_numbers
 
-__all__ = ["ReasonConfig", "ReasonInput", "ReasonOutput", "Reason", "check_calc", "claim_matches_value", "build_context"]
+# [bong][2026-12-16] AR-001 클레임 만들기 (사실 · 질문 열거 항목 → 클레임)
+from .claims import build_claims, select_evidence_for_item
+
+__all__ = ["ReasonConfig", "ReasonInput", "ReasonOutput", "Reason", "check_calc", "claim_matches_value", "build_context",
+           "build_claims", "J6C_QUESTION", "CLAIM_MODES"]     # [bong][2026-12-16] AR-001
 
 BLOCK_VERSION = "0.1.0"
 PROMPT_VERSION = "r1"
 
 J6_QUESTION = "제시된 근거만으로 질문에 정확하게 답할 수 있는가?"
 J7_QUESTION = "이 항목은 근거에서 확인되는가?"
+# [bong][2026-12-16] AR-001 클레임 판정 질문 (J9 "이 문장은 근거로 뒷받침되는가?" 와 같은 꼴 — Jev 재학습 없이 시작)
+J6C_QUESTION = "제시된 근거가 다음 주장을 그대로 뒷받침하는가?"
+CLAIM_MODES = ("off", "facts")      # off = 예전 동작(J6 · J7 만), facts = 클레임 판정 켬
 
 REASON_INSTRUCTION = (
     "다음 JSON 하나로만 답하라. 근거에 없는 내용은 만들지 마라.\n"
@@ -235,6 +245,16 @@ class ReasonConfig:
     state_max_chars:int = 2400          # Jev 입력 근거 글자 상한 (Jev 입력 ≤ 2,048토큰 — 4.4.2)
     balanced_judge_context:bool = False # [bong][2026-12-01] True 면 J6 · J7 입력을 근거마다 나눔 (B019 용으로 만들었으나
                                         #   평소 경로 선택의 J6 까지 바뀌어 simple → complex 올림이 늘고 정답률이 내려감 → 기본 끔)
+    # [bong][2026-12-16] AR-001 클레임 단위 충분성 판정 — [agent] claim_mode · claim_threshold · max_claims
+    claim_mode:str = "off"              # off(예전 동작) | facts(사실 클레임 판정 켬)
+    claim_threshold:float = 0.5         # J6C · J7 확률이 이 미만이면 부족 클레임 → missing (0~1, AR-008 보정 전 초기값)
+    max_claims:int = 6                  # 한 번에 판정할 클레임 상한 (batch 1회 ≈ 0.4초)
+    claim_merge_overlap:float = 0.3     # 사실 클레임 중복 합치기 낱말 겹침 문턱 ([agent].min_claim_overlap 와 같은 값)
+    use_question_items:bool = True      # 질문 열거 항목 보강(US3) 을 할지
+    # [bong][2026-12-16] 질문 항목 J7 입력 — True 면 항목 낱말이 든 근거만, False 면 근거 전체 앞부분 (기본)
+    # => multi 실측: 답이 J7 입력 안(260 ~ 905자)에 있어도 J7 이 0.2 ~ 0.5 로 '없음' 판정 — 잘림이 아니라 J7 판정 자체의 한계.
+    #    켜면 재검색 문항이 9 → 11 로 늘어 기본 끔 (report/클레임판정_평가보고서_20261216.md 5-3절)
+    item_matched_context:bool = False
 
 
 #######################################################################################################
@@ -249,6 +269,7 @@ class ReasonInput(Contract):
     topics: list[Topic] = []
     conflicts: list[Conflict] = []
     use_llm: bool | None = None             # 이번만 27B 추론 켬/끔 (None = 설정값)
+    jev_budget: int | None = None           # [bong][2026-12-16] AR-001 이번 Reason 에서 쓸 수 있는 Jev 호출 수 (None = 제한 없음)
 
 
 class ReasonOutput(Contract):
@@ -261,6 +282,8 @@ class ReasonOutput(Contract):
     reasoning: Reasoning = Reasoning()
     missing_checks: list[dict] = []         # [{"item","p","missing"}] (J7)
     calc_warnings: list[str] = []           # 계산이 틀린 결론
+    claims: list[Claim] = []                # [bong][2026-12-16] AR-001 클레임 판정 결과 (claim_mode = off 면 빈 목록)
+    claim_note: str = ""                    # [bong][2026-12-16] 클레임 판정을 못 했거나 줄인 까닭 (no_facts · budget · jev)
     jev_calls: int = 0
     llm_calls: int = 0
     tokens_in: int = 0
@@ -280,6 +303,10 @@ class Reason:
     def __init__(self, decider=None, llm=None, cfg:ReasonConfig|None=None, recorder=NOOP_RECORDER):
         if cfg is None:
             cfg = ReasonConfig()
+        # [bong][2026-12-16] AR-001 클레임 설정 확인 — 오타(예: "fact")면 조용히 꺼지지 않게 바로 알림
+        assert cfg.claim_mode in CLAIM_MODES, f'claim_mode is wrong:{cfg.claim_mode}'
+        assert cfg.max_claims > 0, f'max_claims is wrong'
+        assert 0.0 <= cfg.claim_threshold <= 1.0, f'claim_threshold is wrong'
         self.decider = decider
         self.llm = llm
         self.cfg = cfg
@@ -327,7 +354,17 @@ class Reason:
             await self._check_missing(context=judge_context, output=output)
             output.timings_ms["j7"] = round((time.perf_counter() - start_time) * 1000, 1)
 
-            # 4) 충분 판정 — J6 가 없으면 LLM answerable 로
+            #==============================================================
+            # [bong][2026-12-16] AR-001 클레임 판정 — 부족 클레임만 missing 앞쪽에
+            # => J7 뒤에 둔다: J7 은 LLM 이 말한 missing 만 거르고, 클레임은 J6C · J7 로 따로 판정했으니 다시 거르지 않음
+            #==============================================================
+            if self.cfg.claim_mode == "facts":
+                start_time = time.perf_counter()
+                await self._judge_claims(inp=inp, judge_context=judge_context, output=output)
+                output.timings_ms["claims"] = round((time.perf_counter() - start_time) * 1000, 1)
+            #==============================================================
+
+            # 4) 충분 판정 — 부족 클레임은 위에서 missing 에 들어갔으므로 아래 규칙이 FR-004 를 그대로 만족 — J6 가 없으면 LLM answerable 로
             #-------------------------------------------------------------------
             if output.p_sufficient is not None:
                 is_enough = output.p_sufficient >= self.cfg.sufficient_threshold
@@ -340,7 +377,10 @@ class Reason:
                 output.status = "degraded"
             span.set(output={"p_sufficient": output.p_sufficient, "sufficient": output.sufficient,
                              "reasoning": output.reasoning.model_dump(by_alias=True),
-                             "missing_checks": output.missing_checks, "calc_warnings": output.calc_warnings},
+                             "missing_checks": output.missing_checks, "calc_warnings": output.calc_warnings,
+                             # [bong][2026-12-16] AR-001 클레임별 판정 (US2 — 오판 분석 · 문턱 보정용)
+                             "claims": [claim.model_dump(exclude={"schema_"}) for claim in output.claims],
+                             "claim_note": output.claim_note},
                      jev_calls=output.jev_calls, tokens_in=output.tokens_in, tokens_out=output.tokens_out)
         return output
 
@@ -462,6 +502,104 @@ class Reason:
             if is_missing:
                 still_missing.append(item)
         output.reasoning.missing = still_missing
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-16] AR-001 클레임 판정 (FR-001 ~ FR-003, FR-007)
+    #   1) 사실이 없으면(Summarize 끔 · 사실 0개) 판정하지 않고 예전 J6 · J7 판정으로 (폴백)
+    #   2) 클레임 만들기 — 질문 항목 중 대응 사실 없는 것 + 사실 클레임 (≤ max_claims)
+    #   3) Jev 남은 호출 수만큼만 판정, 나머지는 미판정(재검색 안 함)
+    #   4) 한 번의 batch 로 판정 — 사실 클레임 J6C(그 사실의 근거로), 질문 클레임 J7(근거 전체로)
+    #   5) 문턱 미만 클레임 글을 reasoning.missing 앞쪽에 넣음 (같은 글은 한 번만)
+    # -in : inp = ReasonInput, judge_context = Jev 판정용 근거 글, output = ReasonOutput (claims · missing 을 채움)
+    #------------------------------------------------------------------
+    async def _judge_claims(self, inp:ReasonInput, judge_context:str, output:ReasonOutput):
+        # 1) 폴백 — 사실이 없으면 클레임을 만들 수 없음
+        if len(inp.facts) == 0:
+            output.claim_note = "no_facts"
+            return
+        if self.decider is None:
+            output.claim_note = "no_decider"
+            return
+
+        # 2) 클레임 만들기
+        claims = build_claims(facts=inp.facts, question=inp.question, max_claims=self.cfg.max_claims,
+                              merge_overlap=self.cfg.claim_merge_overlap,
+                              use_question_items=self.cfg.use_question_items)
+        output.claims = claims
+        if len(claims) == 0:
+            return
+
+        # 3) Jev 남은 호출 수 — None 이면 제한 없음
+        judge_count = len(claims)
+        if inp.jev_budget is not None:
+            remaining_calls = inp.jev_budget - output.jev_calls        # 이번 Reason 에서 J6 · J7 로 이미 쓴 것을 뺌
+            if remaining_calls < judge_count:
+                judge_count = max(0, remaining_calls)
+                output.claim_note = "budget"
+        claims_to_judge = claims[:judge_count]
+        if len(claims_to_judge) == 0:
+            return
+
+        # 4) 판정 요청 만들기 — 근거 번호 → 근거 글 (사실 클레임은 자기 근거만 보면 Jev 입력이 짧고 정확함)
+        evidence_by_eid:dict = {}
+        for item in inp.evidence:
+            evidence_by_eid[item.eid] = item
+        requests:list = []
+        for claim in claims_to_judge:
+            #-------------------------------------------------------------------
+            if claim.source == "fact":              # 사실 클레임 → J6C (그 사실이 나온 근거로)
+                evidence_texts:list = []
+                for eid in claim.eids:
+                    if eid in evidence_by_eid:
+                        evidence_texts.append(format_evidence(evidence_by_eid[eid]))
+                claim_context = "\n\n".join(evidence_texts)
+                if claim_context == "":
+                    claim_context = judge_context   # 근거를 못 찾으면 근거 전체
+                state = f'주장: {claim.text}\n\n근거:\n{claim_context[:self.cfg.state_max_chars]}'
+                requests.append((state, J6C_QUESTION))
+            #-------------------------------------------------------------------
+            else:                                   # 질문 클레임 → J7 (그 항목이 근거에서 확인되는지)
+                item_context = judge_context        # 기본: 근거 전체 (낱말이 든 근거가 없거나 설정이 꺼졌을 때)
+                #==============================================================
+                # [bong][2026-12-16] 항목 낱말이 든 근거만, 많이 든 것부터 — 답이 뒤쪽 근거에 있어도 잘리지 않게
+                #==============================================================
+                if self.cfg.item_matched_context:
+                    matched_evidence = select_evidence_for_item(item=claim.text, evidence=inp.evidence)
+                    if len(matched_evidence) > 0:
+                        matched_texts:list = []
+                        for evidence_item in matched_evidence:
+                            matched_texts.append(format_evidence(evidence_item))
+                        item_context = "\n\n".join(matched_texts)
+                        claim.eids = [evidence_item.eid for evidence_item in matched_evidence]   # 기록용 — 어느 근거로 판정했는지
+                #==============================================================
+                state = f'항목: {claim.text}\n\n근거:\n{item_context[:self.cfg.state_max_chars]}'
+                requests.append((state, J7_QUESTION))
+
+        try:
+            decisions = await self.decider.yesno_many(requests)
+            output.jev_calls += len(requests)
+        except PortError as e:
+            print(f'[error]Reason._judge_claims=>{e}')
+            output.degraded.append("jev")
+            output.claim_note = "jev"
+            return                                  # 모두 미판정 → 재검색하지 않음 (예전 판정 그대로)
+
+        # 5) 판정 기록 · 부족 클레임 모으기
+        weak_texts:list = []
+        for claim, decision in zip(claims_to_judge, decisions):
+            p_true = decision.p_true if decision.p_true is not None else 0.0
+            claim.p = round(p_true, 4)
+            claim.judged = True
+            claim.sufficient = p_true >= self.cfg.claim_threshold
+            if not claim.sufficient:
+                weak_texts.append(claim.text)
+
+        # 부족 클레임을 missing 앞쪽에 — Replan 이 앞에서부터 max_queries 개만 쓰므로 클레임이 먼저 다시 찾아짐
+        merged_missing:list = []
+        for text in weak_texts + list(output.reasoning.missing):
+            if text not in merged_missing:
+                merged_missing.append(text)
+        output.reasoning.missing = merged_missing
 
     #------------------------------------------------------------------
     # asyncio 를 안 쓰는 쪽을 위해

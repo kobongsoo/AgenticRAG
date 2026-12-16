@@ -40,6 +40,15 @@ Retrieve → Analyze → Summarize → Aggregate → Reason → Generate → Ver
 
 - simple 에서 거절했는데 근거가 충분해 보이면 complex 로 한 번 다시 갑니다(`refusal_retry`).
 - complex 는 라운드 · Jev 호출 · LLM 호출 · 시간 상한(`[agent]`)을 넘으면 바로 답을 씁니다.
+- [2026-12-16] 클레임 단위 충분성 판정(AR-001, 기본 끔) — 근거가 부족한 항목만 골라 다시 찾습니다.
+
+| `[agent]` 키 | 기본값 | 뜻 |
+|---|---|---|
+| `claim_mode` | `"off"` | `off` = 예전 J6 · J7 만, `facts` = 사실 클레임마다 J6C · 질문 열거 항목은 J7 로 판정 |
+| `claim_threshold` | `0.5` | 클레임 확률이 이 미만이면 부족 → 그 항목만 재검색 |
+| `max_claims` | `6` | 한 번에 판정할 클레임 상한 (중복 합치기는 `min_claim_overlap`) |
+
+켜 본 설정은 `config/config.claim.toml`, 설명은 `report/클레임판정_사용설명서_20261216.md` 에 있습니다.
 
 ---
 

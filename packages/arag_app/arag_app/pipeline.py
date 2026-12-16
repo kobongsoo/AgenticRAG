@@ -296,7 +296,12 @@ class Pipeline:
                                   cfg=ReasonConfig(sufficient_threshold=config["jev"]["thresholds"]["sufficient"],
                                                    missing_threshold=config["jev"]["thresholds"]["missing"],
                                                    thinking=reason_config["thinking"],
-                                                   max_tokens=reason_config["max_tokens"]))
+                                                   max_tokens=reason_config["max_tokens"],
+                                                   # [bong][2026-12-16] AR-001 클레임 단위 충분성 판정 (설정 없으면 꺼짐 — 예전 동작)
+                                                   claim_mode=sections["agent"].get("claim_mode", "off"),
+                                                   claim_threshold=sections["agent"].get("claim_threshold", 0.5),
+                                                   max_claims=sections["agent"].get("max_claims", 6),
+                                                   claim_merge_overlap=sections["agent"].get("min_claim_overlap", 0.3)))
         blocks["replan"] = Replan(decider=jev, recorder=recorder,
                                   cfg=ReplanConfig(second_threshold=config["jev"]["thresholds"]["route_second"]))
 
@@ -622,7 +627,8 @@ class Pipeline:
             stage_start = time.perf_counter()
             reason_output = await self.reason.run(ReasonInput(
                 question=query_text, evidence=evidence_all, notes=notes_all, facts=aggregate_output.facts,
-                topics=aggregate_output.topics, conflicts=aggregate_output.conflicts, use_llm=reason_llm))
+                topics=aggregate_output.topics, conflicts=aggregate_output.conflicts, use_llm=reason_llm,
+                jev_budget=max(0, agent["max_jev_calls"] - counts["jev"])))     # [bong][2026-12-16] AR-001 Jev 상한 안에서만 클레임 판정
             timings["reason"] += (time.perf_counter() - stage_start) * 1000
             counts["jev"] += reason_output.jev_calls
             counts["qwen_large"] += reason_output.llm_calls
@@ -631,6 +637,12 @@ class Pipeline:
             degraded.extend(reason_output.degraded)
             round_trace["p_sufficient"] = reason_output.p_sufficient
             round_trace["missing"] = list(reason_output.reasoning.missing)
+            # [bong][2026-12-16] AR-001 라운드마다 클레임 판정 요약 (켜져 있을 때만 — 꺼져 있으면 기록 모양 그대로)
+            if len(reason_output.claims) > 0 or reason_output.claim_note:
+                round_trace["claims"] = [{"text": claim.text, "source": claim.source, "p": claim.p,
+                                          "sufficient": claim.sufficient} for claim in reason_output.claims]
+                if reason_output.claim_note:
+                    round_trace["claim_note"] = reason_output.claim_note
 
             # 6) 충분하면 멈춤, 마지막 라운드면 멈춤
             is_last_round = round_no == agent["max_rounds"] - 1
@@ -684,6 +696,9 @@ class Pipeline:
         result["p_sufficient"] = reason_output.p_sufficient if reason_output is not None else None
         result["reasoning"] = reason_output.reasoning.model_dump(by_alias=True) if reason_output is not None else None
         result["calc_warnings"] = reason_output.calc_warnings if reason_output is not None else []
+        # [bong][2026-12-16] AR-001 마지막 라운드 클레임 판정 (claim_mode = off 면 빈 목록)
+        result["claims"] = ([claim.model_dump(exclude={"schema_"}) for claim in reason_output.claims]
+                            if reason_output is not None else [])
         result["notes"] = [note.model_dump(by_alias=True) for note in notes_all]
         result["conflicts"] = ([conflict.model_dump(by_alias=True) for conflict in aggregate_output.conflicts]
                                if aggregate_output is not None else [])

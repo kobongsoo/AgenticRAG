@@ -445,6 +445,24 @@ def print_result(question:str, result:dict, detail:bool=True):
             print(f'*추론:{json.dumps(result["reasoning"], ensure_ascii=False)[:600]}')
         if result.get("calc_warnings"):
             print(f'*계산 경고:{result["calc_warnings"]}')
+        #==============================================================
+        # [bong][2026-12-16] AR-001 클레임 판정 표 (claim_mode = "facts" 일 때만 나옴)
+        #==============================================================
+        if result.get("claims"):
+            print(f'*클레임:{len(result["claims"])}개 (출처 · 확률 · 충분)')
+            for claim in result["claims"]:
+                #-------------------------------------------------------------------
+                if not claim.get("judged"):
+                    verdict = "미판정"
+                #-------------------------------------------------------------------
+                elif claim.get("sufficient"):
+                    verdict = "충분"
+                #-------------------------------------------------------------------
+                else:
+                    verdict = "부족 → 재검색"
+                p_text = "-" if claim.get("p") is None else f'{claim["p"]:.3f}'
+                print(f'\t[{claim.get("source")}] p={p_text} {verdict} | {claim.get("text")} {claim.get("eids") or ""}')
+        #==============================================================
     print('=' * 80)
 
 

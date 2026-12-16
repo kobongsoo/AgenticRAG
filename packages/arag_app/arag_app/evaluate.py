@@ -43,7 +43,9 @@ __all__ = ["run_eval", "run_eval_nav", "report", "run_search_compare", "make_pac
 # 전역 변수들 선언
 #----------------------------------------------------------------------
 TYPES = ["single", "multi", "reasoning"]   # v2 유형 — [bong][2026-12-01] 집계는 types_of() 로 결과에 나온 유형을 모두 본다 (이 순서가 앞)
-SET_NAMES = ["v2", "mismatch", "onto", "gov"]     # [bong][2026-12-01] 평가셋 이름 (cli --set 선택지) · [bong][2026-12-02] gov = 정부문서 새 문항(E1)
+SET_NAMES = ["v2", "mismatch", "onto", "gov", "multi"]     # [bong][2026-12-01] 평가셋 이름 (cli --set 선택지) · [bong][2026-12-02] gov = 정부문서 새 문항(E1)
+                                                           # [bong][2026-12-16] multi = 다항목 질문 20문항 (AR-001 클레임 판정 측정용)
+DEFAULT_EVALSET_MULTI = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 설정에 [eval].evalset_multi 가 없을 때 (실험 설정 파일들)
 W_FACT = 0.75           # Answer Correctness 사실 F1 비중 (RAGAS, DecideRAG 와 같음)
 W_SIM = 0.25            # 코사인 비중
 
@@ -92,6 +94,12 @@ def load_items(config:dict, set_name:str)->list:
     # [bong][2026-12-02] 정부문서 새 문항(E1) — 회사 문서 + 정부문서를 함께 색인한 DB(agentic_rag_gov)에서만 돌린다
     if set_name == "gov":
         return read_jsonl(config["eval"]["evalset_gov"])
+    # [bong][2026-12-16] 다항목 질문(AR-001) — 회사문서만 근거라 운영 DB(agentic_rag_sdp07)에서 돌린다
+    if set_name == "multi":
+        multi_path = config["eval"].get("evalset_multi", DEFAULT_EVALSET_MULTI)
+        if not os.path.isabs(multi_path):
+            multi_path = os.path.join(config["_root"], multi_path)       # 프로젝트 폴더 기준
+        return read_jsonl(multi_path)
 
     v2_items = read_jsonl(config["eval"]["evalset_v2"])
     if set_name == "v2":
