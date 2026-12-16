@@ -478,6 +478,20 @@ def eval_version_overrides(config:dict, set_name:str, overrides:dict|None)->dict
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-16] AR-005 결과 줄에 근거 글을 저장할지 => [eval].save_evidence_text (설정에 없으면 켬)
+#   => 문항당 수 KB (v2 100문항이면 수백 KB). 끄면 그 결과로는 eval ragas 를 못 돌린다
+# -in : config
+# -out: enabled:bool
+#----------------------------------------------------------------------
+DEFAULT_SAVE_EVIDENCE_TEXT = True      # 설정 파일에 키가 없을 때 (config/ 가 아직 커밋 전이라 코드 기본값으로도 돌게)
+
+
+def save_evidence_text_enabled(config:dict)->bool:
+    eval_config = config.get("eval", {})
+    return bool(eval_config.get("save_evidence_text", DEFAULT_SAVE_EVIDENCE_TEXT))
+
+
+#----------------------------------------------------------------------
 # 문항 하나 평가
 # -out: row:dict = 결과 한 줄
 #----------------------------------------------------------------------
@@ -503,6 +517,9 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
     row["evidence_final"] = evidence_ratio(item, evidence_texts)
     row["evidence_docs"] = [path_by_doc_id.get(evidence["doc_id"], "") for evidence in result["evidence"]]
     row["doc_recall_final"] = doc_recall(item=item, paths=row["evidence_docs"], config=config)   # [bong][2026-12-01] 최종 근거의 정답 문서 재현율
+    # [bong][2026-12-16] AR-005 최종 근거 글 저장 — 평가 뒤 eval ragas 가 검색 · 답변을 다시 하지 않고 이 글로 채점 (FR-005b)
+    if save_evidence_text_enabled(config):
+        row["evidence_texts"] = evidence_texts
 
     row.update({
         "run_id": result["run_id"], "query": result["query"], "answer": result["answer"], "refused": result["refused"],
@@ -642,6 +659,8 @@ async def evaluate_item_nav(navigator, item:dict, set_name:str, config:dict)->di
     row["evidence_final"] = evidence_ratio(item, evidence_texts)
     row["evidence_docs"] = [evidence["path"] for evidence in result["evidence"]]
     row["doc_recall_final"] = doc_recall(item=item, paths=row["evidence_docs"], config=config)
+    if save_evidence_text_enabled(config):     # [bong][2026-12-16] AR-005 근거 글 저장 (eval ragas 용)
+        row["evidence_texts"] = evidence_texts
     row.update({
         "run_id": "", "query": item["question"], "answer": result["answer"], "refused": result["refused"],
         "citations": sorted(set(re.findall(r"E\d+", result["answer"]))),
@@ -757,7 +776,37 @@ def report(config:dict, name:str)->dict:
     if os.path.isfile(ac_path):
         with open(ac_path, encoding="utf-8") as f:
             summary["ac"] = json.load(f)["summary"]
+
+    #==============================================================
+    # [bong][2026-12-16] AR-005 RAGAS (eval ragas 를 돌렸으면) — AC 옆 참고 지표, 채점 모델마다 따로
+    #==============================================================
+    ragas_summaries = load_ragas_summaries(runs_dir=config["eval"]["runs_dir"], name=name)
+    if len(ragas_summaries) > 0:
+        summary["ragas"] = ragas_summaries
+    #==============================================================
     return summary
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-005 RAGAS 요약 파일 읽기 => <이름>.ragas.<채점모델>[.<꼬리표>].json 을 모두
+# -in : runs_dir = 'eval/runs', name = 'r1'
+# -out: summaries:dict = {"qwen3.8-27b-4bit": {"context_precision": 0.8, …, "judge_model": …, "null_count": …}}
+#----------------------------------------------------------------------
+def load_ragas_summaries(runs_dir:str, name:str)->dict:
+    summaries:dict = {}
+    if not os.path.isdir(runs_dir):
+        return summaries
+
+    prefix = f'{name}.ragas.'
+    for file_name in sorted(os.listdir(runs_dir)):
+        is_summary_file = file_name.startswith(prefix) and file_name.endswith(".json")
+        if not is_summary_file:
+            continue
+        label = file_name[len(prefix):-len(".json")]       # 'qwen3.8-27b-4bit' 또는 'qwen3.8-27b-4bit.t2'
+        with open(os.path.join(runs_dir, file_name), encoding="utf-8") as f:
+            data = json.load(f)
+        summaries[label] = data.get("summary", {})
+    return summaries
 
 
 #======================================================================

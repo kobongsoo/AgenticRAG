@@ -12,6 +12,11 @@ description = "AgenticRAG 조립기 · CLI"
 requires-python = ">=3.11"
 dependencies = ["arag_core", "arag_adapters", "arag_parse", "arag_extract", "arag_graph", "pyyaml"]   # [bong][2026-12-02] 온톨로지 구축 (arag_extract · 스키마 YAML)
 
+# [bong][2026-12-16] AR-005 선택 설치 — eval ragas 채점 (판 고정: 판마다 LLM · 임베딩 래퍼 API 가 바뀜)
+#   uv pip install -e "packages/arag_app[ragas]"
+[project.optional-dependencies]
+ragas = ["ragas==0.4.4"]
+
 [project.scripts]
 agentic-rag = "arag_app.cli:main"
 

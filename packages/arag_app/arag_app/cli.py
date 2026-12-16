@@ -19,6 +19,7 @@
 #          .venv/bin/python -m arag_app eval search --set mismatch --name s_mm # 검색 방식 비교
 #          .venv/bin/python -m arag_app eval packets --name base              # AC 판정 묶음
 #          .venv/bin/python -m arag_app eval score --name base                # AC 점수
+#          .venv/bin/python -m arag_app eval ragas --name base [--judge-config 설정] [--tag r2]   # [bong][2026-12-16] AR-005 RAGAS (평가 뒤 따로)
 #          [bong][2026-12-02] 온톨로지 1단계 (온톨로지통합 설계서 5.5)
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto build [--force] [--doc 경조사] [--llm small]
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto status | show 대표이사 | export --out eval/kg/kg.jsonl
@@ -49,6 +50,7 @@ from .evaluate import run_eval_nav     # [bong][2026-12-09] OKF 목차 · 링크
 from .evaluate import SET_NAMES     # [bong][2026-12-01] 평가셋 이름 (온톨로지 평가셋 onto 추가)
 from .kgbuild import run_build, run_export, run_show, run_status as run_onto_status   # [bong][2026-12-02] 온톨로지 구축
 from .pipeline import Pipeline
+from .pipeline import attach_otel     # [bong][2026-12-16] AR-005 OTel 내보내기
 from .versions_cmd import run_versions     # [bong][2026-12-16] AR-003 판 메타 보기 · 채우기
 from arag_extract.versions import compute_document_versions   # [bong][2026-12-16] AR-003 색인기에 넣을 판 계산 함수
 
@@ -74,7 +76,9 @@ def make_recorder(config:dict, enabled:bool):
         # 기록 DB 가 안 돼도 색인은 한다 (기록은 예비 파일로 감)
         print(f'[error]make_recorder=>기록 DB 준비 실패, 예비 파일로 씀:{type(e).__name__}')
 
-    return MongoRecorder(writer=writer, level=obs_config["level"])
+    recorder = MongoRecorder(writer=writer, level=obs_config["level"])
+    recorder = attach_otel(config=config, recorder=recorder)   # [bong][2026-12-16] AR-005 [obs.otel] 켜면 OTel 사본도 (Tee)
+    return recorder
 
 
 #----------------------------------------------------------------------
@@ -951,6 +955,13 @@ async def run_eval_command(config:dict, args)->int:
         await run_eval_nav(config=config, set_name=args.set, name=args.name, limit=args.limit)
         summary = report(config=config, name=args.name)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
+    #-------------------------------------------------------------------
+    elif args.action == "ragas":                  # [bong][2026-12-16] AR-005 저장된 평가 결과를 RAGAS 로 채점 (답변 모델과 다른 채점 모델)
+        from .ragas_eval import run_ragas         # 이 명령일 때만 가져옴 (ragas 는 선택 설치)
+        summary, exit_code = await run_ragas(config=config, name=args.name, judge_config_path=args.judge_config,
+                                             tag=args.tag, limit=args.limit)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return exit_code
     return 0
 
 
@@ -1039,7 +1050,7 @@ def build_arg_parser()->argparse.ArgumentParser:
 
     # [bong][2026-12-01] eval
     eval_parser = commands.add_parser("eval", help="평가")
-    eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score", "nav"])   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색
+    eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score", "nav", "ragas"])   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005
     eval_parser.add_argument("--set", default="v2", choices=SET_NAMES,
                              help="평가셋 ([bong][2026-12-01] onto = 온톨로지 평가셋, doc2 를 색인한 --db 에서)")
     eval_parser.add_argument("--name", required=True, help="결과 이름 (eval/runs/<이름>.jsonl)")
@@ -1051,6 +1062,9 @@ def build_arg_parser()->argparse.ArgumentParser:
                              help="[bong][2026-12-01] 경로 강제 (11.3-1 경로 비교)")
     eval_parser.add_argument("--override", action="append", default=[],
                              help="설정 덮어쓰기 '절.키=값' (예: analyze.max_evidence=4, 여러 번 가능)")
+    # [bong][2026-12-16] AR-005 eval ragas 옵션
+    eval_parser.add_argument("--judge-config", default="", help="ragas: 채점 모델 설정 파일 ([eval.ragas.judge] 를 이 파일에서 읽음)")
+    eval_parser.add_argument("--tag", default="", help="ragas: 결과 파일 꼬리표 (같은 채점 모델로 다시 돌릴 때, 예: r2)")
 
     # [bong][2026-12-02] onto — 온톨로지 그래프 구축 · 현황 · 보기 · 내보내기 (온톨로지통합 설계서 5.5)
     onto_parser = commands.add_parser("onto", help="온톨로지 그래프")

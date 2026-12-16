@@ -1340,6 +1340,15 @@ agentic-rag obs replay r_… --config config.new.toml   # 같은 질문을 새 �
 - 평가 실행도 같은 기록을 쓴다(`runs.eval = {set: "evalset_v2", item: 37, config: "…"}`, `keep: true`). 11.3 비교 실험의 단계별 시간·호출 수를 따로 재지 않아도 `obs stats --where eval.config=…` 로 바로 나온다.
 - 문턱값 보정(11.1): 보정용 30% 문항의 J2·J4·J6 확률을 spans 에서 꺼내 정답 여부와 맞춰 곡선을 그린다.
 
+### 15.10 표준 관측 내보내기 — OpenTelemetry [추가 2026-12-16, AR-005]
+- **방식**: 기록기 포트에 사본을 덧붙인다. `TeeRecorder(primary=MongoRecorder, otel=OtelRecorder)` — MongoDB 기록(15.2~15.7)은 그대로이고, 같은 run · span 을 OTLP HTTP 로 내보낸다(`arag_adapters/otel.py`). 블록 코드는 바꾸지 않는다.
+- **대응**: run 1건 = trace 1개(뿌리 span `arag.<kind>`), 단계 · 모델 호출 span = 자식 span(이름 · 부모 관계 · 시간이 spans 와 같음). 모든 span 에 `arag.run_id` 를 넣어 `runs._id` 와 교차 조회한다.
+- **속성**: `span.set(**fields)` 를 `arag.<키>` 로 펼친다(dict 는 한 단계, 목록은 개수). 원문(질문 · 답 · 프롬프트 · 질의 · 문장 목록)은 `[obs].level = "full"` 일 때만, 값마다 4KB 로 자른다(15.8). `level = "off"` 면 뿌리 span 만.
+- **쓰기**: BatchSpanProcessor(별도 스레드, 대기 상한 16384) — 답변 경로는 큐에 넣기만 한다(15.5 와 같은 원칙). 수신기가 죽으면 경고 한 줄 + 실패 카운터, 닫을 때 남은 것은 버린다. 측정: 질문당 기록 부담 p50 0.10 → 0.46ms.
+- **설정**: `[obs.otel] enabled · endpoint · service_name · headers`(기본 끔, 외부 기본 주소 없음). 꺼져 있으면 opentelemetry 를 import 하지 않는다(선택 설치).
+- **화면**: 만들지 않는다. 개발용 `docker/otel/` 의 Jaeger 올인원(화면 16686 · OTLP 4318)과 선택 Collector(4319 → debug 로그 + Jaeger), 운영은 고객사 추적 도구(Langfuse 는 OTLP 주소 + Basic 인증 머리글). 자체 화면은 AR-006.
+- **RAGAS(11장 참고 지표)**: `eval run` 이 결과 줄에 근거 글을 저장하고, 평가 뒤 `eval ragas` 가 답변 모델과 다른 로컬 채점 모델로 context precision · recall · faithfulness 를 계산한다(`arag_app/ragas_eval.py`). 채점 중에는 채점 서버 · `[embed]` 밖 연결을 소켓 단계에서 막는다.
+
 ---
 
 ## 16. 단계 블록화 — 레고처럼 떼어 쓰기 [검토 2026-11-30]

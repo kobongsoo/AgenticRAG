@@ -1,0 +1,27 @@
+#----------------------------------------------------------------------
+# AR-005 OpenTelemetry Collector 설정 (docker-compose.yml 의 collector 프로필)
+# - 받기 : OTLP HTTP 0.0.0.0:4318 (바깥에서는 4319)
+# - 보내기 : debug (docker logs arag-otel-collector 에 span 요약) + Jaeger(otlp_http → jaeger:4318)
+# - 운영에서는 여기에 사내 추적 도구(Langfuse · Tempo 등) 주소를 더하면 된다
+#----------------------------------------------------------------------
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318          # 컨테이너 안 모든 주소에서 받음
+
+# processors 없음 — 0.167.0 에서 batch 프로세서가 폐기 예정(deprecated)이라 내보내기 쪽 기본 큐 · 묶음을 씀
+
+exporters:
+  debug:
+    verbosity: basic                    # basic = span 수 요약 한 줄 | detailed = span 마다 속성까지
+  otlp_http/jaeger:
+    endpoint: http://jaeger:4318        # compose 안의 Jaeger (/v1/traces 는 자동으로 붙음)
+    tls:
+      insecure: true
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug, otlp_http/jaeger]

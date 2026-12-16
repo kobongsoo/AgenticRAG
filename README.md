@@ -165,6 +165,16 @@ mlx_vlm.server --model /Volumes/데이터/model/scout-0.8b-sum --host 127.0.0.1 
 
 점수는 AC(Answer Correctness = 사실 F1 0.75 + 코사인 0.25, RAGAS · DecideRAG 와 같음)입니다.
 
+**RAGAS 참고 지표 (AR-005, 선택)** — 평가가 끝난 뒤 따로, 답변 모델과 **다른** 로컬 채점 모델로 context precision · context recall · faithfulness 를 잽니다. `eval run` 이 결과 줄에 근거 글(`evidence_texts`)을 저장하고, `eval ragas` 는 그 저장본만 읽습니다. 채점 중에는 채점 서버 · `[embed]` 밖으로 나가는 연결을 막습니다. 자세한 쓰는 법은 [report/OTel_RAGAS_사용설명서_20261216.md](report/OTel_RAGAS_사용설명서_20261216.md).
+
+```bash
+uv pip install --python .venv/bin/python ragas==0.4.4                      # 선택 설치
+.venv/bin/python -m arag_app eval run --set v2 --mode auto --name r1      # ① 평가 (8085 단독)
+mlx_vlm.server --model mlx-community/Qwen3.8-27B-4bit --host 127.0.0.1 --port 8090 --prefill-step-size 256 --kv-bits 4   # ② 채점 서버 (평가 끝난 뒤, 두 옵션 없으면 8085 와 함께 GPU 메모리 부족)
+.venv/bin/python -m arag_app eval ragas --name r1 --judge-config ragas_judge_qwen38.toml   # ③ 채점 → eval/runs/r1.ragas.<채점모델>.json
+.venv/bin/python -m arag_app eval report --name r1                         # AC 옆에 "ragas" 로 보임
+```
+
 ### 4.4 OKF 번들 (선택)
 
 ```bash
@@ -182,7 +192,20 @@ mlx_vlm.server --model /Volumes/데이터/model/scout-0.8b-sum --host 127.0.0.1 
 .venv/bin/python -m arag_app --db agentic_rag_onto onto status | show 대표이사 | export --out eval/kg/kg.jsonl
 ```
 
-### 4.6 시험
+### 4.6 표준 관측 내보내기 — OpenTelemetry (선택, 기본 끔)
+
+MongoDB 실행 기록(`agentic_rag_obs`)은 그대로 두고, 같은 run · span 을 OTLP 로 Jaeger · Langfuse 같은 추적 도구에 사본으로 보냅니다(AR-005).
+
+```bash
+uv pip install --python .venv/bin/python opentelemetry-sdk==1.46.1 opentelemetry-exporter-otlp-proto-http==1.46.1
+docker compose -f docker/otel/docker-compose.yml up -d     # 개발용 Jaeger (compose 가 없으면 bash docker/otel/run-without-compose.sh up)
+# config/config.toml [obs.otel] enabled = true
+.venv/bin/python -m arag_app ask --mode auto "경조사 휴가는 며칠이야?"   # → 브라우저 http://localhost:16686 , Service agentic-rag
+```
+
+원문(질문 · 답 · 프롬프트)은 `[obs].level = "full"` 일 때만 span 속성에 들어갑니다. 수신기가 죽어 있어도 답변은 그대로 나갑니다.
+
+### 4.7 시험
 
 ```bash
 .venv/bin/python -m pytest tests -q

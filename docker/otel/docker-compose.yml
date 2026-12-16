@@ -1,0 +1,35 @@
+#----------------------------------------------------------------------
+# AR-005 개발용 OTLP 수신기 예시 — AgenticRAG 가 내보내는 추적(trace)을 받아 화면으로 본다
+# - 기본  : Jaeger 올인원(v2) — OTLP 를 직접 받고(4318) 브라우저 화면(16686) 제공, 메모리 저장(재시작하면 기록 사라짐)
+# - 선택  : OpenTelemetry Collector (collector 프로필) — 4319 로 받아 debug 로그에 찍고 Jaeger 로 전달
+# - 실행  : docker compose -f docker/otel/docker-compose.yml up -d                       # Jaeger 만
+#           docker compose -f docker/otel/docker-compose.yml --profile collector up -d   # + Collector
+#           docker compose -f docker/otel/docker-compose.yml --profile collector down    # 끄기
+# - 보기  : http://localhost:16686 → Service 'agentic-rag' → Find Traces
+# - 설정  : config/config.toml [obs.otel] enabled = true
+#           endpoint = "http://localhost:4318/v1/traces"   (Jaeger 로 바로)
+#           endpoint = "http://localhost:4319/v1/traces"   (Collector 를 거쳐)
+# - 폐쇄망 : 이미지는 판을 고정했다. 인터넷 되는 곳에서 docker pull → docker save -o otel-images.tar <이미지들>
+#           → 사내로 옮겨 docker load -i otel-images.tar (또는 사내 레지스트리에 tag · push 후 image 줄을 바꿈)
+#----------------------------------------------------------------------
+services:
+  jaeger:                                         # 기본 — 수신 + 저장(메모리) + 화면
+    image: jaegertracing/jaeger:2.23.0            # Jaeger v2 올인원 (OTLP 4317 gRPC · 4318 HTTP 를 기본으로 받음)
+    container_name: arag-jaeger
+    ports:
+      - "16686:16686"                             # 화면 (브라우저)
+      - "4318:4318"                               # OTLP HTTP — AgenticRAG [obs.otel].endpoint
+    restart: unless-stopped
+
+  collector:                                      # 선택 — docker compose --profile collector up -d
+    profiles: ["collector"]
+    image: otel/opentelemetry-collector:0.167.0   # 중계형 수신기 (화면 없음, 로그 · 다른 곳으로 전달)
+    container_name: arag-otel-collector
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4319:4318"                               # 바깥 4319 → 안 4318 (Jaeger 의 4318 과 겹치지 않게)
+    depends_on:
+      - jaeger
+    restart: unless-stopped

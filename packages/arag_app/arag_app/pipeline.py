@@ -43,7 +43,7 @@ from arag_verify import Verify, VerifyConfig, VerifyInput                      #
 # [bong][2026-12-16] AR-003 판 필터 규칙 (기준일 우선순위 · 방식 · 근거 판 표시)
 from .version_policy import decide_version, fixed_date_warning, resolve_base_date, version_label
 
-__all__ = ["Pipeline", "make_query_text", "MODES"]
+__all__ = ["Pipeline", "make_query_text", "MODES", "attach_otel"]   # [bong][2026-12-16] AR-005 attach_otel 추가
 
 APP_VERSION = "0.4.0"
 MODES = ["simple", "complex", "auto"]      # [bong][2026-12-01] auto = 4단계 Adaptive (J0 · J1 · J4)
@@ -52,6 +52,41 @@ VERIFY_ACTIONS = ["mark", "regenerate", "delete"]
 UNVERIFIED_NOTE = "일부 내용은 문서에서 확인되지 않았습니다."
 # [bong][2026-12-16] AR-003 지금 질문의 판 결정 (ask 가 정하고 _retrieve · _generate 가 읽음)
 VERSION_DECISION = contextvars.ContextVar("arag_version_decision", default=None)
+
+
+#======================================================================
+# [bong][2026-12-16] AR-005 표준 관측 내보내기 — 기록기에 OTel 사본을 덧붙임
+#======================================================================
+
+#----------------------------------------------------------------------
+# [obs.otel].enabled 면 기록기를 TeeRecorder(원본 + OTel) 로 감싼다
+# => 꺼져 있으면 opentelemetry 를 import 조차 하지 않는다 (선택 설치 — plan Complexity Tracking)
+# => 켰는데 opentelemetry 가 없으면 경고 한 줄 후 원본 기록기만 (plan 위험과 대책)
+# => 설정 파일에 [obs.otel] 절이 없어도 돌게 기본값은 코드에 둔다 (꺼짐)
+# -in : config = 설정 dict, recorder = MongoRecorder 또는 NOOP_RECORDER
+# -out: recorder (감쌌으면 TeeRecorder)
+#----------------------------------------------------------------------
+def attach_otel(config:dict, recorder):
+    obs_config = config.get("obs", {})
+    otel_config = obs_config.get("otel", {})
+    is_enabled = bool(otel_config.get("enabled", False))
+    if not is_enabled:
+        return recorder
+
+    level = obs_config.get("level", "summary")      # 원문 포함 여부는 [obs].level 을 그대로 따름 (FR-003)
+    try:
+        from arag_adapters.otel import TeeRecorder, make_otel_recorder   # 켰을 때만 가져옴
+    except ImportError as e:
+        print(f'[warn]attach_otel=>[obs.otel].enabled 인데 opentelemetry 가 없어 MongoDB 에만 기록 ({e.name})')
+        print('\t설치 : uv pip install opentelemetry-sdk==1.46.1 opentelemetry-exporter-otlp-proto-http==1.46.1')
+        return recorder
+
+    try:
+        otel_recorder = make_otel_recorder(otel_config=otel_config, level=level)
+    except Exception as e:
+        print(f'[error]attach_otel=>OTel 준비 실패, MongoDB 에만 기록:{e}')
+        return recorder
+    return TeeRecorder(primary=recorder, otel=otel_recorder)
 
 
 #----------------------------------------------------------------------
