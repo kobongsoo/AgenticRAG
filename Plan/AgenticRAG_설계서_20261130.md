@@ -224,6 +224,14 @@ cd AgenticRAG
 
 - **LLM 이 없을 때**: `--no-llm` 이면 DLL 이 규칙 판정기로 구조만 만든다(요약 개념 없음 → `hybrid` 모드는 색인할 개념이 거의 없음). `llm.required = false` 라 LLM 서버가 안 닿아도 빌드는 규칙으로 물러서서 끝난다.
 - **시험**: `tests/test_okf_dll.py` — OKF-WikiBuilder 의 시험 원본 + 가짜 파싱 캐시로 sdp · LLM 없이 빌드 → 읽기 → 펼치기 → 탐색(가짜 LLM)까지. DLL 이 없으면 건너뜀. `tests/test_okf_nav.py` 도 DLL 로 번들을 읽는다.
+- **[bong][2026-12-16] 번들 점검 (AR-002)**: `build-okf` 뒤 `lint-okf` 로 번들을 점검한다. 규칙(끊긴 링크 · 고아 · 출처 없음 · 제목 중복 · 빈 본문 …) · 끊긴 링크 수정 제안 · 오류장부 회차 비교(new/open/closed)는 모두 **WikiBuilder 0.1.2 DLL `okfb_validate_ex`** 가 하고, AgenticRAG 는 `okfdll.validate_bundle` 로 불러 요약 표와 `--fail-on`(코드 목록 · error · warn · never) 종료 코드만 정한다 — 같은 규칙을 파이썬으로 두 번 만들지 않는다. 번들 파일은 고치지 않고 `<번들>/.okf-lint/errorbook.yaml` 만 쓴다. 설정 `[okf.lint]`, 사용법 `report/OKF_번들점검_사용설명서_20261216.md`.
+
+```bash
+.venv/bin/python -m arag_app build-okf --no-llm
+.venv/bin/python -m arag_app lint-okf                   # 실패하면 종료 코드 1 → 원본 · 규칙 고치고 다시 build-okf → lint-okf 로 closed 확인
+.venv/bin/python -m arag_app --db agentic_rag_okf index-okf --mode okf
+```
+
 - **온톨로지 그래프**: 규정 문서에서 엔티티(제도 · 대상 · 금액 · 기간 …)와 관계를 뽑아 MongoDB 에 둔다. 질문에서 입구 엔티티를 찾아 사실을 모으고, 그 출처 청크를 근거 번호(E)로 더한다. `gate` 가 켜져 있으면 규정 2개 이상 · 판 비교 · 상충 같은 신호가 있을 때만 붙인다.
 
 ---

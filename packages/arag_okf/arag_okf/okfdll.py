@@ -13,6 +13,8 @@
 # from arag_okf.okfdll import configure, read_bundle, build_bundle
 # configure(binding_dir="../OKF-WikiBuilder/bindings/python", lib_path="")
 # data = read_bundle("/…/bundles/company")         # {"concepts": [...], ...}
+# [bong][2026-12-16] 번들 점검 (AR-002, DLL 0.1.2 okfb_validate_ex — 옛 DLL 이면 okfb_validate 로 legacy=True)
+# report = validate_bundle("/…/bundles/company", errorbook="/…/bundles/company/.okf-lint/errorbook.yaml", all_warnings=True)
 # result = build_bundle(src_dirs=["/…/dataset/회사문서"], bundle_dir="/…/bundles/company",
 #                       options={"plan": {"mode": "rule"}, "summary": {"enabled": False}})
 #--------------------------------------------------------------------------------
@@ -22,7 +24,8 @@ import os
 import sys
 import threading
 
-__all__ = ["configure", "configure_from_config", "read_bundle", "build_bundle", "dll_version", "default_binding_dir"]
+__all__ = ["configure", "configure_from_config", "read_bundle", "build_bundle", "dll_version", "default_binding_dir",
+           "validate_bundle"]     # [bong][2026-12-16] 번들 점검 (AR-002)
 
 #----------------------------------------------------------------------
 # 전역 변수
@@ -199,3 +202,59 @@ def build_bundle(src_dirs:list, bundle_dir:str, options:dict, call:dict|None=Non
     finally:
         # 빌드 핸들은 일회용 — 옵션이 빌드마다 다를 수 있다
         builder.close()
+
+
+#------------------------------------------------------------------
+# [bong][2026-12-16] 번들 점검 (AR-002) — DLL okfb_validate_ex (OKF-WikiBuilder 0.1.2)
+#=> 검사 규칙 · 수정 제안 · 오류장부 비교는 모두 WikiBuilder(Rust) 가 한다. 여기서는 부르기만 한다(규칙 이중 구현 없음).
+#    1) 읽기 핸들 얻기 (한 번에 하나만 쓰도록 잠금)
+#    2) 바인딩 · DLL 이 okfb_validate_ex 를 알면 그것으로 (경고 전부 · 오류장부)
+#    3) 옛 DLL(0.1.1 이하)이면 okfb_validate 로 기존 규칙만 보고, 결과에 legacy=True 를 붙인다
+#    4) 부적합(EINVALID)이어도 결과 JSON 은 있으므로 돌려준다 (종료 코드는 호출자가 정함)
+#
+# -in: bundle_root = 번들 루트 폴더 (절대경로 권장)
+# -in: errorbook   = 오류장부 파일 경로 ('' 이면 장부를 쓰지 않음, 기본 '')
+# -in: all_warnings = True 면 경고를 200개에서 자르지 않음 (기본 True)
+# -in: status_trust_mismatch = stable 인데 verified 없음 규칙 켜기 (기본 False — WikiBuilder 기본값과 같게)
+#
+# -out: report = {"root","okfb_version","conformant","concepts","error_count","warning_count","error_counts",
+#                 "warning_counts","errors":[…],"warnings":[…],("errorbook":{path,summary,closed,warning}),"legacy":bool}
+#                 항목 = {issue_id, code, severity, path, message, (target), (suggestion), (status, first_seen, last_seen)}
+# -out: error = 폴더가 없으면 OkfbError(EIO), DLL · 바인딩을 못 찾으면 OkfbError / ImportError
+#------------------------------------------------------------------
+def validate_bundle(bundle_root:str, errorbook:str="", all_warnings:bool=True, status_trust_mismatch:bool=False)->dict:
+    bundle_path:str = os.path.abspath(bundle_root)
+    errorbook_path:str = ""
+    if errorbook:
+        errorbook_path = os.path.abspath(errorbook)
+
+    with _reader_lock:
+        reader = _get_reader()
+
+        # 1) 새 DLL 인지 — 바인딩에 validate_ex 가 있고 DLL 에 okfb_validate_ex 기호가 있어야 함
+        has_binding_method = hasattr(reader, "validate_ex")
+        has_dll_symbol = hasattr(reader.lib, "okfb_validate_ex")
+        is_new_dll = has_binding_method and has_dll_symbol
+
+        # 2) 부르기 — 부적합이면 OkfbError(EINVALID) 지만 result 에 보고서가 있다
+        try:
+            if is_new_dll:
+                report = reader.validate_ex(bundle_path, all_warnings=all_warnings, errorbook=errorbook_path,
+                                            status_trust_mismatch=status_trust_mismatch)
+            else:
+                report = reader.validate(bundle_path)
+        except Exception as e:
+            report = getattr(e, "result", None)
+            has_report = isinstance(report, dict) and "conformant" in report
+            if not has_report:
+                raise   # 폴더 없음 · DLL 오류 등 — 보고서가 없으면 그대로 올림
+
+    # 3) 옛 판 표시 (lint-okf 가 'WikiBuilder 0.1.2 이상 필요' 안내를 붙임)
+    #    DLL 은 새 판인데 바인딩 폴더가 옛 판인 경우(바인딩 · DLL 을 다른 곳에서 가져옴)도 구분해 알린다
+    report["legacy"] = not is_new_dll
+    if not is_new_dll:
+        if has_dll_symbol:
+            report["legacy_reason"] = "바인딩(okf_builder)이 옛 판 — DLL 은 okfb_validate_ex 가 있음, [okf.dll].binding_dir 확인"
+        else:
+            report["legacy_reason"] = "DLL 이 0.1.1 이하 — okfb_validate_ex 없음"
+    return report

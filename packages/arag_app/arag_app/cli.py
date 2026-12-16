@@ -6,6 +6,7 @@
 #          .venv/bin/python -m arag_app index --root dataset/doc --no-prune
 #          .venv/bin/python -m arag_app --db agentic_rag_okf index-okf --mode okf     # [bong][2026-12-09] OKF 번들 색인
 #          .venv/bin/python -m arag_app build-okf [--no-llm]                          # [bong][2026-12-10] OKF 번들 만들기 (DLL)
+#          .venv/bin/python -m arag_app lint-okf [--fail-on error|warn|never|코드,코드] [--json]   # [bong][2026-12-16] OKF 번들 점검 (AR-002)
 #          .venv/bin/python -m arag_app status                # 문서 · 청크 수, 실패 문서
 #          .venv/bin/python -m arag_app obs replay-spool      # MongoDB 장애 때 쌓인 logs/obs-*.jsonl 넣기
 #          [bong][2026-12-01] 2단계
@@ -342,6 +343,292 @@ def run_build_okf(config:dict, args)->int:
     if counts.get("failed", 0) > 0 or not result.get("conformant", False):
         return 1
     return 0
+
+
+#######################################################################################################
+# [bong][2026-12-16] lint-okf 명령 — OKF 번들 점검 · 오류장부 (AR-002)
+# => 검사 규칙 · 수정 제안 · 오류장부 비교는 OKF-WikiBuilder DLL(okfb_validate_ex)이 한다.
+#    여기서는 DLL 을 불러 요약 표를 보이고 --fail-on 으로 종료 코드만 정한다.
+#######################################################################################################
+LINT_FAIL_ON_DEFAULT:list = ["frontmatter", "broken_link", "no_sources", "empty_body"]   # [okf.lint].fail_on 이 없을 때
+LINT_ERRORBOOK_DIR_DEFAULT:str = ".okf-lint"                                           # 번들 기준 오류장부 폴더
+LINT_ERRORBOOK_FILE:str = "errorbook.yaml"                                             # 오류장부 파일 이름
+LINT_EXIT_PASS:int = 0        # 통과
+LINT_EXIT_FAIL:int = 1        # --fail-on 에 걸림
+LINT_EXIT_MISSING:int = 2     # 번들 · DLL 없음
+LINT_SPECIAL_TOKENS:list = ["error", "warn", "never"]   # --fail-on 의 특수 값 (나머지는 규칙 코드)
+
+
+#------------------------------------------------------------------
+# --fail-on 값 풀기
+#=> 'error' · 'warn' · 'never' 또는 쉼표로 나눈 코드 목록. 섞어 써도 된다('error,broken_link').
+#
+# -in: value = 'broken_link,no_sources' | 'error' | ['frontmatter', 'broken_link'] (설정 목록)
+#
+# -out: tokens = ['broken_link', 'no_sources'] (공백 · 빈 칸 뺌)
+# -out: error = 예외 없음
+#------------------------------------------------------------------
+def parse_fail_on(value)->list:
+    raw_items:list = []
+    if isinstance(value, (list, tuple)):
+        raw_items = [str(item) for item in value]   # 설정 파일 목록
+    else:
+        raw_items = str(value or "").split(",")     # 명령줄 '코드,코드'
+
+    tokens:list = []
+    for item in raw_items:
+        token = item.strip()
+        if token and token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
+#------------------------------------------------------------------
+# 점검 결과의 코드별 개수 (오류 · 경고 합침)
+#=> 경고 목록은 잘릴 수 있으므로(옛 DLL 200개) 목록이 아니라 DLL 이 센 warning_counts 를 쓴다.
+#    error_counts 는 0.1.2 부터라, 없으면 오류 목록(늘 전부 담김)에서 센다.
+#
+# -in: report = validate_bundle 결과 dict
+#
+# -out: counts = {'error': {'frontmatter': 1}, 'warning': {'broken_link': 2, …}}
+# -out: error = 예외 없음
+#------------------------------------------------------------------
+def lint_code_counts(report:dict)->dict:
+    error_counts:dict = dict(report.get("error_counts") or {})
+    if not error_counts:
+        for issue in report.get("errors", []):
+            code = issue.get("code", "")
+            error_counts[code] = error_counts.get(code, 0) + 1
+    warning_counts:dict = dict(report.get("warning_counts") or {})
+    return {"error": error_counts, "warning": warning_counts}
+
+
+#------------------------------------------------------------------
+# --fail-on 으로 종료 코드 정하기
+#=> error = 적합성 오류가 하나라도 있으면 실패, warn = 오류 · 경고 하나라도, never = 늘 통과,
+#    그 밖의 값 = 그 코드가 하나라도 있으면 실패 (등급과 상관없이)
+#
+# -in: report  = validate_bundle 결과 dict
+# -in: fail_on = parse_fail_on 결과 ['frontmatter', 'broken_link']
+#
+# -out: (exit_code, hits) = (0 | 1, 걸린 코드 목록 ['broken_link'] — 'error' · 'warn' 이 걸리면 그 글자)
+# -out: error = 예외 없음
+#------------------------------------------------------------------
+def lint_exit_code(report:dict, fail_on:list)->tuple:
+    counts = lint_code_counts(report)
+    error_total:int = sum(counts["error"].values())
+    warning_total:int = sum(counts["warning"].values())
+    hits:list = []
+
+    # never 가 있으면 다른 값과 상관없이 통과
+    if "never" in fail_on:
+        return LINT_EXIT_PASS, hits
+
+    for token in fail_on:
+        #-------------------------------------------------------------------
+        if token == "error":            # 적합성 오류
+            if error_total > 0:
+                hits.append("error")
+        #-------------------------------------------------------------------
+        elif token == "warn":           # 오류 또는 경고
+            if error_total + warning_total > 0:
+                hits.append("warn")
+        #-------------------------------------------------------------------
+        else:                           # 규칙 코드 (오류 · 경고 어느 쪽이든)
+            code_total = counts["error"].get(token, 0) + counts["warning"].get(token, 0)
+            if code_total > 0:
+                hits.append(token)
+
+    if len(hits) > 0:
+        return LINT_EXIT_FAIL, hits
+    return LINT_EXIT_PASS, hits
+
+
+#------------------------------------------------------------------
+# 요약 표 줄 만들기 (코드 · 등급 · 개수 · new · open · closed)
+#=> new · open 은 오류장부를 쓴 결과의 항목 status 로 센다(경고를 전부 받았을 때 정확).
+#    closed 는 errorbook.closed 목록(이번에 사라진 항목)에서 센다.
+#
+# -in: report = validate_bundle 결과 dict
+#
+# -out: lines = 출력할 글 줄 목록
+# -out: error = 예외 없음
+#------------------------------------------------------------------
+def format_lint_table(report:dict)->list:
+    counts = lint_code_counts(report)
+    has_errorbook = "errorbook" in report
+
+    # 1) 코드별 new · open (항목 status)
+    status_counts:dict = {}    # code → {'new': n, 'open': n}
+    for issue in list(report.get("errors", [])) + list(report.get("warnings", [])):
+        code = issue.get("code", "")
+        status = issue.get("status", "")
+        per_code = status_counts.setdefault(code, {"new": 0, "open": 0, "closed": 0})
+        if status in per_code:
+            per_code[status] += 1
+
+    # 2) 코드별 closed (이번에 고쳐진 것)
+    if has_errorbook:
+        for closed_issue in report["errorbook"].get("closed", []):
+            code = closed_issue.get("code", "")
+            per_code = status_counts.setdefault(code, {"new": 0, "open": 0, "closed": 0})
+            per_code["closed"] += 1
+
+    # 3) 표 줄 (오류 먼저, 코드 이름순)
+    rows:list = []
+    for code in sorted(counts["error"]):
+        rows.append((code, "error", counts["error"][code]))
+    for code in sorted(counts["warning"]):
+        rows.append((code, "warning", counts["warning"][code]))
+    for code in sorted(status_counts):
+        has_row = code in counts["error"] or code in counts["warning"]
+        if not has_row:
+            rows.append((code, "-", 0))     # 이번에 모두 고쳐져 closed 만 남은 코드
+
+    lines:list = [f'  {"코드":<26} {"등급":<8} {"개수":>5}' + (f' {"new":>5} {"open":>5} {"closed":>6}' if has_errorbook else "")]
+    for code, severity, count in rows:
+        line = f'  {code:<26} {severity:<8} {count:>5}'
+        if has_errorbook:
+            per_code = status_counts.get(code, {"new": 0, "open": 0, "closed": 0})
+            line += f' {per_code["new"]:>5} {per_code["open"]:>5} {per_code["closed"]:>6}'
+        lines.append(line)
+    return lines
+
+
+#------------------------------------------------------------------
+# 수정 제안이 있는 항목 줄 (제안 생성은 WikiBuilder)
+#
+# -in: report = validate_bundle 결과 dict
+# -in: limit  = 최대 줄 수 (기본 30)
+#
+# -out: lines = ['  notes/a.md : /notes/출장비규정.md → /notes/출장비-규정.md', …]
+# -out: error = 예외 없음
+#------------------------------------------------------------------
+def format_lint_suggestions(report:dict, limit:int=30)->list:
+    lines:list = []
+    for issue in list(report.get("errors", [])) + list(report.get("warnings", [])):
+        suggestion = issue.get("suggestion", "")
+        if not suggestion:
+            continue
+        lines.append(f'  [{issue.get("code")}] {issue.get("path")} : {issue.get("target", "")} → {suggestion}')
+    if len(lines) > limit:
+        hidden_count = len(lines) - limit
+        lines = lines[:limit] + [f'  … {hidden_count}개 더 (--json 으로 전부)']
+    return lines
+
+
+#------------------------------------------------------------------
+# 번들 폴더 · 오류장부 경로 정하기
+#=> 번들 = --bundle, 없으면 [okf].bundles 첫 번들 (이 파일 기준 상대경로)
+#    오류장부 = [okf.lint].errorbook_dir (번들 기준 상대 · 절대 모두 됨) / errorbook.yaml, --no-errorbook 이면 ''
+#
+# -in: config = 설정 dict, args = 명령줄 인자 (bundle · no_errorbook)
+#
+# -out: (bundle_dir, errorbook_path) = 절대경로 둘 (장부를 안 쓰면 errorbook_path = '')
+# -out: error = 번들 설정이 비었으면 AssertionError
+#------------------------------------------------------------------
+def lint_paths(config:dict, args)->tuple:
+    project_root = config.get("_root", os.getcwd())
+    okf_config = config.get("okf", {})
+    lint_config = okf_config.get("lint", {})
+
+    # 1) 번들 폴더
+    bundle_arg = getattr(args, "bundle", None) or ""
+    if bundle_arg:
+        bundle_dir = os.path.abspath(bundle_arg)                     # 명령줄 경로는 실행 폴더 기준
+    else:
+        bundle_rel = (okf_config.get("bundles") or [""])[0]
+        assert bundle_rel, f'--bundle 도 [okf].bundles 도 비어 있음'
+        bundle_dir = os.path.normpath(os.path.join(project_root, bundle_rel))
+
+    # 2) 오류장부
+    if getattr(args, "no_errorbook", False):
+        return bundle_dir, ""
+    errorbook_dir = lint_config.get("errorbook_dir", LINT_ERRORBOOK_DIR_DEFAULT)
+    errorbook_path = os.path.normpath(os.path.join(bundle_dir, errorbook_dir, LINT_ERRORBOOK_FILE))   # 절대경로면 join 이 그것을 씀
+    return bundle_dir, errorbook_path
+
+
+#------------------------------------------------------------------
+# lint-okf 명령 — OKF 번들 점검 (OKF-WikiBuilder DLL okfb_validate_ex)
+#=> 1) 번들 · 오류장부 경로, --fail-on 정하기
+#    2) DLL 로 점검 (번들 파일은 고치지 않음, 오류장부만 씀)
+#    3) --json 이면 DLL 결과 그대로, 아니면 요약 표 · 수정 제안 · 오류장부 요약
+#    4) --fail-on 으로 종료 코드
+#
+# -in: config = 설정 dict ([okf].bundles · [okf.lint] · [okf.dll])
+# -in: args   = 명령줄 인자 (bundle · fail_on · json · no_errorbook · status_trust)
+#
+# -out: exit_code = 0 통과, 1 --fail-on 걸림, 2 번들 · DLL 없음
+# -out: error = 예외 없음 (DLL · 번들 문제는 코드 2 와 [error] 줄)
+#------------------------------------------------------------------
+def run_lint_okf(config:dict, args)->int:
+    from arag_okf.okfdll import configure_from_config, validate_bundle
+
+    lint_config = config.get("okf", {}).get("lint", {})
+
+    # 1) 경로 · 옵션
+    try:
+        bundle_dir, errorbook_path = lint_paths(config=config, args=args)
+    except AssertionError as e:
+        print(f'[error]run_lint_okf=>{e}')
+        return LINT_EXIT_MISSING
+    if not os.path.isdir(bundle_dir):
+        print(f'[error]run_lint_okf=>번들 폴더 없음: {bundle_dir}')
+        return LINT_EXIT_MISSING
+    fail_on_value = getattr(args, "fail_on", None)
+    if fail_on_value is None:
+        fail_on_value = lint_config.get("fail_on", LINT_FAIL_ON_DEFAULT)
+    fail_on = parse_fail_on(fail_on_value)
+    all_warnings = bool(lint_config.get("all_warnings", True))
+    status_trust = bool(getattr(args, "status_trust", False) or lint_config.get("status_trust_mismatch", False))
+
+    # 2) DLL 로 점검
+    start_time = time.time()
+    try:
+        configure_from_config(config)
+        report = validate_bundle(bundle_dir, errorbook=errorbook_path, all_warnings=all_warnings,
+                                 status_trust_mismatch=status_trust)
+    except Exception as e:
+        print(f'[error]run_lint_okf=>DLL 점검 실패: {e}')
+        return LINT_EXIT_MISSING
+    elapsed_time = "{:.2f}".format(time.time() - start_time)
+    exit_code, hits = lint_exit_code(report=report, fail_on=fail_on)
+
+    # 3) 출력
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return exit_code
+
+    print('=' * 80)
+    print(f'*OKF 번들 점검:{bundle_dir}')
+    print(f'*DLL:{report.get("okfb_version", "0.1.1 이하")}  개념 {report.get("concepts", 0)}개'
+          f'  적합:{"예" if report.get("conformant") else "아니오"}  오류 {report.get("error_count", 0)} · 경고 {report.get("warning_count", 0)}'
+          f'  {elapsed_time}초')
+    if report.get("legacy"):
+        print(f'[info] {report.get("legacy_reason", "DLL 이 옛 판")} → 기존 okfb_validate 로 봄 (경고 200개 한도 · 오류장부 없음).'
+              f' 새 규칙 · 수정 제안 · 오류장부는 OKF-WikiBuilder 0.1.2 이상 필요')
+    for line in format_lint_table(report):
+        print(line)
+    suggestion_lines = format_lint_suggestions(report)
+    if suggestion_lines:
+        print('*수정 제안 (파일은 고치지 않음):')
+        for line in suggestion_lines:
+            print(line)
+    errorbook = report.get("errorbook")
+    if errorbook:
+        summary = errorbook.get("summary", {})
+        print(f'*오류장부:{errorbook.get("path")}  new {summary.get("new", 0)} · open {summary.get("open", 0)} · closed {summary.get("closed", 0)}')
+        if errorbook.get("warning"):
+            print(f'[info] {errorbook["warning"]}')
+
+    # 4) 판정
+    if exit_code == LINT_EXIT_FAIL:
+        print(f'*판정:실패 (--fail-on {",".join(fail_on)} 에 걸림: {",".join(hits)})')
+    else:
+        print(f'*판정:통과 (--fail-on {",".join(fail_on)})')
+    print('=' * 80)
+    return exit_code
 
 
 #----------------------------------------------------------------------
@@ -698,6 +985,15 @@ def build_arg_parser()->argparse.ArgumentParser:
     build_okf_parser.add_argument("--files", action="append", default=None, help="이 글이 이름에 든 원본만 (여러 번 가능)")
     build_okf_parser.add_argument("--dry-run", action="store_true", help="파일을 쓰지 않고 바뀔 것만 셈")
 
+    # [bong][2026-12-16] lint-okf — OKF 번들 점검 · 오류장부 (AR-002, OKF-WikiBuilder DLL okfb_validate_ex)
+    lint_okf_parser = commands.add_parser("lint-okf", help="OKF 번들 점검 (끊긴 링크 · 고아 · 출처 없음 · 제목 중복 · 빈 본문)")
+    lint_okf_parser.add_argument("--bundle", default=None, help="점검할 번들 폴더 (없으면 [okf].bundles 첫 번들)")
+    lint_okf_parser.add_argument("--fail-on", default=None,
+                                 help="종료 코드 1 로 막을 것: error | warn | never | 코드,코드 (없으면 [okf.lint].fail_on)")
+    lint_okf_parser.add_argument("--json", action="store_true", help="DLL 결과 JSON 을 그대로 출력")
+    lint_okf_parser.add_argument("--no-errorbook", action="store_true", help="오류장부를 읽고 쓰지 않음")
+    lint_okf_parser.add_argument("--status-trust", action="store_true", help="status_trust_mismatch 규칙 켜기 (기본 꺼짐)")
+
     # status
     commands.add_parser("status", help="색인 현황")
 
@@ -766,6 +1062,9 @@ def main():
     #-------------------------------------------------------------------
     elif args.command == "build-okf":                     # [bong][2026-12-10] OKF 번들 만들기 (DLL)
         exit_code = run_build_okf(config=config, args=args)
+    #-------------------------------------------------------------------
+    elif args.command == "lint-okf":                      # [bong][2026-12-16] OKF 번들 점검 (AR-002)
+        exit_code = run_lint_okf(config=config, args=args)
     #-------------------------------------------------------------------
     elif args.command == "status":
         exit_code = run_status(config=config)
