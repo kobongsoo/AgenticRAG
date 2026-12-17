@@ -25,7 +25,8 @@ from arag_extract.versions import is_iso_date, version_status
 from arag_graph import resolve_as_of
 from arag_graph.block import STATUS_LABEL      # 판 상태 글 (현행 · 대체된 이전 판 …) — 그래프 근거와 같은 표시
 
-__all__ = ["VERSION_FILTERS", "resolve_base_date", "decide_version", "version_label", "fixed_date_warning"]
+__all__ = ["VERSION_FILTERS", "resolve_base_date", "decide_version", "version_label", "fixed_date_warning",
+           "CONFLICT_POLICIES", "conflict_version_note"]   # [bong][2026-12-17] AR-004 판 간 상충 시점 안내
 
 VERSION_FILTERS = ["current", "all"]     # [retrieve].version_filter 에 쓸 수 있는 값 (as_of 는 질문마다 정해짐)
 # 날짜가 있는 질문에서만 판 비교로 보는 낱말 — "2023년에 받을 때도 30만원 한도가 있었어?" 처럼 그때와 지금을 견주는 말
@@ -157,3 +158,127 @@ def fixed_date_warning(config_path:str, retrieve_config:dict, default_name:str="
         return (f'[warn]운영 설정({default_name})에 [retrieve].version_today = "{version_today}" 고정 — '
                 f'날짜가 지나도 새 판이 현행이 되지 않습니다 (평가 전용이면 평가 설정 파일 · --override 로 옮기세요)')
     return ""
+
+
+#==============================================================
+# [bong][2026-12-17] AR-004 US1 판끼리 상충할 때 시점으로 설명하기 (LLM 호출 없음)
+# - 상충(J5) 두 사실의 근거 문서가 같은 판 묶음(version_group)의 다른 판이면
+#   "어느 판이 언제부터 유효한지" 를 한 줄로 만든다 → Conflict.version_note → Generate [상충] 줄
+# - 판 묶기 · 상태는 AR-003 규칙(version_status · STATUS_LABEL) 그대로, 새 날짜 규칙 없음
+#==============================================================
+CONFLICT_POLICIES = ["current_first", "ask"]   # [versions].conflict_policy — 현행 판 기준으로 답 | 지금처럼 확인 필요 안내
+
+
+#----------------------------------------------------------------------
+# 사실 하나를 대표하는 판 메타 고르기 => 사실의 근거(eids) 문서 중 판 묶음 문서만, 가장 최근 시행 판
+# -in : fact = Fact (eids 가 근거 번호 목록)
+# -in : doc_id_by_eid = {"E1": "d_1", …} (이번 답의 근거 목록에서 만든 것)
+# -in : version_docs = {doc_id: {"version_group","valid_from","valid_to",…}} (Pipeline.version_docs)
+# -out: (doc_id:str|None, meta:dict|None) — 판 묶음 근거가 없으면 (None, None)
+#       => 근거 여러 개의 판이 섞이면 가장 최근 시행 판이 대표 (spec Edge Case — 섞임은 안내하지 않음)
+#       => 시행일 미상 판은 시행일 있는 판보다 뒤로 (대표로 고르지 않음, 그것뿐이면 그것)
+#----------------------------------------------------------------------
+def _representative_version(fact, doc_id_by_eid:dict, version_docs:dict):
+    best_doc_id = None
+    best_meta = None
+    best_key = None
+    for eid in fact.eids:
+        doc_id = doc_id_by_eid.get(eid)
+        if doc_id is None:
+            continue                                   # 근거 목록에 없는 번호 (있을 수 없지만 안전하게)
+        meta = version_docs.get(doc_id)
+        if not meta or not meta.get("version_group"):
+            continue                                   # 판 묶음 밖 문서 · 그래프 · OKF 근거 → 판 안내 대상 아님
+
+        # 비교 열쇠 — (시행일 있는지, 시행일) : 시행일 있는 판이 미상 판보다 앞, 그 안에서는 늦은 시행일이 앞
+        valid_from = meta.get("valid_from")
+        has_date = is_iso_date(valid_from)
+        date_text = ""
+        if has_date:
+            date_text = valid_from
+        sort_key = (has_date, date_text)
+
+        if best_key is None or sort_key > best_key:
+            best_doc_id = doc_id
+            best_meta = meta
+            best_key = sort_key
+    return best_doc_id, best_meta
+
+
+#----------------------------------------------------------------------
+# 판 한쪽 글 => '2011-06-01 시행 · 대체된 이전 판(~2025-03-31)' · '2025-04-01 시행 · 현행' · '2027-01-01 시행 예정' · '시행일 미상'
+# -in : meta = {"valid_from","valid_to"}, label_date = 판 상태를 볼 날짜
+# -option : from_question = True 면 질문 기준일로 본 상태 → 현행을 '그 당시 현행(기준일 …)' 으로 (default=False)
+# -out: text:str
+#----------------------------------------------------------------------
+def _version_side_text(meta:dict, label_date:str, from_question:bool=False)->str:
+    valid_from = meta.get("valid_from")
+    valid_to = meta.get("valid_to")
+    status = version_status(valid_from, valid_to, label_date)
+
+    #-------------------------------------------------------------------
+    if status == "unknown":
+        return STATUS_LABEL["unknown"]                                  # '시행일 미상' — 현행으로 단정하지 않음
+    #-------------------------------------------------------------------
+    elif status == "future":
+        return f'{valid_from} 시행 예정'                                # 기준일엔 아직 시행 전
+    #-------------------------------------------------------------------
+    elif status == "superseded":
+        if valid_to:
+            return f'{valid_from} 시행 · {STATUS_LABEL["superseded"]}(~{valid_to})'   # 언제까지 유효했는지
+        return f'{valid_from} 시행 · {STATUS_LABEL["superseded"]}'
+    #-------------------------------------------------------------------
+    else:
+        if from_question:
+            return f'{valid_from} 시행 · 그 당시 현행(기준일 {label_date})'   # 질문 기준일에 유효했던 판
+        return f'{valid_from} 시행 · {STATUS_LABEL["current"]}'
+
+
+#----------------------------------------------------------------------
+# 상충 하나의 판 시점 안내 글 (spec FR-001 · FR-002 · FR-004)
+# -in : conflict = Conflict (a · b = 사실 id)
+# -in : facts = Aggregate 가 낸 사실 목록 (fid → eids)
+# -in : evidence = 이번 답의 근거 목록 (eid → doc_id)
+# -in : version_docs = {doc_id: 판 메타} (Pipeline.version_docs)
+# -in : label_date = 판 상태를 볼 날짜 (decide_version 의 label_date — 질문 기준일 > version_today > graph.today > 오늘)
+# -option : from_question = 질문에 기준일이 있었는지 (decision["source"] == 'question') (default=False)
+# -out: note:str = '2011-06-01 시행 · 대체된 이전 판(~2025-03-31) ↔ 2025-04-01 시행 · 현행'
+#       => 판 묶음이 다르거나 · 판 묶음 밖이거나 · 판 메타가 없거나 · 같은 판이면 '' (기존 동작 그대로)
+#----------------------------------------------------------------------
+def conflict_version_note(conflict, facts:list, evidence:list, version_docs:dict, label_date:str,
+                          from_question:bool=False)->str:
+    assert label_date, f'label_date is empty'
+    if not version_docs:
+        return ""                                      # 판 메타가 없는 DB → 안내 없음
+
+    # 1) 사실 id → 사실, 근거 번호 → 문서 id
+    fact_by_fid:dict = {}
+    for fact in facts:
+        fact_by_fid[fact.fid] = fact
+    doc_id_by_eid:dict = {}
+    for item in evidence:
+        doc_id_by_eid[item.eid] = item.doc_id
+
+    fact_a = fact_by_fid.get(conflict.a)
+    fact_b = fact_by_fid.get(conflict.b)
+    if fact_a is None or fact_b is None:
+        return ""
+
+    # 2) 두 사실 각각의 대표 판
+    doc_a, meta_a = _representative_version(fact=fact_a, doc_id_by_eid=doc_id_by_eid, version_docs=version_docs)
+    doc_b, meta_b = _representative_version(fact=fact_b, doc_id_by_eid=doc_id_by_eid, version_docs=version_docs)
+
+    # 3) 같은 판 묶음의 서로 다른 판일 때만 (FR-004)
+    has_both = meta_a is not None and meta_b is not None
+    if not has_both:
+        return ""
+    is_same_group = meta_a.get("version_group") == meta_b.get("version_group")
+    is_other_version = doc_a != doc_b
+    if not (is_same_group and is_other_version):
+        return ""
+
+    # 4) 두 판 글 이어 붙이기 (상충 글 'a ↔ b' 와 같은 순서)
+    side_a = _version_side_text(meta=meta_a, label_date=label_date, from_question=from_question)
+    side_b = _version_side_text(meta=meta_b, label_date=label_date, from_question=from_question)
+    return f'{side_a} ↔ {side_b}'
+#==============================================================

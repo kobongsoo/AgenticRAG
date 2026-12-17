@@ -42,6 +42,8 @@ from arag_summarize import Summarize, SummarizeConfig, SummarizeInput
 from arag_verify import Verify, VerifyConfig, VerifyInput                      # [bong][2026-12-01] 4단계
 # [bong][2026-12-16] AR-003 판 필터 규칙 (기준일 우선순위 · 방식 · 근거 판 표시)
 from .version_policy import decide_version, fixed_date_warning, resolve_base_date, version_label
+# [bong][2026-12-17] AR-004 판끼리 상충할 때 시점 안내 (LLM 호출 없음)
+from .version_policy import CONFLICT_POLICIES, conflict_version_note
 # [bong][2026-12-16] AR-008 Jev 보정표 — 판정 id ↔ 질문 표 · [jev.calibration] 읽기
 from arag_adapters.jev import load_calibration_table
 from .jev_judges import calibration_settings, judge_questions
@@ -229,6 +231,12 @@ class Pipeline:
         self.version_ready:bool = False     # DB 에 판 메타 · 인덱스 판 필드가 다 있는지
         self.version_reason:str = ""        # 준비 안 된 이유
         self.version_docs:dict = {}         # {doc_id: {"version_group","valid_from","valid_to","superseded_by","chunks"}}
+        #==============================================================
+        #==============================================================
+        # [bong][2026-12-17] AR-004 [versions] 절 — 판 간 상충 시점 안내 (from_config 가 덮어쓰기까지 반영해 넣음)
+        #   => 절이 없으면 conflict_note = false 와 같게 동작 (기준 커밋과 같은 결과, FR-011)
+        #==============================================================
+        self.versions_config:dict = dict(config.get("versions", {}))
         #==============================================================
 
     #------------------------------------------------------------------
@@ -474,8 +482,18 @@ class Pipeline:
         warning = fixed_date_warning(config_path=config.get("_config_path", ""), retrieve_config=config.get("retrieve", {}))
         if warning:
             print(warning)
+        #==============================================================
+        # [bong][2026-12-17] AR-004 [versions] 절 + 덮어쓰기 — 판 필터가 all 이어도 판 간 상충 안내를 켜면 판 메타를 읽는다
+        #   => 판 필터 all(옛 판 · 새 판 근거가 함께 들어옴)이 판 간 상충이 가장 잘 생기는 경우라서
+        #==============================================================
+        versions_config = dict(config.get("versions", {}))
+        versions_config.update(overrides.get("versions", {}))
+        conflict_policy = versions_config.get("conflict_policy", "current_first")
+        assert conflict_policy in CONFLICT_POLICIES, f'versions.conflict_policy is wrong:{conflict_policy}'
+        need_version_docs = version_setting != "all" or bool(versions_config.get("conflict_note", False))
+        #==============================================================
         version_store = None
-        if version_setting != "all":
+        if need_version_docs:                            # [bong][2026-12-17] AR-004 (예전: version_setting != "all")
             version_store = MongoIndexStore(uri=mongo_config["uri"], db=mongo_config["db"],
                                             vector_index=mongo_config["vector_index"],
                                             text_index=mongo_config["text_index"])
@@ -484,6 +502,7 @@ class Pipeline:
         pipeline = Pipeline(blocks=blocks, chunks=chunks, closers=closers, config=config, recorder=recorder)
         pipeline.version_setting = version_setting       # [bong][2026-12-16] 덮어쓰기(--override) 반영 값
         pipeline.version_store = version_store
+        pipeline.versions_config = versions_config      # [bong][2026-12-17] AR-004 덮어쓰기 반영 값
         pipeline.graph_config = graph_config
         pipeline.retrieve_config = retrieve_config
         pipeline.analyze_config = analyze_config
@@ -608,6 +627,12 @@ class Pipeline:
         finally:
             VERSION_DECISION.reset(version_token)
         result["version"] = version_decision           # [bong][2026-12-16] 쓴 기준일 · 출처 · 걸러진 문서 (평가 행에도 남김)
+        # [bong][2026-12-17] AR-004 판 시점 안내가 붙은 상충 수 (평가에서 켬/끔 비교, FR-010)
+        version_notes = 0
+        for conflict in result.get("conflicts") or []:
+            if conflict.get("version_note"):
+                version_notes += 1
+        result["version_notes"] = version_notes
         #==============================================================
         result["run_id"] = run_id
         # [bong][2026-12-07] simple · complex 에서 한 후속 판정을 결과 · 호출 수에 더함
@@ -638,6 +663,7 @@ class Pipeline:
             "degraded": result["degraded"], "rounds": result.get("rounds", 1),
             "citations": result["citations"], "timings_ms": dict(result["timings_ms"]), "counts": result["counts"],
             "version": result["version"],              # [bong][2026-12-16] AR-003 판 필터 기준일 · 출처
+            "version_notes": result["version_notes"],  # [bong][2026-12-17] AR-004 판 시점 안내 붙은 상충 수
         })
         return result
 
@@ -713,6 +739,42 @@ class Pipeline:
         await sink.stage(name="retrieve", status="end", info={"hits": len(retrieve_output.hits)})
         return retrieve_output
 
+    #==================================================================
+    # [bong][2026-12-17] AR-004 US1 판끼리 상충할 때 시점으로 설명하기
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # 상충마다 판 시점 안내 채우기 => 같은 규정의 다른 판끼리 상충이면 Conflict.version_note (생성 직전, 모든 경로 공통)
+    # -in : inp = GenerateInput (conflicts · facts · evidence 를 봄, conflicts 의 version_note 를 고침)
+    # -in : decision = 이 질문의 판 결정 (None 이면 판 기능 없음)
+    # -out: notes:int = 안내가 붙은 상충 수
+    #       => 끄면(conflict_note=false) 모든 version_note 를 '' 로 (Verify 뒤 다시 생성에서도 같은 결과)
+    #------------------------------------------------------------------
+    def _attach_version_notes(self, inp:GenerateInput, decision:dict|None)->int:
+        is_enabled = bool(self.versions_config.get("conflict_note", False))
+        can_label = decision is not None and bool(decision.get("label_date")) and len(self.version_docs) > 0
+
+        # 1) 판 정책 — current_first 일 때만 Generate 가 "현행 판 기준" 지시를 붙인다
+        if is_enabled:
+            inp.version_conflict_policy = self.versions_config.get("conflict_policy", "current_first")
+        else:
+            inp.version_conflict_policy = ""
+
+        # 2) 상충마다 안내 글
+        notes = 0
+        for conflict in inp.conflicts:
+            if not (is_enabled and can_label):
+                conflict.version_note = ""
+                continue
+            conflict.version_note = conflict_version_note(conflict=conflict, facts=inp.facts, evidence=inp.evidence,
+                                                          version_docs=self.version_docs,
+                                                          label_date=decision["label_date"],
+                                                          from_question=decision.get("source") == "question")
+            if conflict.version_note:
+                notes += 1
+        return notes
+    #==================================================================
+
     #------------------------------------------------------------------
     # Generate 부르기 => 근거마다 판 표시를 붙인다 (판 묶음 문서만, 기준일 = 질문 기준일 또는 기본 기준일)
     # -in : inp = GenerateInput
@@ -720,10 +782,13 @@ class Pipeline:
     #------------------------------------------------------------------
     async def _generate(self, inp:GenerateInput):
         decision = VERSION_DECISION.get()
-        if decision is not None:
+        # [bong][2026-12-17] AR-004 판 필터 all 이면 근거 판 표시는 예전처럼 안 붙임
+        #   => AR-004 가 all 에서도 판 메타를 읽게 되어(상충 안내용) 이 조건이 없으면 all 의 근거 줄이 바뀐다
+        if decision is not None and self.version_setting != "all":
             for item in inp.evidence:
                 meta = self.version_docs.get(item.doc_id)          # 그래프 · OKF 근거는 없을 수 있음 → ''
                 item.version = version_label(meta=meta, label_date=decision["label_date"])
+        self._attach_version_notes(inp=inp, decision=decision)    # [bong][2026-12-17] AR-004 판 간 상충 시점 안내
         #==============================================================
         # [bong][2026-12-16] AR-010 생성 직전 — 근거 목록 사건(인용 번호 범위) + 진행 표시
         # => 이 질문에서 이미 흘린 답이 있는데 다시 생성하면(정해진 reset 을 안 낸 경로) 안전하게 reset("regenerate")

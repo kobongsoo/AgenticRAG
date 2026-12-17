@@ -124,6 +124,13 @@ GRAPH_INSTRUCTION = (
     "- 상충이 표시되어 있으면 두 규정을 모두 밝히고 확인이 필요하다고 안내하라."
 )
 
+# [bong][2026-12-17] AR-004 판 간 상충 지시 — [상충] 에 '(판)' 줄이 있고 정책이 current_first 일 때만 [상충] 끝에 붙임
+#   => 기본 판 규칙(GRAPH_INSTRUCTION "대체된 이전 판은 '이전 기준' 으로만") 과 같은 뜻, '확인 필요' 로만 끝나지 않게
+VERSION_CONFLICT_INSTRUCTION = (
+    "- 위 상충 중 (판) 이 붙은 것은 같은 규정의 다른 판이다. 현행(질문 기준일에 유효한) 판 값으로 답하고, "
+    "다른 판 값은 '이전 기준' 또는 '시행 예정' 으로 시행일과 함께 밝혀라."
+)
+
 CITATION_ID_PATTERN = re.compile(r"E\d+")   # [bong][2026-12-07] 답 속 근거 번호 (고쳐 쓴 뒤 번호가 그대로인지 확인)
 
 # [bong][2026-12-07] 답에 근거에 없는 한자 · 가나가 섞였을 때 그 부분만 고치게 하는 말
@@ -200,6 +207,9 @@ class GenerateInput(Contract):
     avoid_sentences: list[str] = []         # 근거로 확인되지 않아 빼야 할 문장 (6.8)
     prompt: str | None = None               # [bong][2026-12-01] 이번만 프롬프트 판 (None = 설정값) — 계산 유형만 g4 (거절 3문항 수정)
     graph: bool = False                     # [bong][2026-12-02] 그래프 근거가 들어 있으면 True — GRAPH_INSTRUCTION 을 덧붙인다 (온톨로지 2단계)
+    # [bong][2026-12-17] AR-004 판 간 상충 답 정책 — 'current_first' 면 판 안내가 붙은 상충에 "현행 판 기준" 지시 한 줄
+    #   => '' · 'ask' 면 지시 없음 (판 안내 줄만 붙고 지금처럼 확인 필요 안내)
+    version_conflict_policy: str = ""
 
 
 class GenerateOutput(Contract):
@@ -303,8 +313,21 @@ class Generate:
         if len(inp.facts) > 0:
             parts.append("[통합 근거]\n" + format_facts(facts=inp.facts, topics=inp.topics))
         if len(inp.conflicts) > 0:
-            conflict_lines = [f'- {conflict.note}' for conflict in inp.conflicts]   # 상충 한 줄씩
+            #==============================================================
+            # [bong][2026-12-17] AR-004 같은 규정의 다른 판끼리 상충이면 다음 줄에 판 시점 안내 '(판) …'
+            #   => 판 안내가 하나도 없으면 예전과 글자까지 같다 (FR-011)
+            #==============================================================
+            conflict_lines:list = []
+            has_version_note = False
+            for conflict in inp.conflicts:
+                conflict_lines.append(f'- {conflict.note}')                         # 상충 한 줄
+                if conflict.version_note:
+                    conflict_lines.append(f'  (판) {conflict.version_note}')        # 두 판 시행일 · 상태
+                    has_version_note = True
+            if has_version_note and inp.version_conflict_policy == "current_first":
+                conflict_lines.append(VERSION_CONFLICT_INSTRUCTION)
             parts.append("[상충]\n" + "\n".join(conflict_lines))
+            #==============================================================
         if inp.reasoning is not None and len(inp.reasoning.conclusions) > 0:
             # [bong][2026-12-01] g3 부터 A6: 계산이 틀린 결론은 틀린 값을 빼고 넘긴다
             # [bong][2026-12-01] A6 은 프롬프트 판과 상관없이 늘 적용 (틀린 값과 맞는 값이 함께 들어가면 거절함 — A026)

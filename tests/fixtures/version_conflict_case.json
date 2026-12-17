@@ -1,0 +1,27 @@
+{
+  "_설명": "AR-004 US1 시험 고정 데이터 — 동호회규정 2판(2011 · 2025), 교통비 지원 2판(2025 · 시행일 미상), 판 묶음 밖 문서 1, 그래프 근거 1 (판 메타 없음)",
+  "version_docs": {
+    "d_club11": {"version_group": "동호회규정", "valid_from": "2011-06-01", "valid_to": "2025-03-31", "superseded_by": "d_club25", "chunks": 3},
+    "d_club25": {"version_group": "동호회규정", "valid_from": "2025-04-01", "valid_to": null, "superseded_by": null, "chunks": 4},
+    "d_bus25": {"version_group": "프로젝트 교통비 지원", "valid_from": "2025-07-01", "valid_to": null, "superseded_by": null, "chunks": 2},
+    "d_bus_unknown": {"version_group": "프로젝트 교통비 지원", "valid_from": null, "valid_to": null, "superseded_by": null, "chunks": 2},
+    "d_misc": {"version_group": null, "valid_from": null, "valid_to": null, "superseded_by": null, "chunks": 5}
+  },
+  "evidence": [
+    {"eid": "E1", "doc_id": "d_club11", "doc_title": "07.동호회규정_11.06.01", "text": "지원금은 월 3만원으로 한다."},
+    {"eid": "E2", "doc_id": "d_club25", "doc_title": "07.동호회규정_25.04.01", "text": "지원금은 월 5만원으로 한다."},
+    {"eid": "E3", "doc_id": "d_bus25", "doc_title": "27.프로젝트 교통비 지원_25.07.01", "text": "교통비는 일 2만원 한도."},
+    {"eid": "E4", "doc_id": "d_misc", "doc_title": "복리후생 안내", "text": "동호회 지원금은 월 4만원."},
+    {"eid": "E5", "doc_id": "g_1", "doc_title": "[구조화 사실]", "text": "동호회 지원금 월 6만원."},
+    {"eid": "E6", "doc_id": "d_bus_unknown", "doc_title": "27.프로젝트 교통비 지원", "text": "교통비는 일 1만원 한도."}
+  ],
+  "facts": [
+    {"fid": "F1", "claim": "지원금 월 3만원", "eids": ["E1"]},
+    {"fid": "F2", "claim": "지원금 월 5만원", "eids": ["E2"]},
+    {"fid": "F3", "claim": "교통비 일 2만원 한도", "eids": ["E3"]},
+    {"fid": "F4", "claim": "지원금 월 4만원", "eids": ["E4"]},
+    {"fid": "F5", "claim": "지원금 월 6만원", "eids": ["E5"]},
+    {"fid": "F6", "claim": "지원금 월 5만원(두 근거)", "eids": ["E1", "E2"]},
+    {"fid": "F7", "claim": "교통비 일 1만원 한도", "eids": ["E6"]}
+  ]
+}
