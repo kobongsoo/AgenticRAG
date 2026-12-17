@@ -34,6 +34,11 @@
 #          .venv/bin/python -m arag_app eval rerank-sim --name c_v2,c_mismatch                      # 생략 규칙 모의 실험
 #          .venv/bin/python -m arag_app --db agentic_rag_ar009 index-text-variant --variant all     # 시험 DB 에 변형 인덱스
 #          .venv/bin/python -m arag_app --db agentic_rag_ar009 eval search --set v2 --name s --variants text@nori,text@kiwi
+#          [bong][2026-12-17] AR-013 KoPub-VDR 페이지 검색 평가 (전용 DB agentic_rag_kopub)
+#          .venv/bin/python -m arag_app eval kopub-import --name kopub --src dataset/KoPub_VDR/_raw [--limit-docs 20]
+#          .venv/bin/python -m arag_app --db agentic_rag_kopub index --root dataset/KoPub_VDR/docs --no-prune
+#          .venv/bin/python -m arag_app --db agentic_rag_kopub eval search --set kopub --name kopub_base --variants text,vector,hybrid_1_1+rerank
+#          .venv/bin/python -m arag_app --db agentic_rag_kopub eval kopub-diag --name kopub_base [--candidates kopub_dump]
 #          [bong][2026-12-02] 온톨로지 1단계 (온톨로지통합 설계서 5.5)
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto build [--force] [--doc 경조사] [--llm small]
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto status | show 대표이사 | export --out eval/kg/kg.jsonl
@@ -1110,6 +1115,16 @@ async def run_eval_command(config:dict, args)->int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     #-------------------------------------------------------------------
     elif args.action == "search":
+        #==============================================================
+        # [bong][2026-12-17] AR-013 kopub 평가는 전용 DB 에서만 (운영 DB 보호, FR-003) — 종료 코드 2
+        #==============================================================
+        if args.set == "kopub":
+            from .kopub import kopub_db_allowed, kopub_settings
+            if not kopub_db_allowed(db_name=config["mongo"]["db"], config=config):
+                print(f'[error][eval search] kopub 평가는 --db {kopub_settings(config=config)["db"]} '
+                      f'(또는 그 이름_꼬리) 에서만 돌립니다 — 지금 DB:{config["mongo"]["db"]}')
+                return 2
+        #==============================================================
         # [bong][2026-12-16] AR-009 --variants (분석기 변형 '<방식>@<분석기>' 포함) · --dump-candidates
         variant_names = [variant.strip() for variant in args.variants.split(",") if variant.strip()]   # 'a,b' → ['a','b']
         await run_search_compare(config=config, set_name=args.set, name=args.name, variants=variant_names,
@@ -1146,6 +1161,33 @@ async def run_eval_command(config:dict, args)->int:
         from .compare import run_agree
         judge_names = [judge.strip() for judge in args.judges.split(",") if judge.strip()]   # 'claude,qwen4' → 두 판정자
         outcome = run_agree(config=config, name=args.name, judges=judge_names)
+        return outcome["exit_code"]
+    #==============================================================
+    #==============================================================
+    # [bong][2026-12-17] AR-013 KoPub-VDR 원본 변환 · 놓친 문항 진단 (kopub.py)
+    #==============================================================
+    elif args.action == "kopub-import":
+        from .kopub import import_kopub, kopub_settings, project_dir_path
+        if not args.src:
+            print('[error][eval kopub-import] --src 로 원본 폴더를 주세요 (예: dataset/KoPub_VDR/_raw)')
+            return 2
+        kopub_config = kopub_settings(config=config)
+        import_kopub(src=project_dir_path(config, args.src),
+                     out_docs=project_dir_path(config, kopub_config["docs_dir"]),
+                     out_evalset=project_dir_path(config, kopub_config["evalset"]),
+                     limit_docs=args.limit_docs, font_path=args.font, force=args.rewrite_pdf,
+                     prefer=args.prefer_text)
+    #-------------------------------------------------------------------
+    elif args.action == "kopub-diag":
+        from .kopub import kopub_db_allowed, kopub_settings, run_kopub_diag
+        if not kopub_db_allowed(db_name=config["mongo"]["db"], config=config):
+            print(f'[error][eval kopub-diag] --db {kopub_settings(config=config)["db"]} (또는 그 이름_꼬리) 에서만 — '
+                  f'지금 DB:{config["mongo"]["db"]}')
+            return 2
+        outcome = run_kopub_diag(config=config, name=args.name, variant=args.variant,
+                                 candidates_name=args.candidates, base_variant=args.base_variant,
+                                 vs_names=[vs.strip() for vs in args.vs_name.split(",") if vs.strip()],   # 'a,b' → ['a','b']
+                                 diag_metric=args.diag_metric)
         return outcome["exit_code"]
     #==============================================================
     #-------------------------------------------------------------------
@@ -1303,7 +1345,9 @@ def build_arg_parser()->argparse.ArgumentParser:
     eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score", "nav", "ragas",
                                                 "jev-calib", "jev-drift",
                                                 "rerank-sim",
-                                                "compare", "agree"])   # [bong][2026-12-17] compare · agree = AR-014   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005 · jev-calib · jev-drift = AR-008 · rerank-sim = AR-009
+                                                "compare", "agree",
+                                                "kopub-import", "kopub-diag"])   # [bong][2026-12-17] kopub-* = AR-013
+                                                # [bong][2026-12-17] compare · agree = AR-014   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005 · jev-calib · jev-drift = AR-008 · rerank-sim = AR-009
     eval_parser.add_argument("--set", default="v2", choices=SET_NAMES,
                              help="평가셋 ([bong][2026-12-01] onto = 온톨로지 평가셋, doc2 를 색인한 --db 에서)")
     eval_parser.add_argument("--name", required=True, help="결과 이름 (eval/runs/<이름>.jsonl)")
@@ -1355,6 +1399,22 @@ def build_arg_parser()->argparse.ArgumentParser:
     eval_parser.add_argument("--judge", default="", help="score: 판정자 꼬리표 — verdicts_<이름>__<판정자>_NN.jsonl → <이름>.ac.<판정자>.json")
     eval_parser.add_argument("--judge-input", default="", choices=["", "answer", "answer_evidence"],
                              help="packets: 판정 입력 방식 (비우면 [eval].judge_input, 기본 answer=답만)")
+    #==============================================================
+    #==============================================================
+    # [bong][2026-12-17] AR-013 eval kopub-import · kopub-diag 옵션
+    #==============================================================
+    eval_parser.add_argument("--src", default="", help="kopub-import: KoPub-VDR 원본 폴더 (parquet 3개, 예: dataset/KoPub_VDR/_raw)")
+    eval_parser.add_argument("--limit-docs", type=int, default=0, help="kopub-import: 이름순 앞 N 문서만 (0=전부, 스모크용)")
+    eval_parser.add_argument("--font", default="", help="kopub-import: PDF 글자 층 한글 TTF (없으면 AppleGothic 등 자동)")
+    eval_parser.add_argument("--rewrite-pdf", action="store_true", help="kopub-import: 이미 있는 PDF 도 다시 씀")
+    eval_parser.add_argument("--prefer-text", default="text", choices=["text", "ocr"],
+                             help="kopub-import: 쪽 글 우선 (text=pypdf 추출 글, ocr=OCR 마크다운 — 이때는 [eval.kopub].docs_dir 를 따로)")
+    eval_parser.add_argument("--variant", default="", help="kopub-diag: 진단할 방식 (없으면 기록의 마지막 방식)")
+    eval_parser.add_argument("--candidates", default="", help="kopub-diag: 후보 파일 실행 이름 (<이름>.candidates.jsonl, 없으면 --name)")
+    eval_parser.add_argument("--base-variant", default="", help="kopub-diag: 방식 비교 기준 (없으면 text)")
+    eval_parser.add_argument("--diag-metric", default="", choices=["", "page_recall", "page_unit_recall"],
+                             help="kopub-diag: 놓침 판정 지표 (없으면 [eval.kopub].diag_metric, 기본 page_recall=청크 기준)")
+    eval_parser.add_argument("--vs-name", default="", help="kopub-diag: 함께 비교할 다른 실행 이름 (쉼표 목록, 방식은 '<실행>:<방식>')")
     #==============================================================
 
     # [bong][2026-12-16] AR-009 index-text-variant — 시험 DB 에 BM25 분석기 변형 인덱스 · 필드 (운영 DB 는 거부)

@@ -184,6 +184,16 @@ mlx_vlm.server --model mlx-community/Qwen3.8-27B-4bit --host 127.0.0.1 --port 80
 .venv/bin/python -m arag_app eval agree --name base --judges claude,qwen4              # 판정자 2종 일치도 (Cohen κ)
 ```
 
+<!-- [bong][2026-12-17] AR-013 KoPub-VDR 페이지 검색 평가 -->
+**공개 공공문서 페이지 검색 평가 (AR-013, KoPub-VDR)** — 삼성SDS 공개셋(공공문서 361건 · 40,781쪽 · 600문항, CC BY-SA 4.0)으로 지금 검색의 **쪽 단위** Recall@1·3·5 를 잽니다. 공개본에는 원본 PDF 가 없어(쪽 이미지 + 추출 글) `kopub-import` 가 쪽마다 추출 글을 글자 층 PDF 한 쪽으로 다시 써서 기존 색인이 쪽 번호를 얻게 합니다. 전용 DB(`agentic_rag_kopub`, 또는 `agentic_rag_kopub_<꼬리>`)에서만 돌고 운영 DB 로는 거부합니다(종료 코드 2). 1단계 결과: 운영 방식 쪽 단위 Recall@3 0.697(논문 BGE-M3 0.68), 시각형 0.584 — OCR 글 우선 색인이면 0.772 · 시각형 0.758. 결과·판단은 [report/KoPubVDR_페이지검색_평가보고서_20261217.md](report/KoPubVDR_페이지검색_평가보고서_20261217.md), 쓰는 법은 [report/KoPubVDR_페이지검색_사용설명서_20261217.md](report/KoPubVDR_페이지검색_사용설명서_20261217.md).
+
+```bash
+.venv/bin/python -m arag_app eval kopub-import --name kopub --src dataset/KoPub_VDR/_raw                 # 원본 → PDF · 평가셋
+.venv/bin/python -m arag_app --db agentic_rag_kopub index --root dataset/KoPub_VDR/docs --no-prune --no-obs
+.venv/bin/python -m arag_app --db agentic_rag_kopub eval search --set kopub --name kopub_base --variants text,vector,hybrid_1_1+rerank
+.venv/bin/python -m arag_app --db agentic_rag_kopub eval kopub-diag --name kopub_base --candidates kopub_dump   # 놓친 문항 원인 · 방식 비교
+```
+
 ### 4.4 OKF 번들 (선택)
 
 ```bash

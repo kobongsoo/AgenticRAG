@@ -17,6 +17,10 @@
 #     · 분석기 변형 이름 '<방식>@<분석기>' (예: hybrid_1_1+rerank@nori+bigram_0.3, text@kiwi) — eval search --variants
 #     · --dump-candidates : 갈래 정보 · 후보 · 리랭커 점수를 eval/runs/<이름>.candidates.jsonl 로 (eval rerank-sim 입력)
 #     · spacing 평가셋 (띄어쓰기 · 고유명사 · 조사 · 오타 20문항, Claude 작성) — 운영 DB 문서로 답함
+# - [bong][2026-12-17] AR-013 KoPub-VDR 페이지 검색 평가 (kopub.py)
+#     · --set kopub : 공개 공공문서 600문항, 정답 쪽(gold_pages)이 있어 page_recall@1 · @3 · @5 를 더 냄
+#     · 전용 DB([eval].kopub_db 또는 그 이름 + '_꼬리', 예: _smoke · _ocr)에서만 — 운영 DB 로는 거부
+#     · 문항별 페이지 기록 eval/runs/<이름>.kopub_pages.jsonl (eval kopub-diag 입력)
 #----------------------------------------------------------------------
 
 #--------------------------------------------------------------------------------
@@ -43,6 +47,8 @@ from .stream_view import StreamCheck        # [bong][2026-12-16] AR-010 --stream
 from .pipeline import okf_search_config     # [bong][2026-12-11] 세 갈래 검색이면 OKF DB 문서 경로도 읽기
 # [bong][2026-12-17] AR-014 판정 방식 기록 · 판정자 꼬리표 verdicts 파일 고르기 (compare.py 는 numpy 를 함수 안에서만 가져옴)
 from .compare import DEFAULT_JUDGE_INPUT, JUDGE_INPUTS, verdict_file_names
+# [bong][2026-12-17] AR-013 KoPub-VDR 페이지 적중 · 설정 · DB 보호 · 요약
+from .kopub import KOPUB_SET, kopub_settings, kopub_db_allowed, load_indexed_paths, page_hits, summarize_page_scores
 
 __all__ = ["run_eval", "run_eval_nav", "report", "run_search_compare", "make_packets", "score_ac", "SEARCH_VARIANTS",
            "variant_overrides", "ANALYZER_NAMES"]   # [bong][2026-12-16] AR-009
@@ -54,6 +60,7 @@ TYPES = ["single", "multi", "reasoning"]   # v2 유형 — [bong][2026-12-01] �
 SET_NAMES = ["v2", "mismatch", "onto", "gov", "multi", "spacing"]     # [bong][2026-12-01] 평가셋 이름 (cli --set 선택지) · [bong][2026-12-02] gov = 정부문서 새 문항(E1)
                                                            # [bong][2026-12-16] multi = 다항목 질문 20문항 (AR-001 클레임 판정 측정용)
                                                            # [bong][2026-12-16] spacing = 띄어쓰기 · 고유명사 · 조사 · 오타 20문항 (AR-009 분석기 비교)
+SET_NAMES.append(KOPUB_SET)    # [bong][2026-12-17] AR-013 kopub = KoPub-VDR 공공문서 600문항 (페이지 Recall, 전용 DB 에서만)
 DEFAULT_EVALSET_MULTI = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 설정에 [eval].evalset_multi 가 없을 때 (실험 설정 파일들)
 DEFAULT_EVALSET_SPACING = "dataset/eval/evalset_spacing_v1.jsonl"   # [bong][2026-12-16] AR-009 설정에 [eval].evalset_spacing 이 없을 때
 W_FACT = 0.75           # Answer Correctness 사실 F1 비중 (RAGAS, DecideRAG 와 같음)
@@ -145,6 +152,15 @@ def load_items(config:dict, set_name:str)->list:
         if not os.path.isabs(spacing_path):
             spacing_path = os.path.join(config["_root"], spacing_path)   # 프로젝트 폴더 기준
         return read_jsonl(spacing_path)
+    #==============================================================
+    # [bong][2026-12-17] AR-013 KoPub-VDR 평가셋 (eval kopub-import 가 만듦) — 전용 DB(agentic_rag_kopub)에서만
+    #==============================================================
+    if set_name == KOPUB_SET:
+        kopub_path = kopub_settings(config=config)["evalset"]
+        if not os.path.isabs(kopub_path):
+            kopub_path = os.path.join(config["_root"], kopub_path)       # 프로젝트 폴더 기준
+        return read_jsonl(kopub_path)
+    #==============================================================
 
     v2_items = read_jsonl(config["eval"]["evalset_v2"])
     if set_name == "v2":
@@ -395,6 +411,15 @@ def score_hits(item:dict, hits:list, path_by_doc_id:dict, config:dict)->dict:
     scores["rr"] = 1.0 / first_rank if first_rank is not None else 0.0
     hit_texts = [hit["text"] for hit in hits]                   # 검색된 청크 글
     scores["evidence_hits"] = evidence_ratio(item, hit_texts)
+    #==============================================================
+    # [bong][2026-12-17] AR-013 정답 쪽(gold_pages)이 있는 문항만 페이지 적중을 더함
+    #   => v2 등 다른 평가셋은 page_hits 가 {} 를 돌려 결과 키가 예전과 똑같다 (FR-008 · SC-003)
+    #==============================================================
+    if item.get("gold_pages"):
+        page_config = kopub_settings(config=config)
+        scores.update(page_hits(item=item, hits=hits, ks=page_config["page_ks"], path_by_doc_id=path_by_doc_id,
+                                doc_prefix=doc_prefix, match=page_config["page_match"]))
+    #==============================================================
     return scores
 
 
@@ -929,6 +954,13 @@ async def run_search_compare(config:dict, set_name:str, name:str, variants:list|
     assert not dump_candidates or len(variants) == 1, f'dump_candidates 는 방식 1개만:{variants}'
     for variant_name in variants:
         variant_overrides(variant_name)               # [bong][2026-12-16] 이름이 틀리면 돌리기 전에 멈춤
+    #==============================================================
+    # [bong][2026-12-17] AR-013 kopub 은 전용 DB 에서만 (운영 DB 보호, FR-003) — cli 가 먼저 막지만 직접 부를 때도
+    #==============================================================
+    is_kopub = set_name == KOPUB_SET
+    if is_kopub and not kopub_db_allowed(db_name=config["mongo"]["db"], config=config):
+        raise ValueError(f'kopub 평가는 {kopub_settings(config=config)["db"]}(또는 그 이름_꼬리) DB 에서만:{config["mongo"]["db"]}')
+    #==============================================================
     items = load_items(config=config, set_name=set_name)
     answerable_items = [item for item in items if item.get("answerable", True)]   # 답 있는 문항만
     path_by_doc_id = load_doc_paths(config)
@@ -940,6 +972,18 @@ async def run_search_compare(config:dict, set_name:str, name:str, variants:list|
         os.makedirs(config["eval"]["runs_dir"], exist_ok=True)
         dump_path = os.path.join(config["eval"]["runs_dir"], f'{name}.candidates.jsonl')
         dump_file = open(dump_path, "w", encoding="utf-8")
+
+    #==============================================================
+    # [bong][2026-12-17] AR-013 kopub — 색인 성공 문서(색인 실패 문항 분리용) · 문항별 페이지 기록 파일(처음부터 새로)
+    #==============================================================
+    ok_paths:set = set()
+    pages_file = None
+    if is_kopub:
+        ok_paths, _ = load_indexed_paths(config=config)
+        os.makedirs(config["eval"]["runs_dir"], exist_ok=True)
+        pages_path = os.path.join(config["eval"]["runs_dir"], f'{name}.kopub_pages.jsonl')
+        pages_file = open(pages_path, "w", encoding="utf-8")
+    #==============================================================
 
     summary:dict = {}
     for variant_name in variants:
@@ -958,7 +1002,28 @@ async def run_search_compare(config:dict, set_name:str, name:str, variants:list|
                 elapsed_list.append((time.perf_counter() - start_time) * 1000)
                 rerank_ms_list.append(output.timings_ms.get("rerank"))
                 hits = [{"doc_id": hit.doc_id, "text": hit.text} for hit in output.hits]   # 점수 계산용 모양
+                #==============================================================
+                # [bong][2026-12-17] AR-013 정답 쪽이 있는 문항이면 청크 쪽 범위도 넘김 (다른 평가셋은 hits 모양 그대로)
+                #==============================================================
+                if item.get("gold_pages"):
+                    for hit_row, hit in zip(hits, output.hits):
+                        hit_row["page_from"] = hit.page_from
+                        hit_row["page_to"] = hit.page_to
+                #==============================================================
                 scores_list.append(score_hits(item=item, hits=hits, path_by_doc_id=path_by_doc_id, config=config))
+                #==============================================================
+                # [bong][2026-12-17] AR-013 문항별 페이지 기록 한 줄 (진단 · 방식 비교 입력)
+                #==============================================================
+                if pages_file is not None:
+                    page_record = {"id": item["id"], "variant": variant_name, "type": item.get("type", ""),
+                                   "gold_pages": item.get("gold_pages", [])}
+                    for score_key, score_value in scores_list[-1].items():
+                        if score_key.startswith("page") or score_key in ["first_page_rank", "doc_hit", "rr"]:
+                            page_record[score_key] = score_value
+                    page_record["top"] = [[hit_row["doc_id"], hit_row.get("page_from"), hit_row.get("page_to")]
+                                          for hit_row in hits]      # 순위 순 (문서, 시작 쪽, 끝 쪽)
+                    pages_file.write(json.dumps(page_record, ensure_ascii=False) + "\n")
+                #==============================================================
                 if dump_file is not None:
                     dump_row = candidate_dump_row(set_name=set_name, item=item, query_text=query_text,
                                                   output=output, path_by_doc_id=path_by_doc_id)
@@ -982,15 +1047,35 @@ async def run_search_compare(config:dict, set_name:str, name:str, variants:list|
                 if item.get("type", "") == type_name:
                     typed_scores.append(scores.get("doc_recall"))
             summary[variant_name][f'doc_recall@10.{type_name}'] = mean(typed_scores)
+        #==============================================================
+        # [bong][2026-12-17] AR-013 페이지 Recall 요약 (정답 쪽 있는 문항이 있을 때만 키가 생김)
+        #==============================================================
+        page_summary = summarize_page_scores(items=answerable_items, scores_list=scores_list,
+                                             ks=kopub_settings(config=config)["page_ks"], ok_paths=ok_paths,
+                                             doc_prefix=config["eval"]["doc_prefix"])
+        summary[variant_name].update(page_summary)
+        if page_summary:
+            page_text = "  ".join(f'p@{k} {page_summary[f"page_recall@{k}"]:.3f}'
+                                  for k in kopub_settings(config=config)["page_ks"])
+            page_text += "  | 쪽단위 " + "  ".join(f'@{k} {page_summary[f"page_unit_recall@{k}"]:.3f}'
+                                                 for k in kopub_settings(config=config)["page_ks"])
+            print(f'\t{"":<18} 페이지 {page_text}  쪽없는청크 {page_summary["pageless_hits"]:.3f}  '
+                  f'색인실패문항 {page_summary["index_failed_items"]}', flush=True)
+        #==============================================================
         line = summary[variant_name]
+        # [bong][2026-12-17] AR-013 kopub 처럼 근거 인용문이 없는 평가셋은 evidence@10 이 None → '-' 로 찍음 (전에는 형식 오류)
+        evidence_text = "-" if line["evidence@10"] is None else f'{line["evidence@10"]:.3f}'
         print(f'\t{variant_name:<18} doc@10 {line["doc_hit@10"]:.3f}  문서재현@10 {line["doc_recall@10"]:.3f}  '
               f'MRR {line["mrr"]:.3f}  '
-              f'근거@10 {line["evidence@10"]:.3f}  방해@10 {line["distractors@10"]:.2f}  {line["ms_mean"]:.0f}ms',
+              f'근거@10 {evidence_text}  방해@10 {line["distractors@10"]:.2f}  {line["ms_mean"]:.0f}ms',
               flush=True)
 
     if dump_file is not None:
         dump_file.close()
         print(f'*후보 저장:{dump_path}')                              # [bong][2026-12-16] AR-009
+    if pages_file is not None:
+        pages_file.close()
+        print(f'*페이지 기록 저장:{pages_path}')                      # [bong][2026-12-17] AR-013
 
     # 저장
     os.makedirs(config["eval"]["runs_dir"], exist_ok=True)
