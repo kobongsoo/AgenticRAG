@@ -41,6 +41,8 @@ from arag_core.textutil import normalize_for_match
 from .pipeline import Pipeline, make_query_text
 from .stream_view import StreamCheck        # [bong][2026-12-16] AR-010 --stream-check (화면 답 = 저장 답 확인)
 from .pipeline import okf_search_config     # [bong][2026-12-11] 세 갈래 검색이면 OKF DB 문서 경로도 읽기
+# [bong][2026-12-17] AR-014 판정 방식 기록 · 판정자 꼬리표 verdicts 파일 고르기 (compare.py 는 numpy 를 함수 안에서만 가져옴)
+from .compare import DEFAULT_JUDGE_INPUT, JUDGE_INPUTS, verdict_file_names
 
 __all__ = ["run_eval", "run_eval_nav", "report", "run_search_compare", "make_packets", "score_ac", "SEARCH_VARIANTS",
            "variant_overrides", "ANALYZER_NAMES"]   # [bong][2026-12-16] AR-009
@@ -1008,12 +1010,21 @@ def candidate_dump_row(set_name:str, item:dict, query_text:str, output, path_by_
 # -in : name = 실행 이름, row = 결과 줄, item = 평가 문항
 # -out: packet:dict
 #----------------------------------------------------------------------
-def make_packet(name:str, row:dict, item:dict)->dict:
+def make_packet(name:str, row:dict, item:dict, judge_input:str=DEFAULT_JUDGE_INPUT)->dict:
     packet = {"pid": f'{name}-{row["id"]}', "question": judge_question(item),
               "answer": row["answer"], "reference": item["reference"]}
     if judge_set_of(row.get("set", "v2")) == "onto":
         packet["type"] = item.get("type", "")
         packet["note"] = item.get("note", "")
+    #==============================================================
+    # [bong][2026-12-17] AR-014 판정 입력 방식 (FR-009) — answer = 답만, answer_evidence = 답 + 최종 근거 글
+    #   => 기본(답만) 묶음은 지금까지와 똑같은 칸 그대로 (판정자가 보는 글이 바뀌면 그것만으로 점수가 흔들림 — MARO)
+    #   => 답+근거일 때만 판정자가 알 수 있게 줄에 방식 · 근거를 더함. 방식 기록은 make_packets 의 .meta.json 에
+    #==============================================================
+    if judge_input == "answer_evidence":
+        packet["judge_input"] = judge_input
+        packet["evidence"] = row.get("evidence_texts") or []     # eval run 이 저장한 최종 근거 글 (AR-005)
+    #==============================================================
     return packet
 
 
@@ -1023,16 +1034,24 @@ def make_packet(name:str, row:dict, item:dict)->dict:
 # -out: paths:list = eval/ac/packets_<name>_<NN>.jsonl
 # [bong][2026-12-01] 평가셋을 결과 줄의 set 으로 고름 (v2 고정 → onto 도), 판정 대상은 should_judge
 #----------------------------------------------------------------------
-def make_packets(config:dict, name:str, batches:int=3)->list:
+def make_packets(config:dict, name:str, batches:int=3, judge_input:str="")->list:
     all_rows = read_jsonl(os.path.join(config["eval"]["runs_dir"], f'{name}.jsonl'))
     items_by_id = items_for_rows(config=config, rows=all_rows)                  # id → 평가 문항
+
+    #==============================================================
+    # [bong][2026-12-17] AR-014 판정 입력 방식 — 명령줄 > [eval].judge_input > 기본 "answer"(답만)
+    #==============================================================
+    if not judge_input:
+        judge_input = config.get("eval", {}).get("judge_input", DEFAULT_JUDGE_INPUT)
+    assert judge_input in JUDGE_INPUTS, f'judge_input is wrong:{judge_input}'
+    #==============================================================
 
     packets:list = []
     for row in all_rows:
         item = items_by_id[row["id"]]
         if not should_judge(row=row, item=item):
             continue
-        packets.append(make_packet(name=name, row=row, item=item))
+        packets.append(make_packet(name=name, row=row, item=item, judge_input=judge_input))   # [bong][2026-12-17] AR-014 judge_input
     random.Random(7).shuffle(packets)       # 순서 섞기 (씨앗 고정 — 다시 만들어도 같게)
 
     ac_dir = os.path.join(os.path.dirname(config["eval"]["runs_dir"]), "ac")
@@ -1048,7 +1067,14 @@ def make_packets(config:dict, name:str, batches:int=3)->list:
             for packet in part:
                 f.write(json.dumps(packet, ensure_ascii=False) + "\n")
         paths.append(path)
-    print(f'*판정 묶음 {len(packets)}개 → {paths}')
+    #==============================================================
+    # [bong][2026-12-17] AR-014 판정 방식 기록 파일 — score_ac 가 읽어 .ac.json summary 에 옮김 (FR-009)
+    #==============================================================
+    meta_path = os.path.join(ac_dir, f'packets_{name}.meta.json')
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump({"judge_input": judge_input, "count": len(packets), "batches": len(paths)}, f, ensure_ascii=False, indent=2)
+    #==============================================================
+    print(f'*판정 묶음 {len(packets)}개 (판정 방식:{judge_input}) → {paths}')     # [bong][2026-12-17] AR-014 방식 표시
     return paths
 
 
@@ -1068,9 +1094,11 @@ def fact_f1(verdict:dict)->float:
 #----------------------------------------------------------------------
 # AC 점수 => verdicts 파일을 읽고, 답 · 정답 코사인(BGE-m3-ko)을 재서 합친다
 # -in : config, name
-# -out: result:dict = {"summary": {...}, "items": {id: {...}}}
+# -option : judge = 판정자 꼬리표 (default='' = 기본 판정자). 주면 verdicts_<name>__<judge>_*.jsonl 을 읽어
+#           <name>.ac.<judge>.json 에 저장 ([bong][2026-12-17] AR-014 판정자 2종 일치도 · 비교용)
+# -out: result:dict = {"summary": {..., "judge_input", "judge"}, "items": {id: {...}}}
 #----------------------------------------------------------------------
-async def score_ac(config:dict, name:str)->dict:
+async def score_ac(config:dict, name:str, judge:str="")->dict:
     ac_dir = os.path.join(os.path.dirname(config["eval"]["runs_dir"]), "ac")
     # [bong][2026-12-01] 평가셋은 결과 줄의 set 으로 (v2 고정이던 것), 판정 대상은 make_packets 와 같은 should_judge
     all_rows = read_jsonl(os.path.join(config["eval"]["runs_dir"], f'{name}.jsonl'))
@@ -1081,12 +1109,18 @@ async def score_ac(config:dict, name:str)->dict:
             rows_by_id[row["id"]] = row
 
     # 1) 판정 모으기
+    #==============================================================
+    # [bong][2026-12-17] AR-014 판정자 꼬리표 — 기본은 지금처럼 verdicts_<name>_* (단 '__<판정자>' 꼬리표 파일은 뺌),
+    #   judge 를 주면 verdicts_<name>__<judge>_* 만. pid 가 '<name>-' 로 시작하는 줄만 (이름이 겹치는 a5_calc_r2 판정 섞임 방지)
+    #==============================================================
     verdicts:dict = {}
-    for file_name in sorted(os.listdir(ac_dir)):
-        if file_name.startswith(f'verdicts_{name}_') and file_name.endswith(".jsonl"):
-            for verdict in read_jsonl(os.path.join(ac_dir, file_name)):
-                item_id = verdict["pid"][len(name) + 1:]          # '<name>-A001' → 'A001'
-                verdicts[item_id] = verdict
+    for file_name in verdict_file_names(file_names=os.listdir(ac_dir), name=name, judge=judge):
+        for verdict in read_jsonl(os.path.join(ac_dir, file_name)):
+            if not verdict["pid"].startswith(f'{name}-'):
+                continue
+            item_id = verdict["pid"][len(name) + 1:]          # '<name>-A001' → 'A001'
+            verdicts[item_id] = verdict
+    #==============================================================
     missing = [item_id for item_id in rows_by_id if item_id not in verdicts]
     assert len(missing) == 0, f'판정 없는 문항 {len(missing)}개: {missing[:5]}'
 
@@ -1119,12 +1153,50 @@ async def score_ac(config:dict, name:str)->dict:
         typed = [value for value in per_item.values() if value["type"] == type_name]
         summary[f'ac.{type_name}'] = mean([value["ac"] for value in typed])
 
+    #==============================================================
+    # [bong][2026-12-17] AR-014 판정 방식 · 판정자 기록 (FR-009) — eval compare 가 방식이 다른 두 결과를 거부할 때 씀
+    #==============================================================
+    summary["judge_input"] = packet_judge_input(ac_dir=ac_dir, name=name)
+    summary["judge"] = judge or config.get("eval", {}).get("compare", {}).get("default_judge", "claude")
+    #==============================================================
+
     result = {"summary": summary, "items": per_item}
     out_path = os.path.join(config["eval"]["runs_dir"], f'{name}.ac.json')
+    if judge:                                   # [bong][2026-12-17] AR-014 판정자 꼬리표 결과는 따로 (기본 결과를 덮지 않음)
+        out_path = os.path.join(config["eval"]["runs_dir"], f'{name}.ac.{judge}.json')
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
     print(f'*AC 저장:{out_path}')
     return result
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-17] AR-014 판정 묶음의 판정 방식 읽기 => packets_<name>.meta.json, 없으면 packets_<name>_NN.jsonl 줄의 judge_input
+#   기록 없는 옛 묶음은 "answer"(답만 — 지금까지 판정은 모두 답만 봤음), 한 실행 묶음에 방식이 섞이면 멈춤
+# -in : ac_dir = 'eval/ac', name = 'v2_base'
+# -out: judge_input:str = 'answer' | 'answer_evidence'
+#----------------------------------------------------------------------
+def packet_judge_input(ac_dir:str, name:str)->str:
+    # 1) 기록 파일 (make_packets 가 씀)
+    meta_path = os.path.join(ac_dir, f'packets_{name}.meta.json')
+    if os.path.isfile(meta_path):
+        with open(meta_path, encoding="utf-8") as f:
+            return json.load(f).get("judge_input", DEFAULT_JUDGE_INPUT)
+
+    # 2) 기록 파일이 없으면 묶음 줄을 봄 (답+근거 줄에만 judge_input 이 있음)
+    packet_pattern = re.compile(rf'^packets_{re.escape(name)}_\d+\.jsonl$')     # 이름이 겹치는 다른 실행 묶음은 빼려고 번호까지
+    judge_inputs:list = []
+    for file_name in sorted(os.listdir(ac_dir)):
+        if not packet_pattern.match(file_name):
+            continue
+        for packet in read_jsonl(os.path.join(ac_dir, file_name)):
+            value = packet.get("judge_input", DEFAULT_JUDGE_INPUT)
+            if value not in judge_inputs:
+                judge_inputs.append(value)
+    if len(judge_inputs) == 0:
+        return DEFAULT_JUDGE_INPUT
+    assert len(judge_inputs) == 1, f'판정 묶음에 방식이 섞임:{judge_inputs}'
+    return judge_inputs[0]
 
 
 #----------------------------------------------------------------------

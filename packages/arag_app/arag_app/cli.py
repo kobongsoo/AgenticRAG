@@ -22,6 +22,9 @@
 #          .venv/bin/python -m arag_app eval search --set mismatch --name s_mm # 검색 방식 비교
 #          .venv/bin/python -m arag_app eval packets --name base              # AC 판정 묶음
 #          .venv/bin/python -m arag_app eval score --name base                # AC 점수
+#          [bong][2026-12-17] AR-014 두 결과 비교 (쌍대 부트스트랩 95% 구간 · 부호 검정 · 판정 문구) · 판정자 일치도
+#          .venv/bin/python -m arag_app eval compare --name base_a,base_b --vs new1 [--metric ac] [--rounds 1000] [--seed 0] [--force]
+#          .venv/bin/python -m arag_app eval agree --name base --judges claude,qwen4
 #          .venv/bin/python -m arag_app eval ragas --name base [--judge-config 설정] [--tag r2]   # [bong][2026-12-16] AR-005 RAGAS (평가 뒤 따로)
 #          .venv/bin/python -m arag_app mcp [--groups 인사팀] [--strict-acl] [--no-obs]   # [bong][2026-12-16] AR-007 MCP 서버 (stdio)
 #          [bong][2026-12-16] AR-009 리랭커 생략 · BM25 분석기 비교
@@ -1092,11 +1095,33 @@ async def run_eval_command(config:dict, args)->int:
         run_rerank_sim(config=config, names=names, out_name=args.out)
     #-------------------------------------------------------------------
     elif args.action == "packets":
-        make_packets(config=config, name=args.name, batches=args.batches)
+        make_packets(config=config, name=args.name, batches=args.batches,
+                     judge_input=args.judge_input)          # [bong][2026-12-17] AR-014 판정 방식 기록
     #-------------------------------------------------------------------
     elif args.action == "score":
-        result = await score_ac(config=config, name=args.name)
+        result = await score_ac(config=config, name=args.name, judge=args.judge)   # [bong][2026-12-17] AR-014 판정자 꼬리표
         print(json.dumps(result["summary"], ensure_ascii=False, indent=2))
+    #==============================================================
+    # [bong][2026-12-17] AR-014 eval compare — 두 결과 비교 (종료 코드 0 정상 · 2 입력 오류)
+    #   --name 기준(쉼표로 여러 회 → 문항별 평균), --vs 비교. 'RUN@판정자' 는 <RUN>.ac.<판정자>.json
+    #==============================================================
+    elif args.action == "compare":
+        from .compare import run_compare          # numpy 가 필요한 명령이라 이때만 가져옴
+        base_names = [name.strip() for name in args.name.split(",") if name.strip()]   # 'a,b' → ['a','b']
+        new_names = [name.strip() for name in args.vs.split(",") if name.strip()]
+        if len(new_names) == 0:
+            print('[error][eval compare] --vs 로 비교할 결과 이름을 주세요 (예: --vs new1,new2)')
+            return 2
+        outcome = run_compare(config=config, base_names=base_names, new_names=new_names, metric=args.metric,
+                              rounds=args.rounds, seed=args.seed, force=args.force, out_name=args.out)
+        return outcome["exit_code"]
+    #-------------------------------------------------------------------
+    elif args.action == "agree":                  # [bong][2026-12-17] AR-014 판정자 2종 일치도 (사실 단위 Cohen κ)
+        from .compare import run_agree
+        judge_names = [judge.strip() for judge in args.judges.split(",") if judge.strip()]   # 'claude,qwen4' → 두 판정자
+        outcome = run_agree(config=config, name=args.name, judges=judge_names)
+        return outcome["exit_code"]
+    #==============================================================
     #-------------------------------------------------------------------
     elif args.action == "nav":                    # [bong][2026-12-09] 검색 없이 OKF 번들 탐색으로 답하기
         await run_eval_nav(config=config, set_name=args.set, name=args.name, limit=args.limit)
@@ -1217,7 +1242,8 @@ def build_arg_parser()->argparse.ArgumentParser:
     eval_parser = commands.add_parser("eval", help="평가")
     eval_parser.add_argument("action", choices=["run", "report", "search", "packets", "score", "nav", "ragas",
                                                 "jev-calib", "jev-drift",
-                                                "rerank-sim"])   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005 · jev-calib · jev-drift = AR-008 · rerank-sim = AR-009
+                                                "rerank-sim",
+                                                "compare", "agree"])   # [bong][2026-12-17] compare · agree = AR-014   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005 · jev-calib · jev-drift = AR-008 · rerank-sim = AR-009
     eval_parser.add_argument("--set", default="v2", choices=SET_NAMES,
                              help="평가셋 ([bong][2026-12-01] onto = 온톨로지 평가셋, doc2 를 색인한 --db 에서)")
     eval_parser.add_argument("--name", required=True, help="결과 이름 (eval/runs/<이름>.jsonl)")
@@ -1246,6 +1272,19 @@ def build_arg_parser()->argparse.ArgumentParser:
                              help="search: 방식 이름 쉼표 목록 (예: hybrid_1_1,hybrid_1_1+rerank@nori+bigram_0.3, 없으면 전부)")
     eval_parser.add_argument("--dump-candidates", action="store_true",
                              help="search: 갈래 정보 · 후보 · 리랭커 점수를 eval/runs/<이름>.candidates.jsonl 로 (rerank-sim 입력)")
+    #==============================================================
+    # [bong][2026-12-17] AR-014 eval compare · agree · packets · score 옵션 (--out 은 compare 결과 폴더 이름으로도 씀)
+    #==============================================================
+    eval_parser.add_argument("--vs", default="", help="compare: 비교할 결과 이름 (쉼표로 여러 회, 예: new1,new2)")
+    eval_parser.add_argument("--metric", default="ac", choices=["ac", "f1", "cos"], help="compare: 비교 지표 (default=ac)")
+    eval_parser.add_argument("--rounds", type=int, default=0, help="compare: 부트스트랩 횟수 (0=설정값, 기본 1000)")
+    eval_parser.add_argument("--seed", type=int, default=None, help="compare: 다시 뽑기 시드 (없으면 설정값, 기본 0)")
+    eval_parser.add_argument("--force", action="store_true", help="compare: 평가셋 · 판정 방식 · 빠진 문항 문제를 경고로만 두고 비교")
+    eval_parser.add_argument("--judges", default="claude,qwen4", help="agree: 판정자 두 명 (기본 판정자 이름 = 꼬리표 없는 verdicts)")
+    eval_parser.add_argument("--judge", default="", help="score: 판정자 꼬리표 — verdicts_<이름>__<판정자>_NN.jsonl → <이름>.ac.<판정자>.json")
+    eval_parser.add_argument("--judge-input", default="", choices=["", "answer", "answer_evidence"],
+                             help="packets: 판정 입력 방식 (비우면 [eval].judge_input, 기본 answer=답만)")
+    #==============================================================
 
     # [bong][2026-12-16] AR-009 index-text-variant — 시험 DB 에 BM25 분석기 변형 인덱스 · 필드 (운영 DB 는 거부)
     variant_parser = commands.add_parser("index-text-variant", help="시험 DB 에 BM25 분석기 변형 인덱스 만들기 (AR-009)")

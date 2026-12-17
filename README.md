@@ -175,6 +175,15 @@ mlx_vlm.server --model mlx-community/Qwen3.8-27B-4bit --host 127.0.0.1 --port 80
 .venv/bin/python -m arag_app eval report --name r1                         # AC 옆에 "ragas" 로 보임
 ```
 
+<!-- [bong][2026-12-17] AR-014 eval compare · agree -->
+**두 결과 비교 (AR-014)** — 기능을 켠 실행과 끈 실행의 AC 차이가 우연 범위인지 한 번에 판단합니다. 같은 문항끼리 짝지어 문항 단위 부트스트랩(1,000회 · 시드 0) 95% 구간, 이긴/진/비긴 문항 수와 부호 검정 p, 최소 검출 차이(MDE)를 내고 **채택 가능**(구간 하한 > 0) / **차이 없음**(0 포함) / **악화**(상한 < 0) 로 판정합니다. 새 판정 · 모델 호출 없이 `.ac.json` 만 읽어 1초 안에 끝나고, 결과는 `eval/compare/<기준>__vs__<비교>/compare.{json,md}` 에 남습니다. 이름을 쉼표로 여러 개 주면 같은 설정의 여러 회를 문항별로 평균합니다. 평가셋이나 판정 방식(답만 / 답+근거)이 다르면 비교를 거부합니다(종료 코드 2). 자세한 쓰는 법은 [report/평가비교_사용설명서_20261217.md](report/평가비교_사용설명서_20261217.md).
+
+```bash
+.venv/bin/python -m arag_app eval compare --name base_a,base_b,base_c --vs new1,new2   # 기준 3회 vs 비교 2회
+.venv/bin/python -m arag_app eval compare --name base --vs new --metric f1             # 사실 F1 로 비교 (ac | f1 | cos)
+.venv/bin/python -m arag_app eval agree --name base --judges claude,qwen4              # 판정자 2종 일치도 (Cohen κ)
+```
+
 ### 4.4 OKF 번들 (선택)
 
 ```bash

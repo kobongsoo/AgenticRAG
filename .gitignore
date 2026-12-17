@@ -56,3 +56,6 @@ tools/qwen_bench/results/
 
 # [bong][2026-12-16] AR-008 Jev 보정 성적표 · 표본 (평가 질문 · 답이 들어 있음) — 운영 보정표는 config/jev_calibration/ 에 따로
 /eval/calib/
+
+# [bong][2026-12-17] AR-014 평가 비교 결과 · 판정자 일치도 (판정 사실 문장이 들어 있음)
+/eval/compare/
