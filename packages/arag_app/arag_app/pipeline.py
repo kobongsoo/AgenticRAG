@@ -1404,6 +1404,11 @@ class Pipeline:
                                          judged=analyze_output.judged, generate_output=None,
                                          timings={}, degraded=[], counts=dict(counts))
                 new_result["evidence"] = base["evidence"]
+                # [bong][2026-12-17] 답 끝 줄 생성 정보도 새 답 것으로 (모델 · TTFT · TPS)
+                new_result["generation"] = {"model": generate_output.model, "ttft_ms": generate_output.ttft_ms,
+                                            "ttft_mode": generate_output.ttft_mode, "tps": generate_output.tps,
+                                            "tokens_out": generate_output.tokens_out,
+                                            "streamed": generate_output.streamed}
                 new_result["counts"]["evidence_tokens"] = self._tokens_of(new_evidence)
                 retry_ms = (time.perf_counter() - stage_start) * 1000
                 new_result["timings_ms"]["refusal_retry"] = round(retry_ms, 1)
@@ -1592,8 +1597,20 @@ class Pipeline:
         refused = None
         citations:list = []
         error = None
+        generation = None      # [bong][2026-12-17] 본 답 생성 정보 (모델 · TTFT · TPS · 출력 토큰) — 답을 안 만들었으면 None
         counts["evidence"] = len(evidence_rows)
         if generate_output is not None:
+            #==============================================================
+            # [bong][2026-12-17] 답 끝 줄에 보일 생성 정보 => 본 답 첫 LLM 호출 값 (고쳐 쓰기 호출은 뺌, block.py 와 같음)
+            #   ttft_mode = 'stream' 이면 첫 조각 도착 시각으로 직접 잰 값, 'derived' 면 요청~응답 − 생성 시간
+            #==============================================================
+            generation = {"model": generate_output.model,
+                          "ttft_ms": generate_output.ttft_ms,          # 요청 → 첫 토큰(ms), 서버가 timings 를 안 주면 None
+                          "ttft_mode": generate_output.ttft_mode,
+                          "tps": generate_output.tps,                  # 생성 속도(토큰/초)
+                          "tokens_out": generate_output.tokens_out,    # 출력 토큰 (고쳐 쓰기 포함)
+                          "streamed": generate_output.streamed}
+            #==============================================================
             answer = generate_output.answer
             refused = generate_output.refused
             citations = generate_output.citations
@@ -1613,7 +1630,8 @@ class Pipeline:
 
         return {"query": query_text, "answer": answer, "refused": refused, "citations": citations,
                 "hits": hit_rows, "evidence": evidence_rows, "judged": judged, "timings_ms": timings,
-                "counts": counts, "degraded": unique_degraded, "error": error}
+                "counts": counts, "degraded": unique_degraded, "error": error,
+                "generation": generation}      # [bong][2026-12-17] 답 끝 줄 TTFT · TPS · 모델
 
     #------------------------------------------------------------------
     # 어댑터 연결 모두 닫기

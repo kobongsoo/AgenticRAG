@@ -750,14 +750,61 @@ def run_replay_spool(config:dict)->int:
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-17] 답 생성 정보 한 줄 => 답 끝 '*시간:' 아래에 모델 · TTFT · LLM응답 · TPS · 출력 토큰
+#   => [bong][2026-12-17] 이름 · 순서 바꿈 (사용자 요청)
+#      · TTFT     = 질문을 넣은 때 → 화면 첫 답 글자 (예전 '첫 글자', 검색 · 판단까지 포함한 체감 시간)
+#      · LLM응답  = 답 생성 요청 → 첫 토큰 (예전 'TTFT', LLM 서버만의 시간)
+#      · 순서     = 모델 → TTFT → LLM응답 → TPS → 출력
+# -in : generation = result["generation"]
+#        = {"model":"/Volumes/데이터/model/qwen4-35b-a3b-reap25-ssd","ttft_ms":412.3,"ttft_mode":"stream","tps":41.8,"tokens_out":118}
+# -option : first_char_ms = 질문 시작 → 화면 첫 답 글자(ms), 스트리밍일 때만 — 없으면 TTFT 칸을 안 찍음 (default=None)
+# -out: line:str = '*생성:qwen4-35b-a3b-reap25-ssd TTFT:9.8초 LLM응답:0.41초 TPS:41.8토큰/초 출력:118토큰'
+#        생성 정보가 없으면(답을 안 만듦 · 오류) ''
+#----------------------------------------------------------------------
+def generation_line(generation:dict|None, first_char_ms:float|None=None)->str:
+    if not generation:
+        return ''
+
+    # 1) 모델 이름 — 설정은 경로('/Volumes/.../qwen4-35b-a3b-reap25-ssd')나 repo id('mlx-community/…')라 끝 이름만
+    model_name = generation.get("model") or "-"
+    short_model_name = model_name.rstrip("/").split("/")[-1]
+
+    # 2) TTFT — 질문을 넣은 때 → 화면 첫 답 글자 (스트리밍일 때만 잴 수 있음)
+    ttft_part = ''
+    if first_char_ms is not None:
+        ttft_part = f' TTFT:{first_char_ms / 1000:.1f}초'
+
+    # 3) LLM응답 — 생성 요청 → 첫 토큰 (derived = 스트리밍 안 쓸 때 '요청~응답 − 생성 시간' 으로 어림한 값이라 '≈' 표시)
+    llm_ttft_ms = generation.get("ttft_ms")
+    llm_response_text = '-'
+    if llm_ttft_ms is not None:
+        llm_response_text = f'{llm_ttft_ms / 1000:.2f}초'
+        if generation.get("ttft_mode") == "derived":
+            llm_response_text = '≈' + llm_response_text
+
+    # 4) TPS — 생성 속도
+    tps = generation.get("tps")
+    tps_text = '-'
+    if tps is not None:
+        tps_text = f'{tps:.1f}토큰/초'
+
+    # 5) 한 줄로 — 모델 → TTFT → LLM응답 → TPS → 출력
+    line = (f'*생성:{short_model_name}{ttft_part} LLM응답:{llm_response_text} TPS:{tps_text}'
+            f' 출력:{generation.get("tokens_out", 0)}토큰')
+    return line
+
+
+#----------------------------------------------------------------------
 # [bong][2026-12-07] 답 결과 출력 => ask · chat 이 같이 쓰려고 run_ask 에서 떼어 냄 (출력 모양은 예전과 같음)
 # -in : question = '경조사 휴가는 며칠이야?'
 # -in : result = pipeline.ask(...) 의 결과 dict
 # -option : detail = True 면 시간 · 호출 · 경로 · 라운드까지 모두, False 면 답과 근거만 (default=True)
 # [bong][2026-12-16] AR-010 -option : streamed = True 면 머리(질문 · 답)를 안 찍음 — StreamView 가 이미 흘려 찍었으므로
 #           show_evidence = False 면 근거 목록을 안 찍음 — 흘리기 전에 같은 근거를 찍었을 때 (default=True)
+# [bong][2026-12-17] -option : first_char_ms = 스트리밍일 때 화면 첫 답 글자 시각(ms) — 생성 줄에 같이 (default=None)
 #----------------------------------------------------------------------
-def print_result(question:str, result:dict, detail:bool=True, streamed:bool=False, show_evidence:bool=True):
+def print_result(question:str, result:dict, detail:bool=True, streamed:bool=False, show_evidence:bool=True,
+                 first_char_ms:float|None=None):
     if not streamed:
         print('=' * 80)
         print(f'*질문:{question}')
@@ -790,11 +837,19 @@ def print_result(question:str, result:dict, detail:bool=True, streamed:bool=Fals
     if not detail:
         total_ms = result["timings_ms"].get("total", 0)     # 전체 걸린 시간(ms)
         print(f'*시간:{total_ms / 1000:.1f}초 경로:{result.get("route")}')
+        # [bong][2026-12-17] 모델 · TTFT · TPS 한 줄 (생성 정보가 없으면 안 찍음)
+        generation_text = generation_line(generation=result.get("generation"), first_char_ms=first_char_ms)
+        if generation_text:
+            print(generation_text)
         print('=' * 80)
         return
     #==============================================================
 
     print(f'*시간(ms):{result["timings_ms"]}')
+    # [bong][2026-12-17] 모델 · TTFT · TPS 한 줄 (자세히 보기에서도)
+    generation_text = generation_line(generation=result.get("generation"), first_char_ms=first_char_ms)
+    if generation_text:
+        print(generation_text)
     print(f'*호출:{result["counts"]}')
     if result["degraded"]:
         print(f'*빠진 기능:{result["degraded"]}')
@@ -867,7 +922,8 @@ async def run_ask(config:dict, args)->int:
 
     if view is not None:
         print_result(question=args.question, result=result, detail=True, streamed=True,
-                     show_evidence=view.evidence_changed(result["evidence"]))
+                     show_evidence=view.evidence_changed(result["evidence"]),
+                     first_char_ms=view.first_char_ms)          # [bong][2026-12-17] 첫 글자 시각
     else:
         print_result(question=args.question, result=result, detail=True)
     #==============================================================
@@ -1036,7 +1092,8 @@ async def run_chat(config:dict, args)->int:
             # 4) 보여 주고, 이번 질문 · 답을 앞 대화에 더함
             if view is not None:
                 print_result(question=question, result=result, detail=detail, streamed=True,
-                             show_evidence=view.evidence_changed(result["evidence"]))   # [bong][2026-12-16] AR-010
+                             show_evidence=view.evidence_changed(result["evidence"]),   # [bong][2026-12-16] AR-010
+                             first_char_ms=view.first_char_ms)                          # [bong][2026-12-17] 첫 글자 시각
             else:
                 print_result(question=question, result=result, detail=detail)
             # [bong][2026-12-07] topic_start = 이 질문이 앞 대화를 이어받지 않은 새 주제인지 (검색 질의에 그 앞 질문을 안 붙이려고)

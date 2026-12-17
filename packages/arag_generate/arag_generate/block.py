@@ -235,6 +235,9 @@ class GenerateOutput(Contract):
     streamed: bool = False                  # 본 답을 stream 으로 받았는지
     ttft_mode: str = "derived"              # 'stream' = 첫 조각 시각으로 직접 잰 TTFT, 'derived' = 요청~응답 − 생성 시간
     resets: list[str] = []                  # 이 Generate 안에서 낸 reset 사유 ['cjk'] · ['fallback']
+    # [bong][2026-12-17] 본 답을 만든 LLM 모델 이름 (설정 [llm].model 그대로, 예: '/Volumes/데이터/model/qwen4-35b-a3b-reap25-ssd')
+    #   => 답 끝 줄에 TTFT · TPS 와 같이 보여 주려고. 가짜 LLM 처럼 model_name 이 없으면 ''
+    model: str = ""
 
 
 #######################################################################################################
@@ -588,6 +591,7 @@ class Generate:
             output.tps = result.tps
             output.streamed = result.streamed                    # [bong][2026-12-16] AR-010
             output.ttft_mode = result.ttft_mode
+            output.model = getattr(self.llm, "model_name", "")   # [bong][2026-12-17] 답 끝 줄에 보일 모델 이름
         return result
 
     #------------------------------------------------------------------
