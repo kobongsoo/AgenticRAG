@@ -187,6 +187,27 @@ class GenerateConfig:
     complex_prompt:str = ""         # complex 경로에서 지시 뒤에 덧붙이는 말 (비우면 g2 것)
     # [bong][2026-12-14] 답 첫 줄 '근거: E2, E4' 를 떼어 낼지 — "근거 먼저 고르기" 로 학습한 소형 모델용 (기본 끔 = 예전 그대로)
     evidence_line:bool = False
+    # [bong][2026-12-17] 이전 대화의 거절 답('찾을 수 없습니다')은 프롬프트에 넣지 않음 (질문 줄만 남김)
+    #   => 학자금 2턴이 모두 거절이면 다음의 전혀 다른 질문도 모델이 따라 거절하던 문제 (근거에 '조부모 3일' 이 있어도)
+    #   => 질문은 남겨 두므로 "그럼 유치원은?" 같은 생략 질문의 맥락은 그대로
+    history_skip_refusal:bool = True
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-17] 이전 답이 거절인지 => 첫 줄에 '찾을 수 없' 이 있으면 거절로 본다
+#   => 거절 글(REFUSAL_TEXT) 그대로이거나 "제공된 문서에서 대학생 입학 시 지원금에 해당하는 내용은 찾을 수 없습니다." 처럼 바꿔 쓴 것
+# -in : answer = '제공된 문서에서 해당 내용을 찾을 수 없습니다.'
+# -out: is_refusal:bool
+#----------------------------------------------------------------------
+REFUSAL_MARK = "찾을 수 없"
+
+
+def is_refusal_answer(answer:str)->bool:
+    text = answer.strip()
+    if text == "":
+        return False
+    first_line = text.splitlines()[0]
+    return REFUSAL_MARK in first_line
 
 
 #######################################################################################################
@@ -303,7 +324,11 @@ class Generate:
             lines:list = ["[이전 대화]"]
             for turn in recent_turns:
                 lines.append(f'사용자: {turn.get("q", "")}')
-                lines.append(f'도우미: {turn.get("a", "")}')
+                previous_answer = turn.get("a", "")
+                # [bong][2026-12-17] 거절 답은 빼고 질문만 (history_skip_refusal)
+                if self.cfg.history_skip_refusal and is_refusal_answer(previous_answer):
+                    continue
+                lines.append(f'도우미: {previous_answer}')
             parts.append("\n".join(lines))
 
         # 근거

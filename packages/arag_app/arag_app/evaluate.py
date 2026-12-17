@@ -61,8 +61,11 @@ SET_NAMES = ["v2", "mismatch", "onto", "gov", "multi", "spacing"]     # [bong][2
                                                            # [bong][2026-12-16] multi = 다항목 질문 20문항 (AR-001 클레임 판정 측정용)
                                                            # [bong][2026-12-16] spacing = 띄어쓰기 · 고유명사 · 조사 · 오타 20문항 (AR-009 분석기 비교)
 SET_NAMES.append(KOPUB_SET)    # [bong][2026-12-17] AR-013 kopub = KoPub-VDR 공공문서 600문항 (페이지 Recall, 전용 DB 에서만)
+SET_NAMES.append("shift")      # [bong][2026-12-17] shift = 멀티턴 주제 바뀜 30문항 (앞 대화 뒤 다른 문서 질문)
 DEFAULT_EVALSET_MULTI = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 설정에 [eval].evalset_multi 가 없을 때 (실험 설정 파일들)
-DEFAULT_EVALSET_SPACING = "dataset/eval/evalset_spacing_v1.jsonl"   # [bong][2026-12-16] AR-009 설정에 [eval].evalset_spacing 이 없을 때
+DEFAULT_EVALSET_SPACING = "dataset/eval/evalset_spacing_v1.jsonl"
+# [bong][2026-12-17] 멀티턴 주제 바뀜 평가셋 — 앞 대화(다른 문서 질문 · 답, 또는 거절 2턴) 뒤 새 주제 질문 (v2 문항 근거 재사용, Claude 작성)
+DEFAULT_EVALSET_SHIFT = "dataset/eval/evalset_shift_v1.jsonl"   # [bong][2026-12-16] AR-009 설정에 [eval].evalset_spacing 이 없을 때
 W_FACT = 0.75           # Answer Correctness 사실 F1 비중 (RAGAS, DecideRAG 와 같음)
 W_SIM = 0.25            # 코사인 비중
 
@@ -152,6 +155,12 @@ def load_items(config:dict, set_name:str)->list:
         if not os.path.isabs(spacing_path):
             spacing_path = os.path.join(config["_root"], spacing_path)   # 프로젝트 폴더 기준
         return read_jsonl(spacing_path)
+    # [bong][2026-12-17] 멀티턴 주제 바뀜 평가셋 — 회사문서가 근거라 운영 DB 에서
+    if set_name == "shift":
+        shift_path = config["eval"].get("evalset_shift", DEFAULT_EVALSET_SHIFT)
+        if not os.path.isabs(shift_path):
+            shift_path = os.path.join(config["_root"], shift_path)       # 프로젝트 폴더 기준
+        return read_jsonl(shift_path)
     #==============================================================
     # [bong][2026-12-17] AR-013 KoPub-VDR 평가셋 (eval kopub-import 가 만듦) — 전용 DB(agentic_rag_kopub)에서만
     #==============================================================
@@ -621,6 +630,9 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
         "p_j4": result.get("p_j4"), "route_upgraded": result.get("route_upgraded", False),
         "upgrade_reason": result.get("upgrade_reason"), "verify": result.get("verify"),
         "refusal_retry": result.get("refusal_retry"),          # [bong][2026-12-01] 4회차
+        # [bong][2026-12-17] 멀티턴 주제 바뀜 — 후속 판정 확률 · 앞 질문 붙임 · 답 생성에서 앞 대화 뺌
+        "follow_up_p": result.get("follow_up_p"), "history_used": result.get("history_used"),
+        "history_dropped": result.get("history_dropped", False),
         "graph": result.get("graph"),                          # [bong][2026-12-02] 온톨로지 2단계 — 그래프 사실 수 · 신호 · 기준일 (켰을 때만)
         "evidence_sources": [evidence.get("source", "search") for evidence in result["evidence"]],   # [bong][2026-12-02] search | graph
         # [bong][2026-12-16] AR-003 판 필터 — 방식 · 기준일 · 출처 · 걸러진 문서, 근거마다 판 표시

@@ -97,6 +97,49 @@ def attach_otel(config:dict, recorder):
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-17] 멀티턴 주제 바뀜 · 질의 다시 쓰기 기본값 (설정 [routing] 에 없을 때)
+#----------------------------------------------------------------------
+DEFAULT_DROP_HISTORY_ON_NEW_TOPIC = False    # 새 주제면 답 생성 · 다시 쓰기에 앞 대화를 넣지 않음 — J_FOLLOW 가 불안정해 기본 끔
+DEFAULT_REWRITE_LLM = "small"                # 거절 재시도의 질의 다시 쓰기 모델 — small(요약 모델, 예전) | large(답 생성 모델)
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-17] 새 주제인가 => 후속 판정(J_FOLLOW)이 "이어진 질문 아님" 으로 판정했을 때만 True
+#   => 판정을 못 했으면(follow_up_p=None · Jev 실패 · 앞 대화 없음) 예전처럼 이어진 것으로 본다 (멀티턴을 놓치지 않는 쪽)
+#   => 학자금 2턴 뒤 "할아버지 돌아가시면 유급휴가는?" 에서, 검색 질의는 새 주제로 잘 바꿨지만
+#      답 생성 프롬프트에 앞 대화(거절 답 2개)가 그대로 들어가 모델이 따라 거절하던 문제 (재현: 앞 대화 빼면 3일 정답)
+# -in : history = [{"q","a"}], follow_up_p = 0.19, history_used = False
+# -out: is_new_topic:bool
+#----------------------------------------------------------------------
+def is_new_topic(history:list, follow_up_p:float|None, history_used:bool|None)->bool:
+    has_history = len(history) > 0                    # 앞 대화가 있는지
+    was_judged = follow_up_p is not None               # 후속 판정을 실제로 했는지
+    judged_not_follow = history_used is False          # 판정 결과 앞 질문을 안 붙였는지
+    return has_history and was_judged and judged_not_follow
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-17] 질의 다시 쓰기 결과가 쓸 만한가 => 지시문을 베끼거나 JSON 으로 답한 것은 버린다
+#   => 요약 모델이 scout-0.8b(요약 학습)로 바뀐 뒤 '{"query": "구어체·일상어는 …"' 처럼 지시문을 베낀 JSON 이 나왔다
+# -in : rewritten = '조부모 사망 시 경조휴가 일수'
+# -out: is_ok:bool
+#----------------------------------------------------------------------
+REWRITE_ECHO_MARKS = ["구어체", "회사 규정에 쓰일 말", "질의 한 줄", "[이전 질문]", "[질문]"]   # 지시문에만 있는 말
+
+
+def is_usable_rewrite(rewritten:str)->bool:
+    text = rewritten.strip()
+    if text == "":
+        return False
+    if text.startswith("{") or text.startswith("["):        # JSON · 목록 꼴
+        return False
+    for mark in REWRITE_ECHO_MARKS:
+        if mark in text:                                    # 지시문을 베낌
+            return False
+    return True
+
+
+#----------------------------------------------------------------------
 # 검색 질의 만들기 => 이전 사용자 질문 N개 + 현재 질문 (설계서 6.1, DecideRAG 규칙)
 # -in : question = '그럼 배우자 부모님은?'
 # -in : history = [{"q": "…", "a": "…"}]
@@ -401,7 +444,9 @@ class Pipeline:
                                                          system_prompt=generate_config.get("system_prompt", ""),
                                                          complex_prompt=generate_config.get("complex_prompt", ""),
                                                          # [bong][2026-12-14] 답 첫 줄 '근거: …' 떼기 (소형 SFT 3차, 기본 끔)
-                                                         evidence_line=generate_config.get("evidence_line", False)))
+                                                         evidence_line=generate_config.get("evidence_line", False),
+                                                         # [bong][2026-12-17] 이전 대화의 거절 답은 프롬프트에서 뺌 (기본 켬)
+                                                         history_skip_refusal=generate_config.get("history_skip_refusal", True)))
         summarize_config = sections["summarize"]
         blocks["summarize"] = Summarize(llm=qwen_small, recorder=recorder,
                                         cfg=SummarizeConfig(passthrough_tokens=summarize_config["passthrough_tokens"],
@@ -610,9 +655,15 @@ class Pipeline:
         #   => auto 는 QueryAnalyze.run 안에서 J0 와 함께 판정하므로 여기서는 안 한다
         #==============================================================
         follow_output = None
+        history_dropped = False          # [bong][2026-12-17] 새 주제라 답 생성에서 앞 대화를 뺐는지 (simple · complex 경로)
         if mode != "auto" and len(history) > 0:
             follow_output = await self.query.make_query(question=question, history=history)
             query_text = follow_output.query
+            # [bong][2026-12-17] 새 주제면 답 생성에도 앞 대화를 넣지 않음 ([routing].drop_history_on_new_topic)
+            if self._drop_history_on_new_topic() and is_new_topic(history=history, follow_up_p=follow_output.follow_up_p,
+                                                                  history_used=follow_output.history_used):
+                history = []
+                history_dropped = True
         #==============================================================
 
         #==============================================================
@@ -646,6 +697,7 @@ class Pipeline:
         if follow_output is not None:
             result["follow_up_p"] = follow_output.follow_up_p
             result["history_used"] = follow_output.history_used
+            result["history_dropped"] = history_dropped      # [bong][2026-12-17]
             result["counts"]["jev"] += follow_output.jev_calls
             result["degraded"].extend(follow_output.degraded)
         result.pop("_evidence_objects", None)     # 내부 전달용 (complex 강제 때 남아 있음)
@@ -1109,6 +1161,18 @@ class Pipeline:
                       "self_p": query_output.self_p, "meta_p": query_output.meta_p,
                       "chitchat_by": query_output.chitchat_by}
 
+        #==============================================================
+        # [bong][2026-12-17] 새 주제면 이 뒤(답 생성 · 거절 재시도 · 검증 재생성)에 앞 대화를 넣지 않음
+        #   => 검색 질의는 위 QueryAnalyze 가 이미 이번 질문만으로 정했다. 끄려면 [routing].drop_history_on_new_topic = false
+        #==============================================================
+        history_dropped = False
+        if self._drop_history_on_new_topic() and is_new_topic(history=history, follow_up_p=query_output.follow_up_p,
+                                                              history_used=query_output.history_used):
+            history = []
+            history_dropped = True
+        route_info["history_dropped"] = history_dropped
+        #==============================================================
+
         # 2) direct — 잡담이면 검색 없이
         if query_output.is_chitchat:
             await emit_stage(name="route", status="end", info={"path": "direct"})   # [bong][2026-12-16] AR-010
@@ -1428,10 +1492,29 @@ class Pipeline:
     # -out: rewritten:str (실패하면 '')
     #------------------------------------------------------------------
     async def _rewrite_query(self, question:str, history:list, counts:dict)->str:
-        llm = self.summarize.llm                    # 4B (Summarize 와 같은 포트)
+        #==============================================================
+        # [bong][2026-12-17] 다시 쓰기 모델 고르기 — [routing].rewrite_llm = "small"(요약 모델, 기본 · 예전) | "large"(답 생성 모델)
+        #   => 요약 모델이 scout-0.8b(요약 학습)로 바뀌어 지시문을 베낀 JSON 을 냄 → 아래에서 그런 출력은 버림
+        #   => large 는 "할아버지 …" 를 "직계존속 사망 …" 처럼 바꿔 오히려 거절이 늘어(재현 2/2) 기본으로 안 씀
+        #==============================================================
+        rewrite_llm_name = self.routing_config.get("rewrite_llm", DEFAULT_REWRITE_LLM)
+        if rewrite_llm_name == "large":
+            llm = self.generate.llm                 # 답 생성 모델 (qwen4)
+            count_key = "qwen_large"
+        else:
+            llm = self.summarize.llm                # 요약 모델 (예전 동작)
+            count_key = "qwen_small"
         if llm is None:
             return ""
-        previous = " / ".join(turn.get("q", "") for turn in history[-2:])     # 최근 이전 질문들
+        #==============================================================
+        # [bong][2026-12-17] 이전 질문은 검색 질의와 같은 규칙으로 (새 주제의 첫 질문 앞은 안 넣음 — QueryAnalyze._recent_questions)
+        previous_questions:list = []
+        if self.query is not None:
+            previous_questions = self.query._recent_questions(history)
+        else:
+            for turn in history[-2:]:                                    # QueryAnalyze 가 없으면(시험용 조립) 예전처럼 최근 2개
+                previous_questions.append(turn.get("q", ""))
+        previous = " / ".join(previous_questions)                       # 최근 이전 질문들
         user_content = (
             "다음 질문을 회사 규정 문서에서 찾기 좋은 검색 질의 한 줄로 바꿔라.\n"
             # [bong][2026-12-01] 예시를 넣었더니 4B 가 질문과 상관없는 예시 말(항공운임 · 접대)을 끌어 씀 → 뺌
@@ -1445,9 +1528,20 @@ class Pipeline:
         except Exception as e:
             print(f'[error]Pipeline._rewrite_query=>{e}')
             return ""
-        counts["qwen_small"] += 1
+        counts[count_key] += 1                     # [bong][2026-12-17] 고른 모델 쪽 호출 수에 더함
         rewritten = result.text.strip().splitlines()[0] if result.text.strip() else ""
-        return rewritten.strip().strip('"')
+        rewritten = rewritten.strip().strip('"')
+        # [bong][2026-12-17] 지시문을 베꼈거나 JSON 이면 버림 => 원 질의만으로 다시 검색
+        if not is_usable_rewrite(rewritten):
+            return ""
+        return rewritten
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-17] 새 주제일 때 앞 대화를 뺄지 — [routing].drop_history_on_new_topic (기본 true)
+    # -out: bool
+    #------------------------------------------------------------------
+    def _drop_history_on_new_topic(self)->bool:
+        return bool(self.routing_config.get("drop_history_on_new_topic", DEFAULT_DROP_HISTORY_ON_NEW_TOPIC))
 
     #------------------------------------------------------------------
     # J4 "남은 근거를 그대로 주면 짧게 정확히 답할 수 있는가?" — state = 질문 + 근거 제목 · 길이
@@ -1599,17 +1693,20 @@ class Pipeline:
         error = None
         generation = None      # [bong][2026-12-17] 본 답 생성 정보 (모델 · TTFT · TPS · 출력 토큰) — 답을 안 만들었으면 None
         counts["evidence"] = len(evidence_rows)
+        # [bong][2026-12-17] LLM 을 안 부른 답(근거 없음 → 정해진 거절 글)은 생성 정보 없음 — 끝 줄 '*생성:- … 0토큰' 을 안 찍게
+        has_llm_answer = generate_output is not None and generate_output.llm_calls > 0
         if generate_output is not None:
             #==============================================================
             # [bong][2026-12-17] 답 끝 줄에 보일 생성 정보 => 본 답 첫 LLM 호출 값 (고쳐 쓰기 호출은 뺌, block.py 와 같음)
             #   ttft_mode = 'stream' 이면 첫 조각 도착 시각으로 직접 잰 값, 'derived' 면 요청~응답 − 생성 시간
             #==============================================================
-            generation = {"model": generate_output.model,
-                          "ttft_ms": generate_output.ttft_ms,          # 요청 → 첫 토큰(ms), 서버가 timings 를 안 주면 None
-                          "ttft_mode": generate_output.ttft_mode,
-                          "tps": generate_output.tps,                  # 생성 속도(토큰/초)
-                          "tokens_out": generate_output.tokens_out,    # 출력 토큰 (고쳐 쓰기 포함)
-                          "streamed": generate_output.streamed}
+            if has_llm_answer:
+                generation = {"model": generate_output.model,
+                              "ttft_ms": generate_output.ttft_ms,          # 요청 → 첫 토큰(ms), 서버가 timings 를 안 주면 None
+                              "ttft_mode": generate_output.ttft_mode,
+                              "tps": generate_output.tps,                  # 생성 속도(토큰/초)
+                              "tokens_out": generate_output.tokens_out,    # 출력 토큰 (고쳐 쓰기 포함)
+                              "streamed": generate_output.streamed}
             #==============================================================
             answer = generate_output.answer
             refused = generate_output.refused

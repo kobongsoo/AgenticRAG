@@ -271,6 +271,9 @@ timeout_sec = 300              # 요청 하나의 제한 시간(초) — 27B 추
 max_tokens = 600               # [bong][2026-12-01] 3회차 g3 에서 300 으로 줄였다가 되돌림 (짧게 쓰면 정답 사실을 빠뜨림)
 prompt = "g2"                  # [bong][2026-12-01] 코드의 프롬프트 판 g2 | g3 | g4 — 아래 system_prompt 가 있으면 그 글이 우선 [bong][2026-12-07]
 history_turns = 2              # 프롬프트에 넣을 이전 대화 턴 수 (0 이면 이번 질문만)
+# [bong][2026-12-17] 이전 대화의 거절 답('찾을 수 없습니다')은 프롬프트에서 빼고 질문 줄만 남김
+#   => 학자금 2턴이 모두 거절이면 다음의 다른 질문("할아버지 돌아가시면 유급휴가?")도 따라 거절하던 문제
+history_skip_refusal = true
 # [bong][2026-12-07] 답 생성 프롬프트 글 — 여기 쓴 글을 그대로 쓴다 (비우면 코드의 prompt 판)
 #   => 모델마다 맞는 프롬프트가 달라서 LLM 을 바꾸면 이 글도 같이 바꾼다 — 27B 는 config.qwen38.toml (g2) 을 쓴다
 #   => system_prompt = 지시(system 메시지) · complex_prompt = complex 경로에서 지시 뒤에 덧붙이는 말 · {REFUSAL_TEXT} = 거절 문장 자리
@@ -358,6 +361,7 @@ evalset_onto = "dataset/eval/evalset_ontology_v1.jsonl"
 evalset_gov = "dataset/eval/evalset_gov_v1.jsonl"       # [bong][2026-12-02] 정부문서 새 문항 (E1, 과적합 확인용) — --db agentic_rag_gov 에서만 (doc3 를 함께 색인한 DB)
 evalset_multi = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 다항목 질문 20문항 ("A와 B, C" 형, AR-001 클레임 판정 측정용, Claude 작성) — 운영 DB 에서
 evalset_spacing = "dataset/eval/evalset_spacing_v1.jsonl"   # [bong][2026-12-16] AR-009 띄어쓰기 8 · 고유명사 6 · 조사 3 · 오타 3 (v2 문항 근거 재사용, Claude 작성) — 운영 DB(복사본)에서
+evalset_shift = "dataset/eval/evalset_shift_v1.jsonl"   # [bong][2026-12-17] 멀티턴 주제 바뀜 30문항 (다른 문서 문답 1턴 15 · 거절 2턴 15 뒤 v2 단일 질문, Claude 작성) — 운영 DB 에서
 # [bong][2026-12-17] AR-013 KoPub-VDR 페이지 검색 평가 (eval kopub-import 가 만듦, CC BY-SA 4.0 · 공공누리 1유형 원본) — 전용 DB 에서만
 evalset_kopub = "dataset/eval/evalset_kopub_v1.jsonl"
 kopub_db = "agentic_rag_kopub"     # 이 이름(또는 + '_꼬리', 예: _smoke · _ocr)이 아니면 eval search --set kopub 을 거부 (운영 DB 보호)
@@ -495,6 +499,14 @@ retry_top = 15                 # 다시 검색할 때 리랭커 뒤 남길 수
 retry_drop = 0.05              # 다시 고를 때 J2 버림 문턱 (평소 0.2)
 retry_j6 = 0.0                 # [bong][2026-12-01] 0.5 → 0 : J6 는 정답 근거를 봐도 낮게 냄(B019 0.11). 문서에 없는 10문항은 문턱 없이도 Generate 가 모두 거절 (누출 0) → 근거가 있으면 다시 생성
 retry_order = "rank"           # [bong][2026-12-01] 재시도 근거 순서 rel(J2) | rank(리랭커) — 첫 시도가 J2 순서로 실패했으니 다른 각도로 (C003, 마무리)
+# [bong][2026-12-17] 거절 재시도의 질의 다시 쓰기 모델 — large = [llm] 답 생성 모델 | small = [llm_small] 요약 모델(예전)
+#   => 요약 모델이 scout-0.8b(요약 학습)로 바뀐 뒤 지시문을 베낀 JSON 을 냄 → 그런 출력은 버리고 원 질의만 씀
+#   => large 로 바꿔 봤으나 "할아버지 …" 를 "직계존속 사망 …" 으로 바꿔 오히려 거절 (재현 2/2) → small 유지
+rewrite_llm = "small"
+# [bong][2026-12-17] 멀티턴 새 주제 — 후속 판정(J_FOLLOW)이 "이어진 질문 아님" 이면 답 생성 · 다시 쓰기에도 앞 대화를 넣지 않음
+#   => J_FOLLOW 가 진짜 후속 질문("유치원은 지원하나?")도 0.15 로 '새 주제' 라 해서, 켜면 앞 맥락 없이 엉뚱한 답(청탁금지법)을 냄
+#      (후속 26 · 주제 바뀜 26 측정: AUC 0.86, 문턱 0.2 에서 주제 바뀜 14/26 을 후속으로 봄) → 끔. 대신 [generate].history_skip_refusal
+drop_history_on_new_topic = false
 
 [verify]                       # 6.8 — 답 문장마다 J9 로 근거에 뒷받침되는지 확인
 enabled = true                 # false 면 검증을 건너뜀 (J9 호출 없음)
