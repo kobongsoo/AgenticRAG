@@ -25,6 +25,7 @@
 #          [bong][2026-12-17] AR-014 두 결과 비교 (쌍대 부트스트랩 95% 구간 · 부호 검정 · 판정 문구) · 판정자 일치도
 #          .venv/bin/python -m arag_app eval compare --name base_a,base_b --vs new1 [--metric ac] [--rounds 1000] [--seed 0] [--force]
 #          .venv/bin/python -m arag_app eval agree --name base --judges claude,qwen4
+#          .venv/bin/python -m arag_app eval jev-calib --name ar008_v4 --conformal --samples eval/calib/ar008_v4/samples.jsonl   # [bong][2026-12-17] AR-012 J9 conformal 거래표
 #          .venv/bin/python -m arag_app eval ragas --name base [--judge-config 설정] [--tag r2]   # [bong][2026-12-16] AR-005 RAGAS (평가 뒤 따로)
 #          .venv/bin/python -m arag_app mcp [--groups 인사팀] [--strict-acl] [--no-obs]   # [bong][2026-12-16] AR-007 MCP 서버 (stdio)
 #          [bong][2026-12-16] AR-009 리랭커 생략 · BM25 분석기 비교
@@ -1040,6 +1041,22 @@ def install_cancel_handler(ask_task)->bool:
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-17] AR-012 --alphas '0.05,0.1' → [0.05, 0.1] (비우면 None = 설정값 · 기본값)
+# -in : value = '0.05,0.1,0.15,0.2'
+# -out: alphas:list|None
+#----------------------------------------------------------------------
+def parse_alphas(value:str):
+    if not value:
+        return None
+    alphas:list = []
+    for part in value.split(","):
+        part = part.strip()
+        if part:
+            alphas.append(float(part))
+    return alphas
+
+
+#----------------------------------------------------------------------
 # [bong][2026-12-01] '절.키=값' 목록 → {"절": {"키": 값}} (값은 JSON 으로 읽고, 안 되면 글)
 # -in : items = ['analyze.max_evidence=4', 'retrieve.mode=vector']
 # -out: overrides:dict
@@ -1138,8 +1155,31 @@ async def run_eval_command(config:dict, args)->int:
     elif args.action == "jev-calib":              # [bong][2026-12-16] AR-008 Jev 판정 성적표 (+ --fit 보정표 · 문턱 제안)
         from .calibrate import run_jev_calib      # 이 명령일 때만 가져옴 (numpy · scipy · sklearn · matplotlib 는 선택 설치)
         names = [name.strip() for name in args.name.split(",") if name.strip()]     # 'run1,run2' → 여러 run
+        #==============================================================
+        # [bong][2026-12-17] AR-012 --conformal --samples : 이미 모은 표본만으로 α별 J9 문턱 · 거래표 (평가 run · obs 안 읽음)
+        #==============================================================
+        if args.conformal and args.samples:
+            from .conformal import run_conformal
+            out_dir = os.path.join(config.get("eval", {}).get("calib", {}).get("out_dir", "eval/calib"), args.out or names[0])
+            conformal_result = run_conformal(config=config, samples_path=args.samples, out_dir=out_dir,
+                                             alphas=parse_alphas(args.alphas), rounds=args.rounds or 1000,
+                                             seed=args.seed if args.seed is not None else 0,
+                                             unit=args.conformal_unit, min_items=args.min_items)
+            return conformal_result["exit_code"]
+        #==============================================================
         result = run_jev_calib(config=config, names=names, fit=args.fit, out_name=args.out,
                                calib_out=args.calib_out, j7_testset=args.j7_testset)
+        #==============================================================
+        # [bong][2026-12-17] AR-012 --conformal : 방금 모은 표본(samples.jsonl)으로 이어서 conformal 표
+        #==============================================================
+        if args.conformal and result["exit_code"] == 0:
+            from .conformal import run_conformal
+            conformal_result = run_conformal(config=config, samples_path=os.path.join(result["out_dir"], "samples.jsonl"),
+                                             out_dir=result["out_dir"], alphas=parse_alphas(args.alphas),
+                                             rounds=args.rounds or 1000, seed=args.seed if args.seed is not None else 0,
+                                             unit=args.conformal_unit, min_items=args.min_items)
+            return conformal_result["exit_code"]
+        #==============================================================
         return result["exit_code"]
     #-------------------------------------------------------------------
     elif args.action == "jev-drift":              # [bong][2026-12-16] AR-008 운영 중 Jev 확률 분포 감시 (PSI)
@@ -1267,6 +1307,14 @@ def build_arg_parser()->argparse.ArgumentParser:
     eval_parser.add_argument("--j7-testset", default="", help="jev-calib: J7 라벨 시험지 jsonl (default=[eval.calib].j7_testset)")
     eval_parser.add_argument("--days", type=int, default=7, help="jev-drift: 최근 며칠 obs 를 볼지")
     eval_parser.add_argument("--calibration", default="", help="jev-drift: 기준 분포가 든 보정표 (default=[jev.calibration].file)")
+    # [bong][2026-12-17] AR-012 eval jev-calib --conformal 옵션 (부트스트랩 횟수 · 시드는 --rounds · --seed 를 같이 씀)
+    eval_parser.add_argument("--conformal", action="store_true", help="jev-calib: J9 conformal 문턱 · α별 거래표 (conformal.md)")
+    eval_parser.add_argument("--alphas", default="", help="jev-calib --conformal: 목표 미지지 비율 쉼표 목록 (default=[eval.calib].alphas, 0.05,0.1,0.15,0.2)")
+    eval_parser.add_argument("--samples", default="", help="jev-calib --conformal: 기존 표본 파일만으로 (예: eval/calib/ar008_v4/samples.jsonl)")
+    eval_parser.add_argument("--conformal-unit", default="", choices=["", "question", "run"],
+                             help="jev-calib --conformal: 교환가능 단위 (default=[eval.calib].conformal_unit → question = 같은 질문의 반복 run 을 한 문항으로)")
+    eval_parser.add_argument("--min-items", type=int, default=0,
+                             help="jev-calib --conformal: 최소 보정용 문항 수 (0=설정값, 기본 30 — 실제 기준 max(이 값, ⌈1/α⌉))")
     # [bong][2026-12-16] AR-009 eval search · rerank-sim 옵션
     eval_parser.add_argument("--variants", default="",
                              help="search: 방식 이름 쉼표 목록 (예: hybrid_1_1,hybrid_1_1+rerank@nori+bigram_0.3, 없으면 전부)")
