@@ -449,8 +449,15 @@ class Pipeline:
                                                               # [bong][2026-12-07] 잡담 보강 판정 (정체 · 사용법 질문)
                                                               self_threshold=config["jev"]["thresholds"].get("chitchat_self", 0.0),
                                                               meta_threshold=config["jev"]["thresholds"].get("chitchat_meta", 0.0)))
+        #==============================================================
+        # [bong][2026-12-17] AR-011 [verify].polarity · contradict_threshold 전달 (없으면 끔 — 예전과 같음)
+        #==============================================================
+        verify_section = sections["verify"]
         blocks["verify"] = Verify(decider=jev, recorder=recorder,
-                                  cfg=VerifyConfig(fail_threshold=config["jev"]["thresholds"]["verify"]))
+                                  cfg=VerifyConfig(fail_threshold=config["jev"]["thresholds"]["verify"],
+                                                   polarity=bool(verify_section.get("polarity", False)),
+                                                   contradict_threshold=float(verify_section.get("contradict_threshold", 0.5))))
+        #==============================================================
 
         closers = [embedder, search, reranker, chunks, jev, qwen_large, qwen_small]
 
@@ -1478,6 +1485,13 @@ class Pipeline:
         action = self.verify_config.get("action", "mark")
         result["verify"] = {"verdict": verify_output.verdict, "failed": verify_output.failed,
                             "sentences": verify_output.sentences, "action": action, "regenerated": False}
+        # [bong][2026-12-17] AR-011 모순 문장 (polarity 켬일 때만 키를 넣음 — 꺼짐이면 결과 모양이 예전과 같음)
+        verify_block_config = getattr(self.verify, "cfg", None)          # 시험용 가짜 Verify 에는 cfg 가 없을 수 있음
+        polarity_on = bool(getattr(verify_block_config, "polarity", False))
+        if polarity_on:
+            result["verify"]["contradicted"] = verify_output.contradicted
+            if len(verify_output.degraded) > 0:
+                result["verify"]["degraded"] = verify_output.degraded
 
         should_regenerate = verify_output.verdict == "fail" and action in ["regenerate", "delete"]
         if should_regenerate:

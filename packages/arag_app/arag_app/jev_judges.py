@@ -19,6 +19,7 @@ from arag_analyze.block import J2_QUESTION, J3_QUESTION
 from arag_query.block import J0_QUESTION, J_FOLLOW_QUESTION, J_META_QUESTION, J_SELF_QUESTION
 from arag_reason.block import J6_QUESTION, J6C_QUESTION, J7_QUESTION
 from arag_verify.block import J9_QUESTION
+from arag_verify.block import J9C_QUESTION        # [bong][2026-12-17] AR-011 모순 판정
 
 __all__ = ["judge_questions", "calibration_settings", "J4_QUESTION_TEXT"]
 
@@ -34,7 +35,7 @@ J4_QUESTION_TEXT = "남은 근거를 그대로 주면 짧게 정확히 답할 �
 # 판정 id → 지금 설정에서 쓰는 질문 글
 # -in : config = load_config 결과 (없는 절은 블록 기본 문구)
 # -out: questions:dict = {"J0": …, "J2": …, "J3": …, "J4": …, "J5": …, "J6": …, "J6C": …, "J7": …, "J9": …,
-#                         "J_SELF": …, "J_META": …, "J_FOLLOW": …}
+#                         "J9C": …, "J_SELF": …, "J_META": …, "J_FOLLOW": …}   ([bong][2026-12-17] AR-011 J9C)
 #----------------------------------------------------------------------
 def judge_questions(config:dict)->dict:
     # J2 문구는 설정에서 (5단계 보정으로 바뀐 문구 — 바뀌면 지문이 달라져 보정표가 자동으로 꺼짐)
@@ -54,6 +55,7 @@ def judge_questions(config:dict)->dict:
         "J6C": J6C_QUESTION,            # 근거가 주장을 뒷받침하나 (Reason 클레임, AR-001)
         "J7": J7_QUESTION,              # 항목이 근거에서 확인되나 (Reason)
         "J9": J9_QUESTION,              # 답 문장이 근거로 뒷받침되나 (Verify)
+        "J9C": J9C_QUESTION,            # [bong][2026-12-17] AR-011 걸린 답 문장이 근거와 모순되나 (Verify polarity)
     }
     return questions
 

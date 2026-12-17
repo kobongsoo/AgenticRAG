@@ -46,6 +46,9 @@ __all__ = ["expected_calibration_error", "brier_score", "auroc", "reliability_bi
 #----------------------------------------------------------------------
 N_BINS = 10                 # ECE · 신뢰도 도표 · 분포 감시 구간 수 (등간격 10구간 — plan 결정 1)
 LABELED_JUDGES = ["J2", "J6", "J7", "J9"]       # 평가셋 정답으로 라벨을 만들 수 있는 판정 (spec FR-002)
+# [bong][2026-12-17] AR-011 J9C(모순인가) — 라벨은 모순 라벨 파일(eval/polarity/labels.jsonl)에서만 (평가 run 의 J9C 는 분포만)
+LABELED_JUDGES.append("J9C")
+J9C_PRECISION_MIN = 0.90    # [bong][2026-12-17] AR-011 J9C 문턱 목표 : "모순" 판정 정밀도 ≥ 0.90 에서 재현율 최대 (spec US3-1)
 MIN_FIT_SAMPLES = 30        # 판정 하나를 보정 · 문턱 제안하려면 보정용 표본이 이만큼은 있어야 함 (spec US3-2)
 MIN_CLASS_SAMPLES = 5       # 보정용에 맞음(1) · 틀림(0) 이 각각 이만큼은 있어야 맞춤이 의미 있음
 PLATT_MIN_SAMPLES = 300     # 이 이상이면 Platt(계수 2개)도 맞춰 보고 더 나은 쪽 (plan 결정 4), 아니면 온도(계수 1개)만
@@ -80,6 +83,7 @@ THRESHOLD_KEYS:dict = {
     "J6": ("jev.thresholds", "sufficient", "J6 이상이면 근거 충분"),
     "J7": ("jev.thresholds", "missing", "J7 미만이면 진짜 빠짐"),
     "J9": ("jev.thresholds", "verify", "J9 미만이면 뒷받침 안 됨"),
+    "J9C": ("verify", "contradict_threshold", "J9C 이상이면 근거와 모순 (AR-011, 걸린 문장에만)"),   # [bong][2026-12-17] AR-011
 }
 
 # 라벨 정의 (보고서에 그대로 적음 — 대리 라벨 · 표본 편향 한계 명시)
@@ -91,6 +95,9 @@ LABEL_NOTES:dict = {
     "J7": "J7 시험지(Claude 가 근거를 읽고 항목 확인 여부 gold 를 붙임)만 라벨 있음 — 평가 run 의 J7(missing_checks)은 라벨 없음(분포만)",
     "J9": f"답 문장과 AC 판정 사실의 글자 2-gram 겹침 ≥ {J9_MATCH_MIN} : 틀린 사실(fp)과 겹치면 0, 맞은 사실(tp)과만 겹치면 1, "
           "어느 사실과도 안 겹치면 뺌 (대리 라벨 — '정답 사실과 일치'로 봄)",
+    # [bong][2026-12-17] AR-011
+    "J9C": "모순 라벨 파일(eval/polarity/labels.jsonl)의 label 이 contradict 면 1, unsupported · supported 면 0 — "
+           "변조 문장(perturb: 숫자 · 부정어 바꿈, 다른 문항 문장 붙이기)과 Claude 수작업 라벨(manual)을 섞음, 평가 run 의 J9C 는 라벨 없음",
 }
 
 MARKDOWN_NOISE_PATTERN = re.compile(r'\[E\d+\]|[*#>|`_\-\s]')    # J9 문장 비교 때 지울 인용 표시 · 마크다운 · 공백
@@ -653,6 +660,10 @@ def extract_span_records(spans:list)->list:
                 if sentence.get("p") is not None:
                     records.append({"judge": "J9", "round": 0, "sentence": sentence.get("text", ""),
                                     "prob_raw": raw_prob(lookup, "J9", sentence["p"])})
+                # [bong][2026-12-17] AR-011 polarity 를 켠 run 의 J9C (걸린 문장만, 라벨 없음 — 분포 · 감시용)
+                if sentence.get("p_contradict") is not None:
+                    records.append({"judge": "J9C", "round": 0, "sentence": sentence.get("text", ""),
+                                    "prob_raw": raw_prob(lookup, "J9C", sentence["p_contradict"])})
     return records
 
 
@@ -1170,6 +1181,19 @@ def suggest_thresholds(config:dict, samples:list, table:dict|None)->dict:
             if best is None:
                 suggestion["note"] = "조건(정밀도 ≥ 0.95)을 만족하는 문턱 없음 — 현재 값 유지"
         #-------------------------------------------------------------------
+        # [bong][2026-12-17] AR-011 J9C — "p ≥ 문턱 = 모순" 정밀도 ≥ 0.90 에서 재현율 최대 (잘못 모순이라 하면 사용자를 겁줌)
+        elif judge_id == "J9C":
+            suggestion["objective"] = f'모순 정밀도 ≥ {J9C_PRECISION_MIN} 에서 모순 재현율 최대'
+            for threshold in grid:
+                scores = threshold_scores(probs, labels, threshold)
+                predicted_count = scores["recall"] * sum(labels)          # 모순이라 한 것 중 맞은 수 (0 이면 정밀도 의미 없음)
+                if predicted_count == 0 or scores["precision"] < J9C_PRECISION_MIN:
+                    continue
+                if best is None or scores["recall"] > best["recall"]:
+                    best = scores
+            if best is None:
+                suggestion["note"] = f'조건(정밀도 ≥ {J9C_PRECISION_MIN})을 만족하는 문턱 없음 — 현재 값 유지'
+        #-------------------------------------------------------------------
         else:
             suggestion["objective"] = "F1 최대 (p ≥ 문턱 = yes)"
             for threshold in grid:
@@ -1373,20 +1397,39 @@ def write_report(path:str, names:list, samples:list, rows:list, stats:dict, prob
 # -option : out_name = 결과 폴더 이름 (default=names[0])
 # -option : calib_out = 보정표를 이 경로에도 복사 (예: config/jev_calibration/jev-v4-q4_k_m.json)
 # -option : j7_testset = J7 시험지 경로 (default=[eval.calib].j7_testset)
+# -option : polarity_labels = [bong][2026-12-17] AR-011 모순 라벨 파일 — 주면 Jev 로 J9 · J9C 를 물어 라벨 표본을 더함
+#           (names 가 비어 있어도 됨 = 라벨 파일만으로 성적표, 이때 J7 시험지는 안 붙임), polarity_decider = 시험용 가짜 Jev
 # -out: result:dict = {"out_dir","samples","problems","table","exit_code"}
 #----------------------------------------------------------------------
 def run_jev_calib(config:dict, names:list, fit:bool=False, out_name:str="", calib_out:str="",
-                  j7_testset:str="", spans_fetcher=None, chunk_fetcher=None)->dict:
-    assert len(names) > 0, f'names is empty'
+                  j7_testset:str="", spans_fetcher=None, chunk_fetcher=None,
+                  polarity_labels:str="", polarity_decider=None)->dict:
+    assert len(names) > 0 or polarity_labels, f'names is empty'      # [bong][2026-12-17] AR-011 라벨 파일만으로도 됨
     calib_config = calib_settings(config=config)
-    out_dir = os.path.join(project_path(config, calib_config["out_dir"]), out_name or names[0])
+    default_out_name = names[0] if len(names) > 0 else "polarity"
+    out_dir = os.path.join(project_path(config, calib_config["out_dir"]), out_name or default_out_name)
     os.makedirs(out_dir, exist_ok=True)
     result:dict = {"out_dir": out_dir, "samples": 0, "problems": [], "table": None, "exit_code": 0}
 
     # 1) 표본 모으기
-    samples, problems = collect_samples(config=config, names=names, spans_fetcher=spans_fetcher,
-                                        chunk_fetcher=chunk_fetcher)
+    samples:list = []
+    problems:list = []
+    if len(names) > 0:
+        samples, problems = collect_samples(config=config, names=names, spans_fetcher=spans_fetcher,
+                                            chunk_fetcher=chunk_fetcher)
+    #==============================================================
+    # [bong][2026-12-17] AR-011 모순 라벨 → J9 · J9C 라벨 표본 (+ polarity.md 극성 성적표)
+    #==============================================================
+    if polarity_labels:
+        from .polarity import run_polarity_labels       # 순환 import 방지 — 이 옵션일 때만 가져옴
+        polarity_result = run_polarity_labels(config=config, labels_path=project_path(config, polarity_labels),
+                                              out_dir=out_dir, decider=polarity_decider)
+        samples.extend(polarity_result["samples"])
+        problems.extend(polarity_result["problems"])
+    #==============================================================
     testset_path = j7_testset or calib_config["j7_testset"]
+    if len(names) == 0:
+        testset_path = ""             # [bong][2026-12-17] AR-011 라벨 파일만일 때는 J7 시험지를 섞지 않음
     if testset_path:
         if os.path.isfile(project_path(config, testset_path)):
             samples.extend(collect_j7_testset(config=config, path=testset_path))

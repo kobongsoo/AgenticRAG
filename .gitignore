@@ -59,3 +59,6 @@ tools/qwen_bench/results/
 
 # [bong][2026-12-17] AR-014 평가 비교 결과 · 판정자 일치도 (판정 사실 문장이 들어 있음)
 /eval/compare/
+
+# [bong][2026-12-17] AR-011 모순 라벨 (회사 · 정부 문서 근거 글이 들어 있음) — 만드는 스크립트 · 설명만 추적
+/eval/polarity/*.jsonl

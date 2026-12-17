@@ -26,6 +26,7 @@
 #          .venv/bin/python -m arag_app eval compare --name base_a,base_b --vs new1 [--metric ac] [--rounds 1000] [--seed 0] [--force]
 #          .venv/bin/python -m arag_app eval agree --name base --judges claude,qwen4
 #          .venv/bin/python -m arag_app eval jev-calib --name ar008_v4 --conformal --samples eval/calib/ar008_v4/samples.jsonl   # [bong][2026-12-17] AR-012 J9 conformal 거래표
+#          .venv/bin/python -m arag_app eval jev-calib --name ar011_pol --polarity-labels eval/polarity/labels.jsonl --fit   # [bong][2026-12-17] AR-011 J9C 모순 판정 성적표
 #          .venv/bin/python -m arag_app eval ragas --name base [--judge-config 설정] [--tag r2]   # [bong][2026-12-16] AR-005 RAGAS (평가 뒤 따로)
 #          .venv/bin/python -m arag_app mcp [--groups 인사팀] [--strict-acl] [--no-obs]   # [bong][2026-12-16] AR-007 MCP 서버 (stdio)
 #          [bong][2026-12-16] AR-009 리랭커 생략 · BM25 분석기 비교
@@ -784,7 +785,15 @@ def print_result(question:str, result:dict, detail:bool=True, streamed:bool=Fals
     print(f'*경로:{result.get("route")} 유형:{result.get("qtype")} J0={result.get("chitchat_p")} J4={result.get("p_j4")} '
           f'올림:{result.get("route_upgraded")}({result.get("upgrade_reason")})')
     if result.get("verify"):
-        print(f'*검증:{result["verify"].get("verdict")} 걸린 문장:{result["verify"].get("failed")}')
+        #==============================================================
+        # [bong][2026-12-17] AR-011 모순 문장이 있으면 같은 줄 뒤에 (polarity 꺼짐 · 모순 없음이면 예전과 같은 줄)
+        #==============================================================
+        verify_line = f'*검증:{result["verify"].get("verdict")} 걸린 문장:{result["verify"].get("failed")}'
+        contradicted_sentences = result["verify"].get("contradicted") or []
+        if len(contradicted_sentences) > 0:
+            verify_line = f'{verify_line} 모순 문장:{contradicted_sentences}'
+        print(verify_line)
+        #==============================================================
     # [bong][2026-12-01] complex 경로 — 라운드 · 충분성 · 추론
     if "rounds_trace" in result:
         print(f'*라운드:{result["rounds"]} 충분:{result["sufficient"]} (J6={result["p_sufficient"]})')
@@ -1167,8 +1176,19 @@ async def run_eval_command(config:dict, args)->int:
                                              unit=args.conformal_unit, min_items=args.min_items)
             return conformal_result["exit_code"]
         #==============================================================
-        result = run_jev_calib(config=config, names=names, fit=args.fit, out_name=args.out,
-                               calib_out=args.calib_out, j7_testset=args.j7_testset)
+        #==============================================================
+        # [bong][2026-12-17] AR-011 --polarity-labels : --name 은 결과 폴더 이름으로만 쓰고 평가 run 은 읽지 않음
+        #==============================================================
+        run_names = names
+        out_name = args.out
+        if args.polarity_labels:
+            run_names = []
+            if not out_name:
+                out_name = names[0]
+        #==============================================================
+        result = run_jev_calib(config=config, names=run_names, fit=args.fit, out_name=out_name,
+                               calib_out=args.calib_out, j7_testset=args.j7_testset,
+                               polarity_labels=args.polarity_labels)          # [bong][2026-12-17] AR-011 모순 라벨
         #==============================================================
         # [bong][2026-12-17] AR-012 --conformal : 방금 모은 표본(samples.jsonl)으로 이어서 conformal 표
         #==============================================================
@@ -1315,6 +1335,9 @@ def build_arg_parser()->argparse.ArgumentParser:
                              help="jev-calib --conformal: 교환가능 단위 (default=[eval.calib].conformal_unit → question = 같은 질문의 반복 run 을 한 문항으로)")
     eval_parser.add_argument("--min-items", type=int, default=0,
                              help="jev-calib --conformal: 최소 보정용 문항 수 (0=설정값, 기본 30 — 실제 기준 max(이 값, ⌈1/α⌉))")
+    # [bong][2026-12-17] AR-011 eval jev-calib --polarity-labels (모순 라벨로 J9 · J9C 성적표, --name 없이도 됨)
+    eval_parser.add_argument("--polarity-labels", default="",
+                             help="jev-calib: 모순 라벨 파일 (예: eval/polarity/labels.jsonl) — Jev 로 J9 · J9C 를 물어 polarity.md · J9C 줄")
     # [bong][2026-12-16] AR-009 eval search · rerank-sim 옵션
     eval_parser.add_argument("--variants", default="",
                              help="search: 방식 이름 쉼표 목록 (예: hybrid_1_1,hybrid_1_1+rerank@nori+bigram_0.3, 없으면 전부)")

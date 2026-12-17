@@ -237,6 +237,9 @@ uv pip install -e "packages/arag_app[calib]"
 
 보정표를 켜는 것(`[jev.calibration].enabled = true`)과 문턱 재확정은 같은 릴리스에서 합니다 — 켜면 `[jev.thresholds]` 의 뜻이 "보정된 확률 기준"으로 바뀝니다.
 
+<!-- [bong][2026-12-17] AR-011 모순 판정 -->
+**답 문장 모순 판정 (AR-011, 기본 끔)** — `[verify] polarity = true` 면 J9 에 걸린 문장에만 J9C "이 문장은 근거와 모순되는가?" 를 더 물어 `contradict`(근거와 반대) / `unsupported`(근거에 없음)로 나눠 기록 · 표시만 합니다(`[verify].action` 은 그대로). 라벨로 품질 재기: `eval jev-calib --name ar011_pol --polarity-labels eval/polarity/labels.jsonl --fit`. 자세한 것은 [report/모순판정_J9C_사용설명서_20261217.md](report/모순판정_J9C_사용설명서_20261217.md).
+
 ### 4.9 시험
 
 ```bash

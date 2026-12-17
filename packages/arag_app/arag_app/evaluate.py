@@ -825,6 +825,26 @@ def report(config:dict, name:str)->dict:
     verify_rows = [row["verify"] for row in rows if row.get("verify") and row["verify"].get("verdict") != "skipped"]
     summary["verify_fail"] = sum(1 for verify in verify_rows if verify.get("verdict") == "fail")
     summary["verify_checked"] = len(verify_rows)
+    #==============================================================
+    # [bong][2026-12-17] AR-011 polarity 를 켠 run 에만 — 걸린 문장 중 모순 · 미지지 수, 모순 문장이 있는 문항 수
+    #==============================================================
+    polarity_rows = [verify for verify in verify_rows if "contradicted" in verify]    # polarity 켬으로 검증한 문항만
+    if len(polarity_rows) > 0:
+        contradict_count = 0
+        unsupported_count = 0
+        for verify in polarity_rows:
+            for sentence_row in verify.get("sentences") or []:
+                if sentence_row.get("polarity") == "contradict":
+                    contradict_count += 1
+                elif sentence_row.get("polarity") == "unsupported":
+                    unsupported_count += 1
+        failed_count = contradict_count + unsupported_count
+        summary["verify_polarity_checked"] = len(polarity_rows)
+        summary["verify_contradict"] = contradict_count
+        summary["verify_unsupported"] = unsupported_count
+        summary["verify_contradict_ratio"] = (contradict_count / failed_count) if failed_count > 0 else 0.0
+        summary["verify_contradict_items"] = sum(1 for verify in polarity_rows if len(verify.get("contradicted") or []) > 0)
+    #==============================================================
     summary["evidence_tokens_mean"] = mean([row["counts"]["evidence_tokens"] for row in rows])
     summary["tokens_in_mean"] = mean([row["counts"]["tokens_in_large"] for row in rows
                                       if row["counts"]["qwen_large"] > 0])

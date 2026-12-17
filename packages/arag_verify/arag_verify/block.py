@@ -5,6 +5,8 @@
 #   3) p < fail_threshold 인 문장을 failed 로 — 어떻게 할지(다시 생성 · 지우기 · 표시만)는 조립기가 정한다
 # - "찾을 수 없습니다" 거절 답은 검증하지 않는다
 # - 필요한 포트 : Decider (없으면 검증 생략, degraded)
+# - [bong][2026-12-17] AR-011 polarity=True 면 J9 에 걸린 문장에만 J9C "이 문장은 근거와 모순되는가?" 를 더 물어
+#   걸린 문장을 contradict(근거와 반대) / unsupported(근거에 없음) 로 나눠 기록한다 — 표시만, 처리(action)는 그대로
 #----------------------------------------------------------------------
 
 #--------------------------------------------------------------------------------
@@ -25,10 +27,14 @@ from arag_core.errors import PortError
 from arag_core.recorder import NOOP_RECORDER
 from arag_core.textutil import is_refusal_text
 
-__all__ = ["VerifyConfig", "VerifyInput", "VerifyOutput", "Verify", "split_sentences"]
+__all__ = ["VerifyConfig", "VerifyInput", "VerifyOutput", "Verify", "split_sentences",
+           "J9_QUESTION", "J9C_QUESTION"]     # [bong][2026-12-17] AR-011 질문 상수도 내보냄 (jev_judges · 평가가 씀)
 
 BLOCK_VERSION = "0.1.0"
 J9_QUESTION = "이 문장은 근거로 뒷받침되는가?"
+# [bong][2026-12-17] AR-011 J9C — 걸린 문장이 근거와 "반대"인지 (근거에 "없는" 것과 구분)
+#   => 글이 바뀌면 질문 지문이 달라져 AR-008 보정표의 J9C 항목이 자동으로 안 쓰임
+J9C_QUESTION = "이 문장은 근거와 모순되는가?"
 
 # 문장부호 뒤 공백 · 줄바꿈에서 자름
 # [bong][2026-12-01] '다 · 요' 뒤에서도 자르던 것을 뺌 — "…이다 [E1]." 에서 인용 번호가 문장과 떨어졌다
@@ -100,6 +106,9 @@ class VerifyConfig:
     fail_threshold:float = 0.4          # J9 미만이면 뒷받침 안 됨 (9장 jev.thresholds.verify)
     max_sentences:int = 8               # 검증할 문장 상한 (4.4.3)
     state_max_chars:int = 2400          # 근거 글자 상한 (Jev 입력)
+    # [bong][2026-12-17] AR-011 모순 판정 ([verify].polarity · contradict_threshold)
+    polarity:bool = False               # True 면 J9 에 걸린 문장에만 J9C 를 더 물음 (기본 끔 → 예전과 똑같이 동작)
+    contradict_threshold:float = 0.5    # J9C 이 이상이면 contradict, 미만이면 unsupported (보정 전 초기값)
 
 
 #######################################################################################################
@@ -115,8 +124,9 @@ class VerifyOutput(Contract):
     schema_: Literal["arag.verify_out/0"] = Field("arag.verify_out/0", alias="schema")
     status: Literal["ok", "degraded", "error"] = "ok"
     degraded: list[str] = []
-    sentences: list[dict] = []              # [{"text","cited","p","ok"}]
+    sentences: list[dict] = []              # [{"text","cited","p","ok"}] (+ AR-011 polarity 켬: "polarity","p_contradict")
     failed: list[str] = []                  # 뒷받침 안 되는 문장 글
+    contradicted: list[str] = []            # [bong][2026-12-17] AR-011 걸린 문장 중 근거와 모순으로 본 문장 글 (polarity 꺼짐이면 늘 빈 목록)
     verdict: Literal["pass", "fail", "skipped"] = "skipped"
     jev_calls: int = 0
 
@@ -193,8 +203,65 @@ class Verify:
                 if not is_ok:
                     output.failed.append(sentence)
             output.verdict = "pass" if len(output.failed) == 0 else "fail"
+
+            #==============================================================
+            # [bong][2026-12-17] AR-011 4) 모순 판정 — 걸린 문장에만 J9C (켰을 때만)
+            #==============================================================
+            if self.cfg.polarity:
+                await self._judge_polarity(output=output, items=items)
+            #==============================================================
+
             span.set(output={"sentences": output.sentences, "verdict": output.verdict}, jev_calls=output.jev_calls)
         return output
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-17] AR-011 걸린 문장의 극성 판정 => J9 를 통과한 문장은 supported, 걸린 문장은 J9C 로 contradict / unsupported
+    #   => J9 때 만든 판단 입력(문장 + 인용 근거)을 그대로 쓰고 질문만 J9C 로 바꿔 yesno_many 한 번에 묶어 보냄
+    #   => J9C 가 실패하면 J9 결과는 그대로 두고 걸린 문장은 unsupported, degraded 에 'jev_polarity'
+    # -in : output = 3) 까지 채운 VerifyOutput (sentences · failed · jev_calls 를 고침)
+    # -in : items = J9 판단 입력 [(state, J9_QUESTION), …] — output.sentences 와 같은 순서
+    #------------------------------------------------------------------
+    async def _judge_polarity(self, output:VerifyOutput, items:list):
+        # 1) 통과 문장은 supported, 걸린 문장 자리만 모음
+        failed_indexes:list = []
+        for index, sentence_row in enumerate(output.sentences):
+            if sentence_row["ok"]:
+                sentence_row["polarity"] = "supported"
+                sentence_row["p_contradict"] = None
+            else:
+                failed_indexes.append(index)
+        if len(failed_indexes) == 0:          # 걸린 문장이 없으면 J9C 를 묻지 않음 (추가 호출 0)
+            return
+
+        # 2) 걸린 문장마다 같은 판단 입력 + J9C 질문
+        polarity_items:list = []
+        for index in failed_indexes:
+            state_text = items[index][0]                  # '문장: …\n\n근거:\n…' (J9 와 같은 입력)
+            polarity_items.append((state_text, J9C_QUESTION))
+
+        # 3) J9C 묶음 — 실패하면 미지지로 두고 degraded
+        try:
+            decisions = await self.decider.yesno_many(polarity_items)
+            output.jev_calls += len(polarity_items)
+        except PortError as e:
+            print(f'[error]Verify._judge_polarity=>{e}')
+            output.degraded.append("jev_polarity")
+            output.status = "degraded"
+            for index in failed_indexes:
+                output.sentences[index]["polarity"] = "unsupported"
+                output.sentences[index]["p_contradict"] = None
+            return
+
+        # 4) 문턱으로 나눔 — p_contradict ≥ contradict_threshold 면 contradict
+        for index, decision in zip(failed_indexes, decisions):
+            p_contradict = decision.p_true if decision.p_true is not None else 0.0
+            sentence_row = output.sentences[index]
+            sentence_row["p_contradict"] = p_contradict
+            if p_contradict >= self.cfg.contradict_threshold:
+                sentence_row["polarity"] = "contradict"
+                output.contradicted.append(sentence_row["text"])
+            else:
+                sentence_row["polarity"] = "unsupported"
 
     #------------------------------------------------------------------
     # asyncio 를 안 쓰는 쪽을 위해
