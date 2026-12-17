@@ -110,9 +110,12 @@ class DocParserWrapper:
     # -in : min_version = '0.5.0'
     # -in : chunk_options = 청킹 옵션 (설계서 4.1 SDP_OPEN.chunk) — tokenizer 는 절대경로
     # -option : ocr_options = OCR 옵션 (default={"enabled":True, "mode":"inline"})
+    # -option : call_ocr_options = 파싱 때마다 넘길 OCR 호출 옵션 (default=None → 안 넘김)
+    #           예: {"force_when": "missing_digits"} = 글자층에 숫자 빠짐 흔적("제 조제 항")이 있는 쪽을 OCR 해 채움
+    #           ([bong][2026-12-17] AR-013 2차 — 파서 0.4.0+ 호출 옵션, 0.7.0 README)
     #------------------------------------------------------------------
     def __init__(self, lib_path:str, binding_dir:str, min_version:str, chunk_options:dict,
-                 ocr_options:dict|None=None):
+                 ocr_options:dict|None=None, call_ocr_options:dict|None=None):
         assert os.path.isfile(lib_path), f'lib_path not found:{lib_path}'
         assert os.path.isfile(os.path.join(binding_dir, "struct_docparse.py")), f'binding not found:{binding_dir}'
         assert "tokenizer" in chunk_options, f'chunk_options.tokenizer is empty'
@@ -140,6 +143,19 @@ class DocParserWrapper:
 
         self.chunk_options = dict(chunk_options)
         self.options_hash = chunk_options_hash(chunk_options)
+
+        #==============================================================
+        # [bong][2026-12-17] AR-013 2차 — 파싱 때마다 넘길 OCR 호출 옵션 (missing_digits 등)
+        # => 켜면 청크 글이 바뀌므로 지문(options_hash)에 넣어, 켜고 끌 때 문서가 다시 색인되게 한다
+        #    (비어 있으면 지문은 예전과 같음 → 운영 DB 는 다시 색인되지 않음)
+        #==============================================================
+        self.call_ocr_options:dict = {}
+        if call_ocr_options:
+            self.call_ocr_options = dict(call_ocr_options)
+            hash_input = dict(chunk_options)
+            hash_input["_call_ocr"] = self.call_ocr_options     # 청킹 옵션 + 호출 OCR 옵션을 함께 지문으로
+            self.options_hash = chunk_options_hash(hash_input)
+        #==============================================================
         self.parser_name = f'struct_docparse {self.version_text.split()[0]}'   # 'struct_docparse 0.5.0'
 
     #------------------------------------------------------------------
@@ -167,7 +183,14 @@ class DocParserWrapper:
 
         try:
             # chunk=True : 열 때 정한 청킹 옵션 그대로
-            result = self.parser.parse(file_path, title=title, chunk=True)
+            #==============================================================
+            # [bong][2026-12-17] AR-013 2차 — 호출 OCR 옵션이 있으면 함께 넘김 (없으면 예전 호출 그대로)
+            #==============================================================
+            if self.call_ocr_options:
+                result = self.parser.parse(file_path, title=title, chunk=True, ocr=self.call_ocr_options)
+            else:
+                result = self.parser.parse(file_path, title=title, chunk=True)
+            #==============================================================
             parse_ms = (time.perf_counter() - start_time) * 1000
             return ParseOutcome(result=result, rc=0, error=None, parse_ms=parse_ms)
 

@@ -132,12 +132,22 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
 
     # 2) 부품 만들기 (포트 구현)
     recorder = make_recorder(config=config, enabled=not args.no_obs)
+    #==============================================================
+    # [bong][2026-12-17] AR-013 2차 — [parser] ocr_force_when = "missing_digits" 이면 파싱마다 넘김 (기본 "" = 안 넘김)
+    #==============================================================
+    call_ocr_options:dict = {}
+    ocr_force_when = config["parser"].get("ocr_force_when", "")
+    if ocr_force_when:
+        call_ocr_options["force_when"] = ocr_force_when                      # 지금 파서가 아는 값은 missing_digits 뿐
+        call_ocr_options["force_mode"] = config["parser"].get("ocr_force_mode", "fill")   # fill = 빠진 숫자 틈만 채움 | replace
+    #==============================================================
     parser = DocParserWrapper(
         lib_path=config["parser"]["lib_path"],
         binding_dir=config["parser"]["binding_dir"],
         min_version=config["parser"]["min_version"],
         chunk_options=config["parser"]["chunk"],
         ocr_options={"enabled": True, "mode": config["parser"].get("ocr_mode", "inline")},
+        call_ocr_options=call_ocr_options,     # [bong][2026-12-17] AR-013 2차
     )
     embed_config = config["embed"]
     embedder = BgeEmbedder(url=embed_config["url"], model=embed_config["model"], dim=embed_config["dim"],
@@ -148,6 +158,8 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
                             text_analyzer=mongo_config["text_analyzer"])
 
     print(f'*파서:{parser.version_text}')
+    if call_ocr_options:
+        print(f'*파싱 호출 OCR 옵션:{call_ocr_options}')     # [bong][2026-12-17] AR-013 2차
     print(f'*청킹 옵션 지문:{parser.options_hash}  임베딩:{embedder.model_name}  DB:{mongo_config["db"]}')
     print(f'*폴더:{roots}  force:{args.force}  prune:{indexer_config.prune}')
 
