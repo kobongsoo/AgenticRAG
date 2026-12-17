@@ -71,7 +71,7 @@ async def probe_item(pipeline:Pipeline, item:dict, set_name:str, history_count:i
 # 전체 실행 (v2 100 + 단어 불일치 75)
 #----------------------------------------------------------------------
 async def main():
-    config = load_config(os.path.join(AGENTIC_ROOT, "config.toml"))
+    config = load_config(os.path.join(AGENTIC_ROOT, "config", "config.toml"))   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     history_count = config["retrieve"].get("history_queries", 2)
     pipeline = Pipeline.from_config(config)
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)

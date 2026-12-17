@@ -45,7 +45,7 @@ from arag_parse.docparse import DocParserWrapper
 # 전역 변수들 선언
 #----------------------------------------------------------------------
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))           # .../AgenticRAG/finetune
-CONFIG_PATH = os.path.join(os.path.dirname(SCRIPT_DIR), "config.toml")
+CONFIG_PATH = os.path.join(os.path.dirname(SCRIPT_DIR), "config", "config.toml")   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
 DOC_EXTENSIONS = {".pdf", ".hwp", ".hwpx", ".doc", ".docx", ".txt", ".md"}   # 파싱할 파일 확장자
 UNIT_MIN_TOKENS = 40            # 이보다 짧은 근거 단위는 질문 만들기 대상에서 뺌 (머리말 · 쪽 번호 조각)
 # [bong][2026-12-04] 평가 문서 폴더 — 여기 있는 파일과 내용이 같은 학습 문서는 뺀다 (평가 점수 부풀림 방지)

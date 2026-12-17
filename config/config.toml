@@ -19,6 +19,10 @@ lib_path    = "../Struct-DocParse-OCR-rust/dist/struct_docparse-0.7.0-1feb569-ma
 binding_dir = "../Struct-DocParse-OCR-rust/dist/struct_docparse-0.7.0-1feb569-macos-arm64/bindings/python"           # struct_docparse.py (ctypes 바인딩) 가 있는 폴더 — sys.path 에 넣어 import
 min_version = "0.7.0"          # [bong][2026-12-07] 0.5.0 → 0.7.0 : 이보다 낮은 DLL 이면 시작할 때 오류 (옛 빌드를 잘못 가리키지 않게)
 ocr_mode    = "inline"         # inline = 파싱 안에서 바로 OCR (글자층 없는 PDF · 그림 파일) | deferred = 캐시만 보고 남은 쪽은 나중에 처리
+# [bong][2026-12-17] AR-013 2차 — 글자층에서 숫자가 빠진 쪽("제 조제 항")을 OCR 해 빈자리만 채움 (파서 0.4.0+ 호출 옵션)
+#   => "" = 끔(기본) | "missing_digits" = 켬. 켜면 청크 지문이 바뀌어 모든 문서가 다시 색인됨. 회사 문서에선 청탁 Q&A 1건만 해당(+140초)
+ocr_force_when = ""
+ocr_force_mode = "fill"        # fill = 빠진 숫자 틈만 채움(구조 유지) | replace = 그 쪽 본문을 OCR 글로 바꿈(제목 구조 사라짐)
 
 [parser.chunk]                 # 설계서 4.1 SDP_OPEN.chunk — 파서에 그대로 넘기는 청킹 옵션
 tokenizer = "models/bge-m3-ko/tokenizer.json"   # 임베딩 모델의 토크나이저로 토큰 수를 잰다 (임베딩 입력 한계와 맞추려고)
@@ -42,6 +46,10 @@ roots = ["dataset/회사문서", "dataset/회사문서_방해문서"]   # 색인
 card_chars = 300               # 문서 요약 카드 글자 수 (문서 제목 + 앞 청크들로 만든 카드 — 재검색 때 J8 문서 고르기 보기로 씀)
 prune = true                   # 폴더에서 사라진 문서를 색인에서 지움 (false 면 남겨 둠, CLI --no-prune 로도 끔)
 default_groups = ["all"]       # 아래 ACL 규칙에 안 걸리는 문서가 받을 열람 그룹
+# [bong][2026-12-16] AR-003 판 메타 — 색인 끝에 문서 제목(규정 이름 · 시행일)으로 같은 규정의 판을 묶어
+#   documents · chunks 에 version_group · valid_from · valid_to · superseded_by 를 씀 (판 2개 이상인 규정만, 나머지는 null)
+#   => 다시 색인하지 않고 채우려면: .venv/bin/python -m arag_app versions --apply
+version_meta = true
 
 [index.acl]                    # 폴더(앞부분) → 볼 수 있는 그룹 (가장 길게 맞는 규칙 하나만 적용)
 "dataset/회사문서"  = ["all"]       # 평가 문서 — 모두 열람
@@ -49,6 +57,7 @@ default_groups = ["all"]       # 아래 ACL 규칙에 안 걸리는 문서가 �
 "dataset/회사문서_새판" = ["all"]       # [bong][2026-12-01] 새 판 규정 4개 (온톨로지 평가 전용, --db agentic_rag_onto 에만 색인 — 온톨로지통합 설계서 9.1)
 "dataset/_okf_stage" = ["all"]    # [bong][2026-12-09] OKF 펼친 개념 (index-okf, 별도 DB 에만)
 "dataset/정부문서" = ["all"]       # [bong][2026-12-02] 정부 · 공공 문서 27개 (새 문항 E1 평가 전용, --db agentic_rag_gov 에만 색인 — 운영 DB 에 넣지 않음)
+"dataset/KoPub_VDR" = ["all"]      # [bong][2026-12-17] AR-013 KoPub-VDR 공개 공공문서 361개 (--db agentic_rag_kopub 에만 색인 — 운영 DB 에 넣지 않음)
 
 #----------------------------------------------------------------------
 # [bong][2026-12-09] OKF 번들 색인 (OKF/plan/OKF_AgenticRAG_설계서_20261209.md 5장)
@@ -115,6 +124,10 @@ db  = "agentic_rag_sdp07"      # 데이터베이스 이름 (chunks · docs 컬�
 vector_index = "chunks_vec"    # 벡터 검색 인덱스 이름 ($vectorSearch)
 text_index   = "chunks_text"   # 전문(키워드) 검색 인덱스 이름 ($search)
 text_analyzer = "lucene.korean"   # 전문 인덱스의 분석기 — 한국어 형태소 분석 (4.3.5 측정으로 정함)
+# [bong][2026-12-16] AR-009 전문(BM25) 분석기 변형 — nori(지금 그대로) | nori+bigram | bigram | kiwi
+#   => nori 밖의 변형은 그 인덱스를 만든 시험 DB 에서만 (index-text-variant). 측정 결과 Nori 유지
+#      (report/리랭커생략_BM25분석기_평가보고서_20261216.md)
+text_variant = "nori"
 
 [obs]                          # 15장 — 실행 기록(관측). 질문 · 색인마다 무엇을 했는지 MongoDB 에 남긴다
 uri = ""                       # 기록용 MongoDB 주소 — 비우면 [mongo].uri 를 그대로 씀
@@ -126,6 +139,16 @@ flush_sec = 1                  # 기록을 모아서 몇 초마다 MongoDB 에 �
 flush_batch = 200              # 이만큼 쌓이면 시간이 안 돼도 바로 씀
 queue_max = 10000              # 쓰기 대기 큐 상한 — 넘으면 버리고 dropped 수를 올림 (답변 처리를 막지 않으려고)
 spool_dir = "logs"             # MongoDB 장애 시 obs-YYYYMMDD.jsonl 로 파일에 대신 씀
+
+# [bong][2026-12-16] AR-005 표준 관측 내보내기 — MongoDB 기록은 그대로 두고 OTLP(HTTP) 로 사본을 보냄 (Jaeger · Langfuse 등)
+#   => 켜려면 opentelemetry 선택 설치 : uv pip install opentelemetry-sdk==1.46.1 opentelemetry-exporter-otlp-proto-http==1.46.1
+#   => 원문(질문 · 답 · 프롬프트) 포함 여부는 위 [obs].level 을 따름 (full 일 때만)
+#   => 개발용 수신기 : docker compose -f docker/otel/docker-compose.yml up -d → 화면 http://localhost:16686
+[obs.otel]
+enabled = false                # 기본 끔 — 꺼져 있으면 opentelemetry 를 import 조차 하지 않음
+endpoint = "http://localhost:4318/v1/traces"   # OTLP HTTP 수신 주소 (Jaeger 4318 · Collector 경유 4319 · Langfuse …/api/public/otel/v1/traces)
+service_name = "agentic-rag"   # 수신기 화면에 보이는 서비스 이름
+headers = {}                   # 인증 머리글 (Langfuse 면 { Authorization = "env:LANGFUSE_OTEL_AUTH" } 처럼 — 비밀값은 env: 로)
 
 #======================================================================
 # [bong][2026-12-01] 2단계 — 질문 답하기 (simple 경로: Retrieve → Analyze → Generate)
@@ -144,6 +167,29 @@ history_queries = 2            # 검색 질의에 붙일 이전 사용자 질문
 #   => 측정: v2 후속 25문항 J_FOLLOW 최소 0.238 (0.2 에서 놓침 0) · 주제 바뀐 쌍 225개 중 0.2 이상 23개 (10%)
 history_mode = "follow_up"
 follow_up_threshold = 0.2      # J_FOLLOW 가 이 이상이면 앞 질문을 붙임 (0~1, 낮출수록 더 자주 붙임 — 0.3 이면 후속 3개 놓침)
+# [bong][2026-12-16] AR-003 판 필터 — 같은 규정의 옛 판 · 새 판이 함께 색인돼 있을 때 기준일에 유효한 판만 검색
+#   current = 기본 (질문에 "2020년" 같은 날짜가 있으면 그 날 기준, "예전과 뭐가 바뀌었어?" 같은 판 비교면 모든 판)
+#   all     = 판 필터 끔 (예전 동작)
+#   => 판 메타가 없는 DB(versions --apply · index 전)에서는 저절로 꺼진다 (시작 때 경고 한 줄)
+version_filter = "current"
+# 판 상태를 볼 기준일 'YYYY-MM-DD' — 비우면 [graph].today, 그것도 비면 질의 시점의 오늘 (운영은 비워 둔다)
+#   => 평가는 [eval.version_today] 로 평가셋 날짜에 고정한다 (여기에 날짜를 쓰면 시작 때 경고 — 새 판이 영영 현행이 안 됨)
+version_today = ""
+# [bong][2026-12-16] AR-009 nori+bigram 변형일 때 갈래 점수에 곱할 값 (text_variant = "nori+bigram" 일 때만 씀)
+# text_weights = { nori = 1.0, bigram = 0.3 }
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-009 리랭커 생략 — 주 질의의 갈래 정보(벡터 · BM25 순위 · 점수)로 규칙이 맞으면 리랭커를 건너뜀
+#   rule : rrf_gap(RRF 1 · 2위 상대 차이 — 외부 자료 방식, 비교용) | vec_gap(벡터 1 · 2위 점수 차이)
+#          | branch_agree(두 갈래 상위 agree_k 중 agree_m 개 이상 같음) | vec_gap_and_agree(둘 다)
+#   => 측정(US1 · US2) 결과 채택 안 함 — 기본 끔 그대로 (report/리랭커생략_BM25분석기_평가보고서_20261216.md)
+#----------------------------------------------------------------------
+[retrieve.adaptive_rerank]
+enabled = false                # true 면 규칙이 맞는 질문에서 리랭커를 건너뜀 (검색 RRF 순서 그대로 상위 rerank_top)
+rule = "vec_gap_and_agree"     # 위 4가지 중 하나
+threshold = 0.01               # rrf_gap · vec_gap 문턱 (vec_gap 점수는 (1+cos)/2 라 0.01 = 코사인 0.02) — 전체 평가로 잰 값
+agree_k = 1                    # 두 갈래 상위 몇 개를 비교할지 (1 = 벡터 1위가 전문 1위와 같은지)
+agree_m = 1                    # 그중 몇 개 이상 같으면 '일치'
 
 #----------------------------------------------------------------------
 # [bong][2026-12-11] 세 갈래 검색 — 원본 벡터 + 원본 BM25 + OKF 개념 (arag_adapters/multi_search.py)
@@ -188,6 +234,14 @@ conflict = 0.6                 # J5 이상이면 두 근거가 상충
 sufficient = 0.5               # J6 이상이면 근거가 답하기에 충분
 missing = 0.5                  # J7 미만이면 진짜 빠짐 (재검색할 거리)
 route_second = 0.05            # J8 2위 문서 확률이 이 이상이면 2위 문서도 검색 범위에 넣음
+
+# [bong][2026-12-16] AR-008 Jev 확률 보정표 — 판정별 온도 스케일링 · Platt (eval jev-calib --fit 으로 만듦)
+#   => 켜면 Jev 의 0.6 이 "실제로 60% 맞음" 이 되도록 확률을 고쳐서 블록에 넘김 (obs 에는 원래 · 보정 확률 함께)
+#   => 보정표 모델 이름이 [jev].model 과 다르면 경고 후 원래 확률, 판정 질문 문구가 바뀌면 그 판정만 보정 안 함
+#   => 보정 적용과 문턱 재확정은 같은 릴리스에서 (켜면 [jev.thresholds] 의 의미가 "보정된 확률 기준"으로 바뀜) — 그 전엔 false
+[jev.calibration]
+enabled = false                # true 면 아래 보정표를 적용 (기본 끔)
+file = "config/jev_calibration/jev-v4-q4_k_m.json"   # 모델 판이 바뀌면 새 파일로 (프로젝트 폴더 기준 상대경로)
 
 [analyze]                      # 6.3 — 검색된 청크를 Jev 로 걸러 근거로 만듦. 문턱값은 [제안], 11장 보정 전
 drop = 0.2                     # J2(관련 있나) 미만 청크는 버림
@@ -302,10 +356,67 @@ evalset_mismatch = "dataset/eval/evalset_mismatch.jsonl"  # 단어 불일치 평
 #                     (운영 DB 에 doc2 새 판을 넣으면 v2 정답이 틀린 것이 됨 — Plan/AgenticRAG_온톨로지통합_설계서_20261201.md 9.1)
 evalset_onto = "dataset/eval/evalset_ontology_v1.jsonl"
 evalset_gov = "dataset/eval/evalset_gov_v1.jsonl"       # [bong][2026-12-02] 정부문서 새 문항 (E1, 과적합 확인용) — --db agentic_rag_gov 에서만 (doc3 를 함께 색인한 DB)
+evalset_multi = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 다항목 질문 20문항 ("A와 B, C" 형, AR-001 클레임 판정 측정용, Claude 작성) — 운영 DB 에서
+evalset_spacing = "dataset/eval/evalset_spacing_v1.jsonl"   # [bong][2026-12-16] AR-009 띄어쓰기 8 · 고유명사 6 · 조사 3 · 오타 3 (v2 문항 근거 재사용, Claude 작성) — 운영 DB(복사본)에서
+# [bong][2026-12-17] AR-013 KoPub-VDR 페이지 검색 평가 (eval kopub-import 가 만듦, CC BY-SA 4.0 · 공공누리 1유형 원본) — 전용 DB 에서만
+evalset_kopub = "dataset/eval/evalset_kopub_v1.jsonl"
+kopub_db = "agentic_rag_kopub"     # 이 이름(또는 + '_꼬리', 예: _smoke · _ocr)이 아니면 eval search --set kopub 을 거부 (운영 DB 보호)
 judge_guide_onto = "eval/ac_judge_guide_onto.md"          # [bong][2026-12-01] 온톨로지 유형 판정 지침 (기본 지침 eval/ac_judge_guide.md 에 더해 읽음)
 runs_dir = "eval/runs"         # 결과 (평가셋 질문 · 답이 들어 있어 git 제외)
+judge_input = "answer"         # [bong][2026-12-17] AR-014 AC 판정 입력 방식 — answer = 답만 (지금까지 모두), answer_evidence = 답 + 최종 근거 글
 doc_prefix = "dataset/"        # 평가셋 doc_paths 앞에 붙여 색인 path 와 맞춤
 distractor_prefix = "dataset/회사문서_방해문서/"   # 방해 문서 폴더 — 검색 결과에 이 폴더 문서가 몇 개 섞였는지 셈
+save_evidence_text = true      # [bong][2026-12-16] AR-005 결과 줄에 최종 근거 글 저장 (eval ragas 가 읽음, 문항당 수 KB)
+
+# [bong][2026-12-17] AR-013 KoPub-VDR 페이지 지표
+[eval.kopub]
+page_ks = [1, 3, 5]            # 페이지 Recall 을 낼 k (논문 표와 같음)
+page_match = "any"             # 정답 쪽이 여럿이면 any = 하나라도 / all = 모두 (KoPub 은 문항마다 정답 쪽 1개)
+docs_dir = "dataset/KoPub_VDR/docs"   # 변환 PDF 폴더 (색인 대상) — OCR 우선 변환은 다른 폴더로
+diag_k = 3                     # kopub-diag 에서 "놓침" 으로 볼 k (spec SC-004 가 Recall@3 기준)
+diag_metric = "page_recall"    # 놓침 판정 지표 — page_recall(청크 k개 기준, spec 정의) | page_unit_recall(쪽 k개, 논문과 같은 단위)
+
+# [bong][2026-12-16] AR-005 RAGAS 채점 모델 — 답변 모델([llm])과 달라야 함 (같으면 eval ragas 가 거부)
+#   => 기본값 없음 : url · model 을 비워 두면 eval ragas 가 안내 후 종료. 예) 27B 판을 8090 에 띄워 채점
+#      url = "http://127.0.0.1:8090/v1/chat/completions"
+#      model = "mlx-community/Qwen3.8-27B-4bit"   # 서버 --model 값과 글자까지 같게
+#   => 임베딩은 [embed] 를 그대로 씀, 채점 중 judge · embed 밖 주소로 나가는 연결은 막힘
+[eval.ragas.judge]
+url = ""                       # 채점 서버 채팅 API 주소 (OpenAI 호환 로컬)
+model = ""                     # 채점 모델 이름
+allow_self_judge = false       # true 면 답변 모델과 같아도 돌림 (보고서에 '자기 채점 — 참고만')
+concurrency = 1                # 동시에 채점할 문항 수 (Mac 한 대 mlx 서버면 1)
+timeout_sec = 300              # 채점 요청 하나의 제한 시간(초)
+max_tokens = 2048              # 채점 응답 최대 토큰
+
+# [bong][2026-12-16] AR-003 평가셋별 판 기준일 고정 — 실행 날짜가 바뀌어도 같은 판이 걸러지게 (재현성, spec SC-004)
+#   => [retrieve].version_today 나 --override retrieve.version_today=… 를 주면 그 값이 먼저
+# [bong][2026-12-16] AR-008 eval jev-calib · jev-drift — 없으면 코드 기본값
+[eval.calib]
+out_dir = "eval/calib"                     # 성적표 · 표본 · 도표 · 보정표 결과 폴더 (git 제외)
+split_file = "eval/runs/split.json"        # 보정용 30% · 측정용 70% v2 문항 분할 (12-01 보정 때 쓴 것)
+split_seed = 7                             # 분할 파일에 없는 문항(multi 등)을 나눌 고정 시드
+calib_ratio = 0.3                          # 시드로 나눌 때 보정용 비율
+doc_dbs = ["agentic_rag_gov07"]            # J2 라벨용 청크 글을 찾을 추가 색인 DB (gov 평가 DB, 읽기만)
+j7_testset = "../Scout/work/jev/j7_testset.jsonl"   # J7 라벨 시험지 (Claude gold 40건) — 비우면 J7 은 라벨 없음
+alphas = [0.05, 0.10, 0.15, 0.20]          # [bong][2026-12-17] AR-012 jev-calib --conformal 목표 미지지 비율 목록 (J9 문턱 · 거래표 행)
+
+# [bong][2026-12-17] AR-014 eval compare · agree — 두 결과의 AC 차이가 진짜인지 (없으면 코드 기본값)
+[eval.compare]
+rounds = 1000                  # 문항 단위 쌍대 부트스트랩 다시 뽑기 횟수
+seed = 0                       # 다시 뽑기 시드 (같은 입력이면 늘 같은 숫자)
+alpha = 0.05                   # 0.05 → 95% 구간
+min_items = 20                 # 공통 문항이 이보다 적으면 "표본 부족" 경고
+min_type_items = 10            # 유형별 문항이 이보다 적으면 그 유형 판정은 "표본 부족"
+max_missing_ratio = 0.3        # 한쪽에만 있는 문항 비율이 이보다 크면 비교 거부 (--force 면 경고만)
+require_sign_p = false         # true 면 "채택 가능 / 악화" 에 부호 검정 p < alpha 도 함께 요구 (false = 95% 구간만 — spec FR-004)
+min_kappa = 0.6                # 판정자 일치도 κ 가 이보다 낮으면 "판정 불안정" 경고
+default_judge = "claude"       # 꼬리표 없는 verdicts 파일의 판정자 이름 (eval agree --judges claude,qwen4)
+fact_match_min = 0.35          # 일치도: 두 판정자의 사실 문장을 같은 사실로 볼 글자 2-gram 겹침 문턱
+out_dir = "eval/compare"       # 결과 폴더 (git 제외)
+
+[eval.version_today]
+onto = "2026-12-01"            # 온톨로지 평가셋 기준일 (문항 as_of 대부분이 이 날 — 동호회 · 교통비 2025판이 현행)
 
 #======================================================================
 # [bong][2026-12-01] 3단계 — complex 경로 (Summarize · Aggregate · Reason · 되돌이)
@@ -326,7 +437,12 @@ distractor_prefix = "dataset/회사문서_방해문서/"   # 방해 문서 폴�
 #url = "http://127.0.0.1:8085/v1/chat/completions"   # [bong][2026-12-10] Mac qwen4 서버 ([llm] 과 같은 서버)
 #model = "/Volumes/데이터/model/qwen4-35b-a3b-reap25-ssd"   # [llm].model 과 글자까지 같아야 함  # [bong][2026-12-12] REAP 25% 판
 url = "http://127.0.0.1:8087/v1/chat/completions"   # [bong][2026-12-15] Scout 학생 서버 (8086 은 RPA TTS 와 겹쳐 8087)
-model = "/Volumes/데이터/model/scout-0.8b-sum"   # [bong][2026-12-15] 8087 서버 --model 과 글자까지 같아야 함
+# [bong][2026-12-15] scout-0.8b BF16 → Q4 판으로 바꿈 — v2 0.836 대 0.842 (구간 안), complex 요약 1.67 → 0.96초, 서버 메모리 2.1 → 0.95GB
+#   => 근거 : Scout/report/Scout_요약모델평가_보고서_20261215.md 16절, 되돌리려면 아래 Q4 줄을 지우고 BF16 줄을 살린 뒤 8087 도 BF16 으로 다시 띄움
+#model = "/Volumes/데이터/model/scout-0.8b-sum"   # [bong][2026-12-15] BF16 판 (8087 서버 --model 과 글자까지 같아야 함)
+#model = "/Volumes/데이터/model/scout-0.8b-sum-q4"   # [bong][2026-12-15] 1차 Q4 판 (되돌리려면 이 줄을 살리고 아래 줄을 주석 처리 + launchd 경로도 되돌림)
+# [bong][2026-12-16] 2차 Q4 판으로 바꿈 — v2 0.843 (1차 Q4 0.836), gov 0.740 (1차 Q4 0.744), 잘림 적음 (보고서 15절)
+model = "/Volumes/데이터/model/scout-0.8b-r2-sum-q4"   # [bong][2026-12-16] 8087 서버 --model 과 글자까지 같아야 함
 concurrency = 2                # [bong][2026-12-10] Mac 한 대라 [llm] 과 같게 2
 temperature = 0                # 0 = 늘 같은 요약 (평가 재현용)
 json_schema = false            # [bong][2026-12-10] 8085 는 json_schema 를 못 받음 → 프롬프트로 JSON 을 요구
@@ -355,6 +471,10 @@ time_budget_complex = 25       # 초 — 라운드 시작 전 확인, 넘으면 
 min_claim_overlap = 0.3        # [bong][2026-12-01] J5 상충 후보: 숫자 뺀 낱말 겹침 이 이상인 쌍만 (0~1, 관계없는 쌍까지 J5 를 부르지 않으려고)
 use_summarize = true           # [bong][2026-12-01] 단계 제거 실험(11.3-2)용 — false 면 Summarize 없이 원문
 use_aggregate = true           # false 면 사실 합치기 · 주제 묶기 · 상충 판정 없이
+# [bong][2026-12-16] AR-001 클레임 단위 충분성 판정 · 표적 재검색 (specs/AR-001-claim-sufficiency-replan)
+claim_mode = "off"             # off(예전 J6 · J7 만) | facts(사실 클레임마다 J6C, 질문 열거 항목은 J7 → 부족한 것만 재검색)
+claim_threshold = 0.5          # 클레임 확률이 이 미만이면 부족 → missing (0~1, AR-008 보정 전 초기값)
+max_claims = 6                 # 한 번에 판정할 클레임 상한 (batch 1회 — 많을수록 Jev 호출 · 지연 증가). 중복 합치기는 min_claim_overlap 사용
 
 #======================================================================
 # [bong][2026-12-01] 4단계 — Adaptive 경로 (J0 · J1 · J4) · Verify (J9)
@@ -380,6 +500,9 @@ retry_order = "rank"           # [bong][2026-12-01] 재시도 근거 순서 rel(
 enabled = true                 # false 면 검증을 건너뜀 (J9 호출 없음)
 action = "mark"                # mark(기록만) | regenerate(걸린 문장 빼고 1회 다시) | delete(그래도 걸리면 지움)
                                # => J9 가 맞는 답의 문장도 8% 를 걸러 내서 기본은 mark (5단계에서 보정)
+# [bong][2026-12-17] AR-011 걸린 문장의 극성 — 근거와 모순(contradict)인지 근거에 없음(unsupported)인지 (표시만, action 은 그대로)
+polarity = false               # true 면 J9 에 걸린 문장에만 J9C "이 문장은 근거와 모순되는가?" 를 더 물음 (기본 끔 = 예전과 같음)
+contradict_threshold = 0.5     # J9C 이 이상이면 모순 (보정 전 초기값 — report/모순판정_J9C_평가보고서 참고)
 
 #======================================================================
 # [bong][2026-12-02] 온톨로지 그래프 (Plan/AgenticRAG_온톨로지통합_설계서_20261201.md 6.6)
@@ -411,3 +534,36 @@ max_tokens = 4000               # 추출 출력 상한 — [bong][2026-12-02] 25
 merge = true                    # 비슷한 엔티티 합치기 (임베딩 + Jev)
 merge_cosine = 0.92             # 합칠 후보: 같은 타입 · 이름 임베딩 코사인 이 이상
 merge_jev = 0.85                # 합침: Jev "같은 대상인가" 확률 이 이상 — [bong][2026-12-02] 0.7 → 0.85 (퇴직금↔퇴직연금 0.72 · 가족돌봄휴직↔휴가 0.80 · 임직원↔임원 0.74 를 잘못 합침, 맞는 쌍은 0.90 안팎)
+
+#----------------------------------------------------------------------
+# [bong][2026-12-17] AR-004 판끼리 상충할 때 시점 안내 (US1 — LLM 호출 없음, AR-003 판 메타가 있어야 동작)
+# - 상충(J5) 두 사실이 같은 규정의 다른 판에서 왔으면 [상충] 줄 다음에 '(판) 2011-06-01 시행 · 대체된 이전 판(~2025-03-31) ↔ 2025-04-01 시행 · 현행'
+# - 절이 없거나 conflict_note = false 면 예전과 같은 프롬프트 (사용설명서 report/판상충_시점안내_사용설명서_20261217.md)
+#----------------------------------------------------------------------
+[versions]
+conflict_note = true            # 같은 규정의 다른 판끼리 상충이면 시행일 · 판 상태를 덧붙임 (끄면 예전과 같음)
+conflict_policy = "current_first"   # current_first = 현행 판 값으로 답하고 다른 판은 '이전 기준' 으로 | ask = 판 줄만 붙이고 지시 없음
+
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-007 MCP 서버 (python -m arag_app mcp) — stdio, 도구 ask · search · get_source
+# - 그룹 우선순위 : --groups > 환경변수 ARAG_MCP_GROUPS > groups (1단계 ACL 은 보기 범위 설정이지 보안 경계가 아님)
+# - 그룹이 ["all"] 이 아니면 ACL 미지원 경로([retrieve.okf] · [okf] · [graph] · 모르는 enabled 절)를 끄고 벡터 + BM25 로만 검색
+#   => 응답 status.acl_degraded 와 시작 로그(stderr)에 끈 경로를 적음. strict_acl = true 면 그런 설정일 때 시작 거부
+#----------------------------------------------------------------------
+[mcp]
+groups = ["all"]               # 서버 보기 범위 기본값 (공개 문서 그룹 "all" 만)
+include_public = true          # true 면 준 그룹에 "all"(공개 문서)을 늘 더함 — 인사팀도 공개 규정은 봐야 해서
+default_mode = "auto"          # ask 의 mode 를 안 줬을 때 — auto(Jev 라우팅이 simple · complex 고름) | simple | complex
+time_budget_sec = 45           # ask 한 번 시간 예산(초) — MCP 클라이언트 제한(보통 60초)보다 작게
+fallback_reserve_sec = 15      # auto · complex 가 (예산 - 이 값) 을 넘기면 끊고 simple 로 다시 답함 (status.state = "fallback")
+default_top_k = 5              # search 의 top_k 를 안 줬을 때 개수
+max_top_k = 20                 # search 의 top_k 상한
+max_text_chars = 1500          # ask 근거 · search 결과 글 앞부분 글자 수 상한 (클라이언트 컨텍스트 낭비 방지)
+source_max_chars = 8000        # get_source 원문 글자 수 상한 (넘으면 자르고 truncated = true)
+strict_acl = false             # true = 그룹 제한 + ACL 미지원 경로 설정이면 시작 거부 (CLI --strict-acl 도 같음)
+
+# [bong][2026-12-16] AR-010 답변 스트리밍 (specs/AR-010-streaming-answer) — CLI ask · chat 에서 답을 만들어지는 대로 흘려 찍기
+#   => [bong][2026-12-17] 기본 켬(사용자 결정). 켜면 근거 목록 → 답이 글자 단위로 → 끝에 상세. --stream · --no-stream 이 이 값보다 우선
+#   => 평가(eval run) · MCP 는 이 값과 상관없이 스트리밍을 안 씀 (eval run --stream-check 만 예외 — 확인용)
+[cli]
+stream = true                  # true = ask · chat 기본 스트리밍, false = 지금처럼 한 번에

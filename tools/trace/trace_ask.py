@@ -88,7 +88,7 @@ async def main():
     mode = sys.argv[2]
     out_path = sys.argv[3]
 
-    config = load_config(os.path.join(AGENTIC_ROOT, "config.toml"))
+    config = load_config(os.path.join(AGENTIC_ROOT, "config", "config.toml"))   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     if len(sys.argv) == 5:
         config["mongo"]["db"] = sys.argv[4]          # [bong][2026-12-10] CLI --db 와 같은 방식 (예: agentic_rag_okf)
     pipeline = Pipeline.from_config(config)

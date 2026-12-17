@@ -42,7 +42,7 @@
 #          [bong][2026-12-02] 온톨로지 1단계 (온톨로지통합 설계서 5.5)
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto build [--force] [--doc 경조사] [--llm small]
 #          .venv/bin/python -m arag_app --db agentic_rag_onto onto status | show 대표이사 | export --out eval/kg/kg.jsonl
-# - 공통 옵션 : --config 경로 (default=./config.toml), --db 서비스 DB 이름 바꾸기
+# - 공통 옵션 : --config 경로 (default=./config/config.toml), --db 서비스 DB 이름 바꾸기
 #----------------------------------------------------------------------
 import argparse
 import asyncio
@@ -64,7 +64,7 @@ from arag_adapters import BgeEmbedder, MongoIndexStore, MongoRecorder, ObsWriter
 from arag_core.recorder import NOOP_RECORDER
 from arag_parse import DocParserWrapper, Indexer, IndexerConfig
 
-from .config import DEFAULT_CONFIG_NAME, load_config
+from .config import CONFIG_DIR_NAME, DEFAULT_CONFIG_NAME, load_config   # [bong][2026-12-16] CONFIG_DIR_NAME 추가
 from .evaluate import make_packets, report, run_eval, run_search_compare, score_ac   # [bong][2026-12-01] 2단계 평가
 from .evaluate import run_eval_nav     # [bong][2026-12-09] OKF 목차 · 링크 탐색 평가 (okf_nav)
 from .evaluate import SET_NAMES     # [bong][2026-12-01] 평가셋 이름 (온톨로지 평가셋 onto 추가)
@@ -1347,8 +1347,9 @@ async def run_onto_command(config:dict, args)->int:
 #----------------------------------------------------------------------
 def build_arg_parser()->argparse.ArgumentParser:
     arg_parser = argparse.ArgumentParser(prog="agentic-rag", description="AgenticRAG CLI")
-    arg_parser.add_argument("--config", default=os.path.join(os.getcwd(), DEFAULT_CONFIG_NAME),
-                            help="설정 파일 (default=./config.toml)")
+    # [bong][2026-12-16] 기본 설정을 config/ 폴더로 옮김 => ./config/config.toml (이름만 주면 config/ 안에서 찾음)
+    arg_parser.add_argument("--config", default=os.path.join(os.getcwd(), CONFIG_DIR_NAME, DEFAULT_CONFIG_NAME),
+                            help="설정 파일 (default=./config/config.toml, 이름만 주면 config/ 안에서 찾음)")
     arg_parser.add_argument("--db", default=None, help="서비스 DB 이름 바꾸기 (예: agentic_rag_eval)")
     commands = arg_parser.add_subparsers(dest="command", required=True)
 

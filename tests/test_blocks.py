@@ -317,7 +317,7 @@ def test_config_toml_prompt_equals_g2():
     from arag_generate import PROMPTS, Generate, GenerateConfig
 
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    config_path = os.path.join(project_root, "config.qwen38.toml")
+    config_path = os.path.join(project_root, "config", "config.qwen38.toml")   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     with open(config_path, "rb") as f:
         generate_config = tomllib.load(f)["generate"]                               # config.local.toml 은 빼고 원본만
     block = Generate(llm=object(), cfg=GenerateConfig(system_prompt=generate_config["system_prompt"],
@@ -332,7 +332,7 @@ def test_config_toml_prompt_is_q2():
     from arag_generate import PROMPTS, Generate, GenerateConfig
 
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    with open(os.path.join(project_root, "config.toml"), "rb") as f:
+    with open(os.path.join(project_root, "config", "config.toml"), "rb") as f:   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
         config = tomllib.load(f)
     generate_config = config["generate"]
     block = Generate(llm=object(), cfg=GenerateConfig(system_prompt=generate_config["system_prompt"],

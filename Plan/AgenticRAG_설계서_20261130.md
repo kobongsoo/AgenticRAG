@@ -1050,12 +1050,12 @@ AgenticRAG/
 **평가 문서 세트 (2026-11-30 확인)**
 - 원본: DecideRAG 의 문서 폴더 `D:\Project\Q&A\dataset\doc` (Windows PC, DecideRAG `config.toml` `[paths] doc_dir`). **이 Mac(`/Volumes/데이터`)에는 없다** — 복사해 와야 한다.
 - 평가셋 175문항(v2 100 + 단어 불일치 75)이 가리키는 문서는 **18개(D01~D18)** 다. D 번호는 프로토타입이 파일 이름 순서로 붙인 번호라 실제 파일 이름과의 대응표가 필요하다. 청크 id(`D01#000`)도 옛 청커 기준이라 쓸 수 없다 — DecideRAG 처럼 **근거 인용문(`quote`)이 문맥에 들어갔는지**로 채점한다(`DecideRAG/eval/run_eval.py` `evidence_ratio`).
-- **완료 (2026-11-30):** ① 문서 18개를 `AgenticRAG/dataset/doc/` 에 둠 ② 평가셋을 `AgenticRAG/dataset/eval/` 로 복사(`evalset_v2.jsonl` 100 · `evalset_mismatch.jsonl` 75). 원래 필드는 그대로 두고 문항에 `doc_paths`, 근거마다 `doc_id` · `doc_path` 를 더함(경로는 `dataset/` 기준, 예: `doc/03.경조사지원규정_12.01.01.doc`) ③ `dataset/eval/docs_manifest.json` 에 `D번호 → 파일 이름 · 경로 · 형식 · 크기 · sha256 · 문항 수`.
+- **완료 (2026-11-30):** ① 문서 18개를 `project/dataset/doc/` 에 둠 ② 평가셋을 `project/dataset/eval/` 로 복사(`evalset_v2.jsonl` 100 · `evalset_mismatch.jsonl` 75). 원래 필드는 그대로 두고 문항에 `doc_paths`, 근거마다 `doc_id` · `doc_path` 를 더함(경로는 `dataset/` 기준, 예: `doc/03.경조사지원규정_12.01.01.doc`) ③ `dataset/eval/docs_manifest.json` 에 `D번호 → 파일 이름 · 경로 · 형식 · 크기 · sha256 · 문항 수`.
   - 대응 확인 방법: v2 근거 인용문 174개를 각 문서 글(doc·docx·pptx 는 struct_docparse 0.4.0, PDF 는 macOS PDFKit)과 대조. **D 번호 = 파일 이름 정렬 순서와 1:1로 일치**했고, D15 의 3개만 PDF 줄바꿈 때문에 통째 일치가 안 됐으나 앞뒤 부분이 같은 문서에서 확인됨.
   - 남은 일: 평가 전에 이 18개(+ 방해 문서)만 별도 색인 이름으로 색인. PDF 3개(D03 · D14 · D15)는 macOS 용 pdfium 을 넣은 뒤 Mac 에서도 읽힌다(4.1, 2026-11-30).
 - 새 40문항용 문서: 상충 근거 문항은 struct_docparse 시험에서 확인된 사본·개정 쌍(`14.유형자산관리지침_19.03.29` ↔ `58_유형자산 관리 지침-2019.03.29-변경안`, `36_연구소안전관리규정_모코엠시스` ↔ `연구소안전관리규정`)을 쓴다. 이 문서들이 위 폴더에 있는지 확인하고, 없으면 SimpleRAG 샘플에서 가져온다.
 
-**방해 문서 세트 (2026-12-01 확인)** — `AgenticRAG/dataset/doc1/` 9개, 26MB. 평가 문서(사내 규정)와 다른 공공기관 문서라 정답은 없고, 색인에 섞어 검색을 실제처럼 어렵게 만든다.
+**방해 문서 세트 (2026-12-01 확인)** — `project/dataset/doc1/` 9개, 26MB. 평가 문서(사내 규정)와 다른 공공기관 문서라 정답은 없고, 색인에 섞어 검색을 실제처럼 어렵게 만든다.
 - 구성: hwp 3 (제안요청서 2 · 개인정보보호법 보도자료) · hwpx 2 (개인정보 보도자료) · pdf 4 (보안 솔루션 · XR · 디지털콘텐츠 품목보고서, AI 브리프).
 - struct_docparse 0.5.0 (Mac) 로 9/9 파싱 성공, 15.7초. **hwp 는 구조 파서가 없어 `format: "legacy"` 평문**(제목 경로는 붙음), hwpx · pdf 는 블록. PDF 글에 공백 두 칸이 섞인다 → 정리하면 청크 글이 바뀌어 파서 `hash`(임베딩 캐시 키)와 어긋나므로 1단계에서는 그대로 두고, 2단계 검색 비교에서 영향을 보고 정한다.
 - **색인 완료 (2026-12-01, 1단계):** 27개 → 청크 2,290(평가 810 + 방해 1,480) · 절 323, 76초 — `doc/색인_1단계_20261201.md`.

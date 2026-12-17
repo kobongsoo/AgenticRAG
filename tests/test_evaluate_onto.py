@@ -111,7 +111,7 @@ def test_make_packet_shape():
 # 실제 온톨로지 평가셋 — 26문항, 경로는 doc2 (sample4 아님), 판정 대상 2개, 문서 파일이 있음
 #----------------------------------------------------------------------
 def test_onto_evalset_file():
-    config = load_config(os.path.join(AGENTIC_ROOT, "config.toml"))
+    config = load_config(os.path.join(AGENTIC_ROOT, "config", "config.toml"))   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     evalset_path = os.path.join(AGENTIC_ROOT, config["eval"]["evalset_onto"])
     if not os.path.isfile(evalset_path):
         return      # dataset/ 은 git 밖 — 평가셋이 없는 곳에서는 건너뜀

@@ -49,7 +49,7 @@ def collect_known()->dict:
 def main():
     name = sys.argv[1]
     batches = int(sys.argv[2]) if len(sys.argv) > 2 else 3
-    config = load_config(os.path.join(AGENTIC_ROOT, "config.toml"))
+    config = load_config(os.path.join(AGENTIC_ROOT, "config", "config.toml"))   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     rows:list = []
     for line in open(os.path.join(RUNS_DIR, f'{name}.jsonl'), encoding="utf-8"):
         rows.append(json.loads(line))

@@ -65,7 +65,7 @@ async def main():
     out_path = sys.argv[2]
 
     # 1) 설정 — 번들 폴더를 주면 [okf].bundles 첫 번들을 바꿈
-    config = load_config(os.path.join(AGENTIC_ROOT, "config.toml"))
+    config = load_config(os.path.join(AGENTIC_ROOT, "config", "config.toml"))   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     if len(sys.argv) == 4:
         config["okf"]["bundles"] = [os.path.abspath(sys.argv[3])]
 

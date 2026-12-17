@@ -271,7 +271,7 @@ async def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description="complex 경로 형식 SFT 샘플 만들기")
-    parser.add_argument("--config", default="config.toml", help="운영 설정 (8085 qwen4 · A30)")
+    parser.add_argument("--config", default="config/config.toml", help="운영 설정 (8085 qwen4 · A30)")   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     parser.add_argument("--data", default="finetune/out-s2b", help="원래 학습 데이터 폴더")
     parser.add_argument("--split", default="train", help="train | valid")
     parser.add_argument("--count", type=int, default=1500, help="바꿀 샘플 수 (유형별 몫으로 나눔)")

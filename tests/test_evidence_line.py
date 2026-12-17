@@ -60,7 +60,7 @@ def test_generate_keeps_line_when_off():
 def test_pipeline_reads_evidence_line_setting():
     from arag_app.config import load_config
     from arag_app.pipeline import Pipeline
-    config = load_config("config.toml")
+    config = load_config("config/config.toml")   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     default_pipeline = Pipeline.from_config(config)
     on_pipeline = Pipeline.from_config(config, overrides={"generate": {"evidence_line": True}})
     assert default_pipeline.generate.cfg.evidence_line is False

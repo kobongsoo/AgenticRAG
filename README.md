@@ -28,7 +28,22 @@ Retrieve → Analyze → Summarize → Aggregate → Reason → Generate → Ver
 | (선택) OKF 번들 | [OKF-WikiBuilder](https://github.com/kobongsoo/OKF-WikiBuilder) DLL 로 만든 지식 번들 색인 · 세 갈래 검색 · 목차 탐색(okf_nav) | `[okf]` · `[retrieve.okf]` |
 | (선택) 온톨로지 그래프 | 규정에서 엔티티 · 관계를 뽑아 그래프 근거를 더함 — **기본 끔** | `[graph]` |
 
-서버 주소는 모두 `config.toml` 에 있습니다.
+서버 주소는 모두 `config/config.toml` 에 있습니다.
+
+### 추가 기능 현황 (백로그 AR-xxx, 2026-12-17 기준)
+
+개발 백로그 「제품 기능·기술 개발 후보」 AgenticRAG 탭에서 **완료**로 닫은 항목입니다. 기본값은 지금 `config/config.toml` 기준입니다.
+
+| ID | 기능 | 기본 | 설정 · 명령 | 문서 |
+|---|---|---|---|---|
+| AR-001 | 클레임 단위 충분성 판정 · 표적 재검색 | 끔 | `[agent].claim_mode` | [사용설명서](report/클레임판정_사용설명서_20261216.md) · [평가](report/클레임판정_평가보고서_20261216.md) |
+| AR-002 | OKF 번들 점검 · 오류장부 | 명령 | `lint-okf`, `[okf.lint]` | [사용설명서](report/OKF_번들점검_사용설명서_20261216.md) |
+| AR-003 | 문서 판(버전) 필터 — 현행 판 우선 | **켬** | `[retrieve].version_filter = "current"`, `versions` | [사용설명서](report/판필터_사용설명서_20261216.md) · [평가](report/판필터_평가보고서_20261216.md) |
+| AR-005 | OpenTelemetry 내보내기 · RAGAS 지표 | 끔 | `[obs.otel]`, `eval ragas` | [사용설명서](report/OTel_RAGAS_사용설명서_20261216.md) · [평가](report/OTel_RAGAS_평가보고서_20261216.md) |
+| AR-007 | MCP 서버 (ask · search · get_source, ACL 유지) | 명령 | `mcp --groups` | [사용설명서](report/MCP서버_사용설명서_20261216.md) · [평가](report/MCP서버_평가보고서_20261216.md) |
+| AR-008 | Jev 확률 보정표 · 분포 감시 | 끔 | `[jev.calibration]`, `eval jev-calib` · `jev-drift` | [사용설명서](report/Jev보정_사용설명서_20261216.md) · [평가](report/Jev보정_평가보고서_20261216.md) |
+| AR-009 | 리랭커 적응형 생략 · BM25 분석기 변형 | 끔 (Nori 유지) | `[retrieve.adaptive_rerank]`, `[mongo].text_variant` | [사용설명서](report/리랭커생략_BM25분석기_사용설명서_20261216.md) · [평가](report/리랭커생략_BM25분석기_평가보고서_20261216.md) |
+| AR-010 | 답변 스트리밍 (진행 · 근거 먼저, 답은 토큰 단위) | **켬** | `[cli].stream`, `--no-stream` | [사용설명서](report/답변스트리밍_사용설명서_20261216.md) · [평가](report/답변스트리밍_평가보고서_20261216.md) |
 
 ### 질문 경로 (`[routing]`)
 
@@ -110,6 +125,8 @@ mlx_vlm.server --model /Volumes/데이터/model/scout-0.8b-sum --host 127.0.0.1 
 
 ### 3.3 설정 파일
 
+설정 파일은 모두 `config/` 폴더에 있습니다 (2026-12-16 옮김). 설정 안의 상대경로는 `config/` 의 위 폴더(프로젝트 폴더) 기준이고, `--config config.qwen38.toml` 처럼 이름만 주면 `config/` 안에서 찾습니다.
+
 - `config.toml` — 기본 설정 (모든 값에 뜻 · 단위 · 측정 근거 주석)
 - `config.local.toml` — 이 컴퓨터에서만 덮어쓸 값 (git 제외)
 - `config.*.toml` — 실험용 사본. `--config` 로 고릅니다.
@@ -144,6 +161,8 @@ mlx_vlm.server --model /Volumes/데이터/model/scout-0.8b-sum --host 127.0.0.1 
 
 - `--mode auto` 가 운영과 같은 자동 경로입니다. `ask` 는 빼면 simple 입니다.
 - `chat` 은 이어서 묻는 질문일 때만 앞 질문을 검색 질의에 붙입니다.
+- 답은 **스트리밍**으로 나옵니다(AR-010, 기본 켬) — 진행 단계와 근거가 먼저 보이고 답은 토큰 단위로 이어집니다. 한 번만 끄려면 `--no-stream`, 늘 끄려면 `[cli].stream = false`. 답을 다시 만드는 경우(한자 고쳐 쓰기 · 거절 재시도 · Verify 재생성)에는 화면의 답을 지우고 다시 씁니다.
+- 문서 판 필터(AR-003, 기본 켬)로 같은 규정의 옛 판은 빼고 현행 판을 근거로 씁니다. 날짜를 지정한 판 비교 질문은 모든 판을 봅니다.
 
 ### 4.3 평가
 
@@ -200,6 +219,7 @@ mlx_vlm.server --model mlx-community/Qwen3.8-27B-4bit --host 127.0.0.1 --port 80
 .venv/bin/python -m arag_app build-okf [--no-llm]                          # 원본 문서 → OKF 번들 (OKF-WikiBuilder DLL, 증분)
 .venv/bin/python -m arag_app --db agentic_rag_okf index-okf --mode okf     # 번들 개념 색인 (okf | hybrid)
 .venv/bin/python -m arag_app eval nav --set v2 --name okfnav_v2            # 검색 없이 목차 · 링크를 따라 답하기
+.venv/bin/python -m arag_app lint-okf [--fail-on error|warn]               # 번들 점검 → <번들>/.okf-lint/errorbook.yaml (AR-002)
 ```
 
 세 갈래 검색(원본 BM25 + 원본 벡터 + OKF 갈래) 설정과 7가지 방식 비교는 [report/세갈래검색_사용설명서_20261211.md](report/세갈래검색_사용설명서_20261211.md) 8장에 있습니다. **기본은 OKF 를 쓰지 않습니다**(`[retrieve.okf].enabled = false`).
@@ -268,7 +288,9 @@ uv pip install -e "packages/arag_app[calib]"
 | OKF 혼합 색인 최고 (okf_mix2) | 0.862 (시간 +38%) | — |
 
 - REAP 25% 판은 점수 차이가 측정 흔들림 안이고 GPU 메모리를 약 4.5GB 줄여 운영 판으로 씁니다 (`../REAP`).
-- 평균 시간은 simple 약 6초, complex 약 23초이고, complex 시간의 절반 이상이 근거 요약(Summarize)입니다 → 소형 증류 모델로 바꾸는 계획은 `../Scout`.
+- 평균 시간은 simple 약 6초, complex 약 23초이고, complex 시간의 절반 이상이 근거 요약(Summarize)입니다 → **2026-12-15 부터 요약 · 통합을 scout-0.8b 로 바꿔 품질은 같고 문항당 시간은 절반**이 됐습니다([보고서](report/Scout요약모델_적용_보고서_20261215.md)).
+- 2026-12-16 답변 스트리밍(AR-010)으로 simple 경로 첫 답 글자가 p50 3.85초 → 1.47초가 됐습니다(AC 같은 범위).
+- 위 표의 Qwen3.8-27B 는 비교용 예전 후보입니다. **운영 생성 모델은 qwen4-35b-a3b REAP 25% 판**입니다(Qwen3.8-27B 는 RAGAS 채점 모델 `ragas_judge_qwen38.toml` 로만 씀).
 - 소형 답변 모델 SFT(2B · 0.8B)는 운영 이득이 없어 보류했습니다 (`../SFT`).
 
 자세한 내용은 [doc/생성모델비교_Qwen38-27B_qwen4-35B-A3B_20261207.md](doc/생성모델비교_Qwen38-27B_qwen4-35B-A3B_20261207.md) · [report/OKF_혼합색인평가_보고서_20261210.md](report/OKF_혼합색인평가_보고서_20261210.md) 를 보세요.

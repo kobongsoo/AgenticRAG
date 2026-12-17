@@ -76,7 +76,7 @@ def environment_ready()->str:
         client.close()
     except Exception:
         return "MongoDB 없음"
-    config = load_config(os.path.join(PROJECT_ROOT, "config.toml"))
+    config = load_config(os.path.join(PROJECT_ROOT, "config", "config.toml"))   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     if not os.path.isfile(config["parser"]["lib_path"]):
         return "파서 라이브러리 없음"
     for rel_path in SAMPLE_FILES:
@@ -114,7 +114,7 @@ def workspace(tmp_path):
 # -out: summary:dict
 #----------------------------------------------------------------------
 async def run_once(project_root, embedder, force:bool=False)->dict:
-    config = load_config(os.path.join(PROJECT_ROOT, "config.toml"))
+    config = load_config(os.path.join(PROJECT_ROOT, "config", "config.toml"))   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김
     parser = DocParserWrapper(lib_path=config["parser"]["lib_path"], binding_dir=config["parser"]["binding_dir"],
                               min_version=config["parser"]["min_version"], chunk_options=config["parser"]["chunk"])
     store = MongoIndexStore(uri=MONGO_URI, db=TEST_DB)

@@ -10,7 +10,7 @@ from pathlib import Path
 from arag_app.config import load_config
 from arag_app.pipeline import Pipeline
 
-CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.toml"   # 운영 설정 (서버 주소만 읽고 연결은 안 함)
+CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "config.toml"   # [bong][2026-12-16] 설정을 config/ 폴더로 옮김 — 운영 설정 (서버 주소만 읽고 연결은 안 함)
 
 
 #----------------------------------------------------------------------
