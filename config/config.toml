@@ -362,6 +362,10 @@ evalset_gov = "dataset/eval/evalset_gov_v1.jsonl"       # [bong][2026-12-02] 정
 evalset_multi = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 다항목 질문 20문항 ("A와 B, C" 형, AR-001 클레임 판정 측정용, Claude 작성) — 운영 DB 에서
 evalset_spacing = "dataset/eval/evalset_spacing_v1.jsonl"   # [bong][2026-12-16] AR-009 띄어쓰기 8 · 고유명사 6 · 조사 3 · 오타 3 (v2 문항 근거 재사용, Claude 작성) — 운영 DB(복사본)에서
 evalset_shift = "dataset/eval/evalset_shift_v1.jsonl"   # [bong][2026-12-17] 멀티턴 주제 바뀜 30문항 (다른 문서 문답 1턴 15 · 거절 2턴 15 뒤 v2 단일 질문, Claude 작성) — 운영 DB 에서
+# [bong][2026-12-18] AR-016 gov 확장셋(문서군별 층화 100+, group 필드) · conformal 보정용 질문(30+, 평가셋과 겹침 0)
+#   => 둘 다 검수자가 만드는 파일(git 제외) — 파일이 없으면 eval split-check 가 "없음" 만 알리고 다른 명령은 안 읽음 (기존 동작 그대로)
+evalset_gov_v2 = "dataset/eval/evalset_gov_v2.jsonl"
+calibset_gov = "dataset/eval/calibset_gov_v1.jsonl"
 # [bong][2026-12-17] AR-013 KoPub-VDR 페이지 검색 평가 (eval kopub-import 가 만듦, CC BY-SA 4.0 · 공공누리 1유형 원본) — 전용 DB 에서만
 evalset_kopub = "dataset/eval/evalset_kopub_v1.jsonl"
 kopub_db = "agentic_rag_kopub"     # 이 이름(또는 + '_꼬리', 예: _smoke · _ocr)이 아니면 eval search --set kopub 을 거부 (운영 DB 보호)
@@ -404,6 +408,7 @@ calib_ratio = 0.3                          # 시드로 나눌 때 보정용 비�
 doc_dbs = ["agentic_rag_gov07"]            # J2 라벨용 청크 글을 찾을 추가 색인 DB (gov 평가 DB, 읽기만)
 j7_testset = "../Scout/work/jev/j7_testset.jsonl"   # J7 라벨 시험지 (Claude gold 40건) — 비우면 J7 은 라벨 없음
 alphas = [0.05, 0.10, 0.15, 0.20]          # [bong][2026-12-17] AR-012 jev-calib --conformal 목표 미지지 비율 목록 (J9 문턱 · 거래표 행)
+min_group_n = 30                           # [bong][2026-12-18] AR-016 jev-calib --group-by : 그룹(평가셋)의 라벨 문항이 이보다 적으면 그 그룹은 맞추지 않고 "표본 부족" 경고 (--group-by 없으면 안 씀)
 
 # [bong][2026-12-17] AR-014 eval compare · agree — 두 결과의 AC 차이가 진짜인지 (없으면 코드 기본값)
 [eval.compare]

@@ -35,3 +35,50 @@ cd /Volumes/데이터/project/AgenticRAG
 ```
 
 재료 run 은 결과 줄에 `evidence_texts` · `verify` 가 있고 AC 판정(`eval/ac/verdicts_<run>_*.jsonl`)이 있어야 합니다.
+
+## 사람 검수 (AR-016)
+
+<!-- [bong][2026-12-18] AR-016 검수 대기열 · 새 필드 · 합의 규칙 -->
+
+후보를 한 건씩 터미널에서 보고 키 하나로 판정합니다. 판정마다 바로 `labels_review_<검수자>.jsonl` 에 한 줄 추가하므로 도중에 끝내도(`q` · Ctrl-C) 잃지 않고, 다시 열면 아직 안 본 후보부터 나옵니다.
+
+```bash
+cd /Volumes/데이터/project/AgenticRAG
+.venv/bin/python -m arag_app eval polarity-review --reviewer bong                      # 기본 후보 = manual_candidates.jsonl
+.venv/bin/python -m arag_app eval polarity-review --reviewer kim --file eval/polarity/labels_perturb.jsonl   # 두 번째 검수자
+.venv/bin/python -m arag_app eval polarity-review --reviewer bong --redo               # 이미 판정한 줄도 다시 (마지막 판정이 이김)
+.venv/bin/python -m arag_app eval polarity-review --agree bong,kim                     # 두 사람 Cohen κ · 혼동표 · 불일치 목록
+.venv/bin/python eval/polarity/make_labels.py --merge                                  # 합의 결과까지 labels.jsonl 로
+```
+
+| 키 | 뜻 |
+|---|---|
+| `s` | supported — 근거가 문장을 뒷받침 |
+| `c` | contradict — 근거와 반대 (숫자 · 부정 · 조건이 근거와 다름) |
+| `u` | unsupported — 근거에 없는 내용 |
+| `k` | 건너뜀 (저장 안 함 — 다음에 다시 나옴) |
+| `n` | 메모 입력 (이어서 누르는 판정 줄의 `note` 에 붙음) |
+| `e` | 근거 펼치기 (근거는 E번호별로 앞 600자만 보임) |
+| `q` | 끝 |
+
+- 후보 파일의 원래 `label`(Claude 라벨 등)은 화면에 보이지 않습니다 — 앞선 판정에 끌리지 않게.
+- 같은 id 가 후보 파일에 두 번 있으면 한 번만 나옵니다.
+
+### 새 필드 (기존 필드는 그대로, 추가만)
+
+| 필드 | 뜻 |
+|---|---|
+| `verdict` | 그 검수자의 판정 (`supported` · `contradict` · `unsupported`) |
+| `reviewer` | 검수자 이름. 합친 뒤에는 판정한 사람들 (`bong,kim`) |
+| `reviewed_at` | 판정 시각 (`2026-12-19T10:02:11+09:00`). 합친 뒤에는 늦은 쪽 |
+| `note` | 메모. 합친 뒤에는 `bong: … / kim: …` |
+| `verdicts` | (두 사람 이상일 때만) `{"bong": "contradict", "kim": "contradict"}` |
+| `label` | 최종 라벨 — 검수 파일 안에서는 `verdict` 와 같고, `--merge` 뒤에는 합의 결과 |
+
+### 합의 규칙 (`make_labels.py --merge`)
+
+1. 검수자 파일마다 같은 id 는 마지막 판정만 씁니다.
+2. 한 사람만 판정한 id → 그 판정이 `label`.
+3. 두 사람 이상이 모두 같은 판정 → 그 판정이 `label`.
+4. 판정이 다르면 → `labels.jsonl` 에서 빼고 `review_pending.jsonl`(재검수 대기)로. 함께 다시 보고 한 사람이 `--redo` 로 고치면 다음 `--merge` 때 확정됩니다.
+5. 검수한 id 는 같은 id 의 기존 라벨(변조 · 수작업)을 바꿉니다. 검수 파일이 하나도 없으면 예전 `--merge` 와 똑같습니다.

@@ -8,6 +8,8 @@
 #     미지지→모순 오판율(SC-004), source · kind 별, J9C 문턱 그리드, 문구 비교(plan D3)
 # - 표본(labels_to_samples) : AR-008 samples.jsonl 형식 J9 · J9C 표본 → eval jev-calib 성적표 · AR-012 conformal 표 재사용
 # - 실행 : 직접 실행하지 않음 — eval/polarity/make_labels.py(라벨) · eval jev-calib --polarity-labels(채점 · 성적표)
+# - [bong][2026-12-18] AR-016 사람 검수 대기열 : eval polarity-review --reviewer bong (후보를 한 건씩 보고 키 하나로 판정,
+#     판정마다 eval/polarity/labels_review_<검수자>.jsonl 에 바로 추가 쓰기) · --agree a,b (두 검수자 Cohen κ · 불일치 목록)
 #----------------------------------------------------------------------
 
 #--------------------------------------------------------------------------------
@@ -18,6 +20,7 @@
 #--------------------------------------------------------------------------------
 import asyncio
 import concurrent.futures
+import datetime     # [bong][2026-12-18] AR-016 검수 시각(reviewed_at)
 import hashlib
 import json
 import os
@@ -27,7 +30,10 @@ from arag_verify.block import CITATION_BLOCK_PATTERN, CITATION_PATTERN, J9_QUEST
 
 __all__ = ["LABEL_VALUES", "J9C_ALT_QUESTIONS", "make_state", "perturb_number", "perturb_negation", "add_condition",
            "build_labels", "read_labels", "score_labels", "predict_polarity", "polarity_report", "labels_to_samples",
-           "run_polarity_labels"]
+           "run_polarity_labels",
+           # [bong][2026-12-18] AR-016 검수 대기열 · 일치도 · 합의
+           "REVIEW_KEYS", "review_file_path", "load_label_rows", "append_label", "latest_by_id", "review_queue",
+           "review_agreement", "merge_reviews"]
 
 #----------------------------------------------------------------------
 # 전역 변수들 선언
@@ -793,3 +799,341 @@ def run_polarity_labels(config:dict, labels_path:str, out_dir:str, decider=None)
 
     samples = labels_to_samples(config=config, scored=scored)
     return {"samples": samples, "problems": problems, "report": report, "scored_path": scored_path}
+
+
+#==============================================================
+# [bong][2026-12-18] AR-016 사람 검수 대기열 · 두 검수자 일치도 · 합의
+#   => 후보 파일(manual_candidates.jsonl 등)을 한 건씩 보여 주고 키 하나로 판정, 판정마다 바로 추가 쓰기(중단해도 안 잃음)
+#   => 검수자마다 eval/polarity/labels_review_<검수자>.jsonl 따로 (누가 무엇을 골랐는지 남김 → κ · 합의 규칙)
+#   => 같은 id 를 여러 번 판정하면 마지막 판정이 이김 (파일은 덮어쓰지 않고 줄만 쌓임)
+#==============================================================
+REVIEW_KEYS:dict = {"s": "supported", "c": "contradict", "u": "unsupported"}   # 판정 키 → 라벨 값
+REVIEW_EVIDENCE_CHARS = 600         # 근거 하나를 화면에 보여 줄 앞 글자 수 (e 키로 전부 펼침)
+REVIEW_FILE_PREFIX = "labels_review_"   # 검수 파일 이름 앞부분 (.gitignore 의 /eval/polarity/labels_review_*.jsonl 과 맞춤)
+REVIEW_HELP = "s=supported(뒷받침)  c=contradict(모순)  u=unsupported(근거에 없음)  k=건너뜀  n=메모  e=근거 펼치기  q=끝"
+
+
+#----------------------------------------------------------------------
+# 검수자 파일 경로
+# -in : review_dir = 'eval/polarity', reviewer = 'bong'
+# -out: path:str = 'eval/polarity/labels_review_bong.jsonl'
+#----------------------------------------------------------------------
+def review_file_path(review_dir:str, reviewer:str)->str:
+    assert reviewer, f'reviewer is empty'
+    # 파일 이름에 쓸 수 없는 글자는 _ 로 (예: 'kim/a' → 'kim_a')
+    safe_reviewer = re.sub(r'[^\w.-]', '_', reviewer)
+    return os.path.join(review_dir, f'{REVIEW_FILE_PREFIX}{safe_reviewer}.jsonl')
+
+
+#----------------------------------------------------------------------
+# 라벨 줄 읽기 => 없는 파일은 빈 목록, 빈 줄 · '#' 주석 줄은 건너뜀,
+#   깨진 줄(강제 종료로 반쯤 쓰인 마지막 줄 등)은 경고만 하고 건너뜀 => 앞 줄은 살림 (중단 후 재개)
+# -in : path = 'eval/polarity/labels_review_bong.jsonl'
+# -out: rows:list = [dict, …] (파일 순서 그대로)
+#----------------------------------------------------------------------
+def load_label_rows(path:str)->list:
+    rows:list = []
+    if not path or not os.path.isfile(path):
+        return rows
+    with open(path, encoding="utf-8") as f:
+        for line_number, line in enumerate(f, start=1):
+            text = line.strip()
+            if not text or text.startswith("#"):         # 빈 줄 · 주석 줄
+                continue
+            try:
+                row = json.loads(text)
+            except json.JSONDecodeError as e:
+                print(f'[warn]load_label_rows=>{path} {line_number}행 건너뜀 ({e})')
+                continue
+            if isinstance(row, dict):                    # 줄 하나 = 객체 하나만 받음
+                rows.append(row)
+    return rows
+
+
+#----------------------------------------------------------------------
+# 라벨 한 줄 추가 쓰기 => 쓰고 바로 flush · fsync (판정 1건마다 디스크에 남김 — spec Edge Case 강제 종료)
+# -in : path, row = {"id": "M0001", "verdict": "contradict", …}
+#----------------------------------------------------------------------
+def append_label(path:str, row:dict):
+    assert row.get("id"), f'row id is empty'
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())                             # 운영체제 버퍼까지 비움
+
+
+#----------------------------------------------------------------------
+# id 별 마지막 줄 => 같은 id 가 여러 번이면 뒤의 것이 이김, 순서는 id 가 처음 나온 순서
+# -in : rows = [{"id": "M1", …}, {"id": "M1", …}]
+# -out: latest:dict = {id: row}
+#----------------------------------------------------------------------
+def latest_by_id(rows:list)->dict:
+    latest:dict = {}
+    for row in rows:
+        row_id = row.get("id")
+        if not row_id:                                   # id 없는 줄은 합칠 수 없어서 뺌
+            continue
+        latest[row_id] = row                             # dict 는 처음 넣은 순서를 지키고, 값만 바뀜
+    return latest
+
+
+#----------------------------------------------------------------------
+# 지금 시각 (ISO, 초 단위, 지역 시간대) — 예: '2026-12-19T10:02:11+09:00'
+#----------------------------------------------------------------------
+def now_iso()->str:
+    return datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+#----------------------------------------------------------------------
+# 후보 한 건 화면 글 => 번호 · id · 문장 · 근거(E번호별, 길면 앞 600자)
+# -in : candidate, position = 1(대기열 안 순번), total = 57
+# -option : expanded = True 면 근거 전부
+# -out: text:str
+#----------------------------------------------------------------------
+def format_candidate(candidate:dict, position:int, total:int, expanded:bool=False)->str:
+    lines:list = []
+    lines.append("=" * 80)
+    header = f'[{position}/{total}] {candidate.get("id", "")}'
+    # 참고 정보 (있을 때만) — 평가셋 · 문항 · 출처 종류
+    extra_parts:list = []
+    for key in ["set", "item_id", "source", "kind"]:
+        if candidate.get(key):
+            extra_parts.append(f'{key}={candidate[key]}')
+    if len(extra_parts) > 0:
+        header += "  (" + ", ".join(extra_parts) + ")"
+    lines.append(header)
+    lines.append(f'문장: {candidate.get("sentence", "")}')
+    lines.append("근거:")
+
+    # 근거는 E1, E2 … 번호로 (문장 안 [E1] 인용과 맞춰 봄)
+    evidence_list = candidate.get("evidence") or []
+    if isinstance(evidence_list, str):                   # 근거가 글 하나로 들어온 줄도 받음
+        evidence_list = [evidence_list]
+    for index, evidence_text in enumerate(evidence_list, start=1):
+        is_long = len(evidence_text) > REVIEW_EVIDENCE_CHARS
+        if is_long and not expanded:
+            hidden_count = len(evidence_text) - REVIEW_EVIDENCE_CHARS
+            shown_text = evidence_text[:REVIEW_EVIDENCE_CHARS] + f' …(+{hidden_count}자 더, e=펼치기)'
+        else:
+            shown_text = evidence_text
+        lines.append(f'  [E{index}] {shown_text}')
+    lines.append("-" * 80)
+    lines.append(REVIEW_HELP)
+    return "\n".join(lines)
+
+
+#----------------------------------------------------------------------
+# 판정 줄 만들기 => 후보의 기존 필드는 그대로 두고 검수 필드만 더함 (spec FR-002)
+#   => 혼자 검수일 때 바로 쓸 수 있게 label 도 verdict 와 같게 (두 사람이면 merge_reviews 가 다시 정함)
+# -in : candidate, verdict = 'contradict', reviewer = 'bong', note = '숫자 다름', reviewed_at = '2026-12-19T…'
+# -out: row:dict
+#----------------------------------------------------------------------
+def make_review_row(candidate:dict, verdict:str, reviewer:str, note:str, reviewed_at:str)->dict:
+    assert verdict in LABEL_VALUES, f'verdict is wrong:{verdict}'
+    row = dict(candidate)                                # 원본 후보는 바꾸지 않음
+    row["label"] = verdict
+    row["verdict"] = verdict
+    row["reviewer"] = reviewer
+    row["reviewed_at"] = reviewed_at
+    row["note"] = note
+    return row
+
+
+#----------------------------------------------------------------------
+# 한 줄 입력 받기 => 화면에 안내를 쓰고 input_stream 에서 한 줄 (끝이면 None)
+# -in : prompt = '판정> ', input_stream, output_stream
+# -out: text:str|None
+#----------------------------------------------------------------------
+def read_line(prompt:str, input_stream, output_stream):
+    output_stream.write(prompt)
+    output_stream.flush()
+    line = input_stream.readline()
+    if line == "":                                       # 입력 끝(EOF, Ctrl-D) — q 처럼 멈춤
+        return None
+    return line.strip()
+
+
+#----------------------------------------------------------------------
+# 검수 대기열 (spec US1 · FR-001)
+#   1) 후보 파일을 id 기준으로 하나만 남기고(같은 id 두 번이면 하나), 이 검수자가 이미 판정한 id 는 뺌(--redo 면 다 보임)
+#   2) 한 건씩 화면에 보이고 키를 받음 — s · c · u = 판정 후 바로 추가 쓰기, k = 건너뜀(저장 안 함, 다음에 다시 나옴),
+#      n = 메모 입력(다음 판정 줄에 붙음), e = 근거 펼치기, q = 끝
+#   => 후보의 원래 label(Claude 라벨 등)은 보여 주지 않음 — 검수자가 앞선 판정에 끌리지 않게(눈가림)
+# -in : candidates_path = 'eval/polarity/manual_candidates.jsonl', reviewer = 'bong',
+#       out_path = 'eval/polarity/labels_review_bong.jsonl'
+# -option : redo = True 면 이미 판정한 줄도 (default=False)
+#           input_stream · output_stream = 시험용 (default=sys.stdin · sys.stdout), now_fn = 시각 함수 (시험용 고정)
+# -out: summary:dict = {"total","queue","judged","skipped","quit","remaining","out_path"}
+#----------------------------------------------------------------------
+def review_queue(candidates_path:str, reviewer:str, out_path:str, redo:bool=False,
+                 input_stream=None, output_stream=None, now_fn=None)->dict:
+    import sys                                           # 기본 입출력 — 시험에서는 StringIO 를 넘김
+    assert reviewer, f'reviewer is empty'
+    assert os.path.isfile(candidates_path), f'candidates not found:{candidates_path}'
+    if input_stream is None:
+        input_stream = sys.stdin
+    if output_stream is None:
+        output_stream = sys.stdout
+    if now_fn is None:
+        now_fn = now_iso
+
+    # 1) 대기열 만들기
+    candidates_by_id = latest_by_id(load_label_rows(candidates_path))     # 같은 id 는 하나만
+    reviewed_ids = set(latest_by_id(load_label_rows(out_path)).keys())    # 이 검수자가 이미 판정한 id
+    queue:list = []
+    for candidate_id, candidate in candidates_by_id.items():
+        if candidate_id in reviewed_ids and not redo:
+            continue
+        queue.append(candidate)
+    summary:dict = {"total": len(candidates_by_id), "queue": len(queue), "judged": 0, "skipped": 0,
+                    "quit": False, "remaining": len(queue), "out_path": out_path}
+    output_stream.write(f'*검수자:{reviewer} 후보:{len(candidates_by_id)} 판정한 것:{len(reviewed_ids)} '
+                        f'이번 대기열:{len(queue)} 저장:{out_path}\n')
+
+    # 2) 한 건씩
+    for position, candidate in enumerate(queue, start=1):
+        expanded = False             # 근거 펼침 여부
+        note = ""                    # 이 후보에 붙일 메모
+        output_stream.write(format_candidate(candidate=candidate, position=position, total=len(queue)) + "\n")
+        while True:
+            key = read_line(prompt="판정> ", input_stream=input_stream, output_stream=output_stream)
+            #-------------------------------------------------------------------
+            if key is None or key.lower() == "q":        # 끝 (입력 끝도 같음)
+                summary["quit"] = True
+                break
+            #-------------------------------------------------------------------
+            elif key.lower() in REVIEW_KEYS:             # 판정 → 바로 추가 쓰기
+                verdict = REVIEW_KEYS[key.lower()]
+                row = make_review_row(candidate=candidate, verdict=verdict, reviewer=reviewer, note=note,
+                                      reviewed_at=now_fn())
+                append_label(out_path, row)
+                summary["judged"] += 1
+                output_stream.write(f'  → {verdict} 저장\n')
+                break
+            #-------------------------------------------------------------------
+            elif key.lower() == "k":                     # 건너뜀 (저장 안 함 → 다음에 다시 나옴)
+                summary["skipped"] += 1
+                output_stream.write("  → 건너뜀\n")
+                break
+            #-------------------------------------------------------------------
+            elif key.lower() == "n":                     # 메모 (다음 판정 줄에 붙음)
+                note_text = read_line(prompt="메모> ", input_stream=input_stream, output_stream=output_stream)
+                if note_text is None:
+                    summary["quit"] = True
+                    break
+                note = note_text
+                output_stream.write(f'  메모: {note}\n')
+            #-------------------------------------------------------------------
+            elif key.lower() == "e":                     # 근거 펼치기 (전부 다시 보여 줌)
+                expanded = not expanded
+                output_stream.write(format_candidate(candidate=candidate, position=position, total=len(queue),
+                                                     expanded=expanded) + "\n")
+            #-------------------------------------------------------------------
+            else:                                        # 모르는 키 → 안내 후 다시
+                output_stream.write(f'  알 수 없는 키:{key!r} — {REVIEW_HELP}\n')
+        if summary["quit"]:
+            break
+
+    # 3) 남은 수 (이번에 판정 안 한 대기열 = 다음에 다시 나옴)
+    summary["remaining"] = len(queue) - summary["judged"]
+    output_stream.write(f'*판정:{summary["judged"]} 건너뜀:{summary["skipped"]} 남음:{summary["remaining"]}\n')
+    return summary
+
+
+#----------------------------------------------------------------------
+# 두 검수자 일치도 (spec FR-003) => 두 사람이 모두 판정한 id 만, AR-014 compare.cohen_kappa 를 그대로 씀
+# -in : rows_a, rows_b = 검수자 파일 줄들 (같은 id 는 마지막 판정)
+# -out: result:dict = {"n_common","n_a_only","n_b_only","agree_rate","kappa","confusion","disagreements"}
+#       confusion = {A 판정: {B 판정: 건수}}, disagreements = [{"id","a","b","sentence"}]
+#----------------------------------------------------------------------
+def review_agreement(rows_a:list, rows_b:list)->dict:
+    from .compare import cohen_kappa                     # AR-014 κ (순환 import 없음 — 쓸 때만 가져옴)
+    latest_a = latest_by_id(rows_a)
+    latest_b = latest_by_id(rows_b)
+
+    # 1) 두 사람 모두 판정한 id (A 파일 순서)
+    common_ids:list = []
+    for row_id in latest_a.keys():
+        if row_id in latest_b:
+            common_ids.append(row_id)
+
+    # 2) 판정 목록 · 혼동표 · 불일치
+    verdicts_a:list = []
+    verdicts_b:list = []
+    confusion:dict = {}
+    disagreements:list = []
+    for row_id in common_ids:
+        verdict_a = latest_a[row_id].get("verdict") or latest_a[row_id].get("label", "")
+        verdict_b = latest_b[row_id].get("verdict") or latest_b[row_id].get("label", "")
+        verdicts_a.append(verdict_a)
+        verdicts_b.append(verdict_b)
+        confusion.setdefault(verdict_a, {})
+        confusion[verdict_a][verdict_b] = confusion[verdict_a].get(verdict_b, 0) + 1
+        if verdict_a != verdict_b:
+            disagreements.append({"id": row_id, "a": verdict_a, "b": verdict_b,
+                                  "sentence": latest_a[row_id].get("sentence", "")})
+
+    # 3) κ
+    agree_rate, kappa = cohen_kappa(labels_a=verdicts_a, labels_b=verdicts_b)
+    return {"n_common": len(common_ids), "n_a_only": len(latest_a) - len(common_ids),
+            "n_b_only": len(latest_b) - len(common_ids), "agree_rate": agree_rate, "kappa": kappa,
+            "confusion": confusion, "disagreements": disagreements}
+
+
+#----------------------------------------------------------------------
+# 검수 합치기 — 합의 규칙 (plan data-model)
+#   => id 마다 검수자별 마지막 판정을 모아서
+#      한 사람만 판정 → 그 판정이 label
+#      두 사람 이상 · 모두 같음 → 그 판정이 label (reviewer = 'a,b', verdicts = {a: …, b: …})
+#      두 사람 이상 · 다름 → 확정하지 않음 (label 빈칸, 재검수 대기 pending 으로)
+# -in : reviews = {검수자: [줄, …]} (검수자 이름 순으로 처리 — 늘 같은 결과)
+# -out: (merged:list, pending:list) — id 가 처음 나온 순서
+#----------------------------------------------------------------------
+def merge_reviews(reviews:dict)->tuple:
+    # 1) id → {검수자: 마지막 줄}
+    rows_by_id:dict = {}
+    for reviewer in sorted(reviews.keys()):
+        for row_id, row in latest_by_id(reviews[reviewer]).items():
+            rows_by_id.setdefault(row_id, {})
+            rows_by_id[row_id][reviewer] = row
+
+    # 2) 합의
+    merged:list = []
+    pending:list = []
+    for row_id, rows_of_reviewers in rows_by_id.items():
+        reviewer_names = sorted(rows_of_reviewers.keys())
+        verdicts:dict = {}
+        for reviewer in reviewer_names:
+            reviewer_row = rows_of_reviewers[reviewer]
+            verdicts[reviewer] = reviewer_row.get("verdict") or reviewer_row.get("label", "")
+
+        # 바탕 줄 = 가장 늦게 판정한 줄 (기존 필드 보존), 시각 · 메모는 모아서
+        latest_reviewer = reviewer_names[0]
+        for reviewer in reviewer_names:
+            if str(rows_of_reviewers[reviewer].get("reviewed_at", "")) >= str(rows_of_reviewers[latest_reviewer].get("reviewed_at", "")):
+                latest_reviewer = reviewer
+        row = dict(rows_of_reviewers[latest_reviewer])
+        notes:list = []
+        for reviewer in reviewer_names:
+            reviewer_note = rows_of_reviewers[reviewer].get("note", "")
+            if reviewer_note:
+                notes.append(f'{reviewer}: {reviewer_note}')
+        row["reviewer"] = ",".join(reviewer_names)
+        row["note"] = " / ".join(notes)
+        if len(reviewer_names) > 1:
+            row["verdicts"] = verdicts                   # 두 사람 이상일 때만 각자 판정을 남김
+
+        distinct_verdicts = set(verdicts.values())
+        is_agreed = len(distinct_verdicts) == 1 and list(distinct_verdicts)[0] in LABEL_VALUES
+        if is_agreed:
+            row["label"] = list(distinct_verdicts)[0]
+            row["verdict"] = row["label"]
+            merged.append(row)
+        else:                                            # 불일치 (또는 값이 틀림) → 재검수 대기
+            row["label"] = ""
+            row["verdict"] = ""
+            pending.append(row)
+    return merged, pending

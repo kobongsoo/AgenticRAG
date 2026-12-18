@@ -63,3 +63,9 @@ tools/qwen_bench/results/
 
 # [bong][2026-12-17] AR-011 모순 라벨 (회사 · 정부 문서 근거 글이 들어 있음) — 만드는 스크립트 · 설명만 추적
 /eval/polarity/*.jsonl
+
+# [bong][2026-12-18] AR-016 검수 라벨 · gov 확장셋 · 보정용 질문 (회사 · 정부 문서 원문 · 질문이 들어 있음)
+#   => /dataset/ · /eval/polarity/*.jsonl 규칙에 이미 걸리지만, 이름을 적어 두어 규칙이 바뀌어도 빠지지 않게
+/dataset/eval/evalset_gov_v2.jsonl
+/dataset/eval/calibset_gov_v1.jsonl
+/eval/polarity/labels_review_*.jsonl

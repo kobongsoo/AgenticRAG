@@ -45,6 +45,7 @@ Retrieve → Analyze → Summarize → Aggregate → Reason → Generate → Ver
 | AR-008 | Jev 확률 보정표 · 분포 감시 | 끔 | `[jev.calibration]`, `eval jev-calib` · `jev-drift` | [사용설명서](report/Jev보정_사용설명서_20261216.md) · [평가](report/Jev보정_평가보고서_20261216.md) |
 | AR-009 | 리랭커 적응형 생략 · BM25 분석기 변형 | 끔 (Nori 유지) | `[retrieve.adaptive_rerank]`, `[mongo].text_variant` | [사용설명서](report/리랭커생략_BM25분석기_사용설명서_20261216.md) · [평가](report/리랭커생략_BM25분석기_평가보고서_20261216.md) |
 | AR-010 | 답변 스트리밍 (진행 · 근거 먼저, 답은 토큰 단위) | **켬** | `[cli].stream`, `--no-stream` | [사용설명서](report/답변스트리밍_사용설명서_20261216.md) · [평가](report/답변스트리밍_평가보고서_20261216.md) |
+| AR-016 | 평가셋 확장 1단계 — 모순 라벨 검수 대기열 · 두 검수자 κ · 문서군별 보정표 · 평가셋 겹침 검사 (2단계 라벨 · 문항 작성은 검수자 몫) | 명령 | `eval polarity-review`, `eval jev-calib --group-by set`, `eval split-check` | [사용설명서](report/평가셋확장_검수라벨_사용설명서_20261218.md) · [평가](report/평가셋확장_검수라벨_보고서_20261218.md) |
 
 ### 질문 경로 (`[routing]`)
 

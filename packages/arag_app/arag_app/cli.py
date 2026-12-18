@@ -27,6 +27,12 @@
 #          .venv/bin/python -m arag_app eval agree --name base --judges claude,qwen4
 #          .venv/bin/python -m arag_app eval jev-calib --name ar008_v4 --conformal --samples eval/calib/ar008_v4/samples.jsonl   # [bong][2026-12-17] AR-012 J9 conformal 거래표
 #          .venv/bin/python -m arag_app eval jev-calib --name ar011_pol --polarity-labels eval/polarity/labels.jsonl --fit   # [bong][2026-12-17] AR-011 J9C 모순 판정 성적표
+#          [bong][2026-12-18] AR-016 검수 대기열 · 두 검수자 κ · 그룹별 보정 · 평가셋 겹침 검사
+#          .venv/bin/python -m arag_app eval polarity-review --reviewer bong [--file eval/polarity/manual_candidates.jsonl] [--redo]
+#          .venv/bin/python -m arag_app eval polarity-review --agree bong,kim
+#          .venv/bin/python -m arag_app eval jev-calib --name RUN1,GOVRUN --group-by set --fit
+#          .venv/bin/python -m arag_app eval jev-calib --samples eval/calib/ar008_v4/samples.jsonl --group-by set --fit --out ar016_group
+#          .venv/bin/python -m arag_app eval split-check [--evalset dataset/eval/evalset_gov_v2.jsonl --calibset dataset/eval/calibset_gov_v1.jsonl]
 #          .venv/bin/python -m arag_app eval ragas --name base [--judge-config 설정] [--tag r2]   # [bong][2026-12-16] AR-005 RAGAS (평가 뒤 따로)
 #          .venv/bin/python -m arag_app mcp [--groups 인사팀] [--strict-acl] [--no-obs]   # [bong][2026-12-16] AR-007 MCP 서버 (stdio)
 #          [bong][2026-12-16] AR-009 리랭커 생략 · BM25 분석기 비교
@@ -68,6 +74,10 @@ from .config import CONFIG_DIR_NAME, DEFAULT_CONFIG_NAME, load_config   # [bong]
 from .evaluate import make_packets, report, run_eval, run_search_compare, score_ac   # [bong][2026-12-01] 2단계 평가
 from .evaluate import run_eval_nav     # [bong][2026-12-09] OKF 목차 · 링크 탐색 평가 (okf_nav)
 from .evaluate import SET_NAMES     # [bong][2026-12-01] 평가셋 이름 (온톨로지 평가셋 onto 추가)
+
+# [bong][2026-12-18] AR-016 --name 없이 도는 eval 명령 · 모순 라벨 폴더
+NAME_OPTIONAL_ACTIONS = ["polarity-review", "split-check"]
+POLARITY_DIR = os.path.join("eval", "polarity")          # 후보 · 검수자 파일 폴더 (프로젝트 기준)
 from .stream_view import StreamView   # [bong][2026-12-16] AR-010 답변 스트리밍 화면
 from .kgbuild import run_build, run_export, run_show, run_status as run_onto_status   # [bong][2026-12-02] 온톨로지 구축
 from .pipeline import Pipeline
@@ -1161,11 +1171,71 @@ def parse_overrides(items:list)->dict:
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-18] AR-016 eval polarity-review => 검수 대기열(--reviewer) 또는 두 검수자 일치도(--agree a,b)
+#   => 검수 CLI 는 질의가 아니라 obs 기록을 남기지 않음 (plan Constitution Check)
+# -in : config, args (reviewer · file · redo · agree)
+# -out: exit_code:int (0=정상, 2=입력 잘못)
+#----------------------------------------------------------------------
+def run_polarity_review(config:dict, args)->int:
+    from .polarity import load_label_rows, review_agreement, review_file_path, review_queue
+    review_dir = os.path.join(config.get("_root", os.getcwd()), POLARITY_DIR)        # eval/polarity
+
+    #-------------------------------------------------------------------
+    if args.agree:                                 # 두 검수자 일치도
+        reviewers = [name.strip() for name in args.agree.split(",") if name.strip()]
+        if len(reviewers) != 2:
+            print('[error]polarity-review=>--agree 는 검수자 두 명 (예: --agree bong,kim)')
+            return 2
+        rows_a = load_label_rows(review_file_path(review_dir=review_dir, reviewer=reviewers[0]))
+        rows_b = load_label_rows(review_file_path(review_dir=review_dir, reviewer=reviewers[1]))
+        result = review_agreement(rows_a=rows_a, rows_b=rows_b)
+        print("=" * 80)
+        print(f'*검수자:{reviewers[0]} 대 {reviewers[1]} 공통:{result["n_common"]} '
+              f'{reviewers[0]}만:{result["n_a_only"]} {reviewers[1]}만:{result["n_b_only"]}')
+        if result["kappa"] is None:
+            print('*공통 판정이 없어 κ 를 낼 수 없음')
+            return 0
+        print(f'*일치율:{result["agree_rate"]:.3f} Cohen κ:{result["kappa"]:.3f}')
+        print(f'*혼동표 ({reviewers[0]} 행 → {reviewers[1]} 열):')
+        for verdict_a, row in sorted(result["confusion"].items()):
+            parts = [f'{verdict_b}={count}' for verdict_b, count in sorted(row.items())]   # 'contradict=3' 꼴
+            print(f'\t{verdict_a}\t' + " ".join(parts))
+        print(f'*불일치:{len(result["disagreements"])}건')
+        for entry in result["disagreements"]:
+            print(f'\t{entry["id"]}\t{reviewers[0]}={entry["a"]}\t{reviewers[1]}={entry["b"]}\t{entry["sentence"][:80]}')
+        return 0
+
+    #-------------------------------------------------------------------
+    if not args.reviewer:                          # 검수 대기열
+        print('[error]polarity-review=>--reviewer 가 필요함 (예: --reviewer bong)')
+        return 2
+    candidates_path = args.file or os.path.join(review_dir, "manual_candidates.jsonl")
+    if not os.path.isabs(candidates_path):
+        candidates_path = os.path.join(config.get("_root", os.getcwd()), candidates_path)
+    if not os.path.isfile(candidates_path):
+        print(f'[error]polarity-review=>후보 파일 없음:{candidates_path}')
+        return 2
+    out_path = review_file_path(review_dir=review_dir, reviewer=args.reviewer)
+    review_queue(candidates_path=candidates_path, reviewer=args.reviewer, out_path=out_path, redo=args.redo)
+    return 0
+
+
+#----------------------------------------------------------------------
 # [bong][2026-12-01] eval 명령 => run · report · search · packets · score
 # -in : config, args
 # -out: exit_code:int
 #----------------------------------------------------------------------
 async def run_eval_command(config:dict, args)->int:
+    #==============================================================
+    # [bong][2026-12-18] AR-016 --name 은 polarity-review · split-check · jev-calib --samples --group-by 에서만 빼도 됨
+    #   => 예전에는 argparse 가 --name 을 필수로 막았음 → 다른 명령은 여기서 똑같이 막음 (종료 코드 2)
+    #==============================================================
+    is_name_optional = args.action in NAME_OPTIONAL_ACTIONS
+    is_group_samples = args.action == "jev-calib" and bool(args.samples) and bool(args.group_by)
+    if not args.name and not is_name_optional and not is_group_samples:
+        print(f'[error]eval {args.action}=>--name 이 필요함 (결과 이름, eval/runs/<이름>.jsonl)')
+        return 2
+    #==============================================================
     #-------------------------------------------------------------------
     if args.action == "run":
         recorder = make_recorder(config=config, enabled=not args.no_obs)
@@ -1276,6 +1346,21 @@ async def run_eval_command(config:dict, args)->int:
         from .calibrate import run_jev_calib      # 이 명령일 때만 가져옴 (numpy · scipy · sklearn · matplotlib 는 선택 설치)
         names = [name.strip() for name in args.name.split(",") if name.strip()]     # 'run1,run2' → 여러 run
         #==============================================================
+        # [bong][2026-12-18] AR-016 --group-by + --samples : 이미 모은 표본만으로 그룹별 보정표 · 지표표 (평가 run · obs · Jev 안 부름)
+        #==============================================================
+        if args.group_by and args.samples and not args.conformal:
+            from .calibrate import run_group_calibration_from_file
+            out_name = args.out
+            if not out_name and len(names) > 0:
+                out_name = names[0]
+            if not out_name:
+                print('[error]jev-calib --group-by=>결과 폴더 이름이 필요함 (--out 또는 --name)')
+                return 2
+            group_result = run_group_calibration_from_file(config=config, samples_path=args.samples, out_name=out_name,
+                                                           fit=args.fit, group_by=args.group_by)
+            return group_result["exit_code"]
+        #==============================================================
+        #==============================================================
         # [bong][2026-12-17] AR-012 --conformal --samples : 이미 모은 표본만으로 α별 J9 문턱 · 거래표 (평가 run · obs 안 읽음)
         #==============================================================
         if args.conformal and args.samples:
@@ -1299,7 +1384,8 @@ async def run_eval_command(config:dict, args)->int:
         #==============================================================
         result = run_jev_calib(config=config, names=run_names, fit=args.fit, out_name=out_name,
                                calib_out=args.calib_out, j7_testset=args.j7_testset,
-                               polarity_labels=args.polarity_labels)          # [bong][2026-12-17] AR-011 모순 라벨
+                               polarity_labels=args.polarity_labels,          # [bong][2026-12-17] AR-011 모순 라벨
+                               group_by=args.group_by)                        # [bong][2026-12-18] AR-016 그룹별 보정 (없으면 예전과 같음)
         #==============================================================
         # [bong][2026-12-17] AR-012 --conformal : 방금 모은 표본(samples.jsonl)으로 이어서 conformal 표
         #==============================================================
@@ -1312,6 +1398,19 @@ async def run_eval_command(config:dict, args)->int:
             return conformal_result["exit_code"]
         #==============================================================
         return result["exit_code"]
+    #-------------------------------------------------------------------
+    elif args.action == "polarity-review":        # [bong][2026-12-18] AR-016 모순 라벨 사람 검수 대기열 · 두 검수자 κ
+        return run_polarity_review(config=config, args=args)
+    #-------------------------------------------------------------------
+    elif args.action == "split-check":            # [bong][2026-12-18] AR-016 평가셋 · 보정용 셋 겹침 · 문서군별 문항 수
+        from .evalsets import DEFAULT_MIN_GROUP_ITEMS, run_split_check
+        evalset_paths = [path.strip() for path in args.evalset.split(",") if path.strip()]   # 쉼표로 여러 평가셋
+        min_group_items = DEFAULT_MIN_GROUP_ITEMS
+        if args.min_items > 0:
+            min_group_items = args.min_items
+        outcome = run_split_check(config=config, evalset_paths=evalset_paths, calibset_path=args.calibset,
+                                  min_group_items=min_group_items)
+        return outcome["exit_code"]
     #-------------------------------------------------------------------
     elif args.action == "jev-drift":              # [bong][2026-12-16] AR-008 운영 중 Jev 확률 분포 감시 (PSI)
         from .calibrate import run_jev_drift
@@ -1416,11 +1515,13 @@ def build_arg_parser()->argparse.ArgumentParser:
                                                 "jev-calib", "jev-drift",
                                                 "rerank-sim",
                                                 "compare", "agree",
-                                                "kopub-import", "kopub-diag"])   # [bong][2026-12-17] kopub-* = AR-013
+                                                "kopub-import", "kopub-diag",    # [bong][2026-12-17] kopub-* = AR-013
+                                                "polarity-review", "split-check"])   # [bong][2026-12-18] AR-016
                                                 # [bong][2026-12-17] compare · agree = AR-014   # [bong][2026-12-09] nav = OKF 목차 · 링크 탐색 · [bong][2026-12-16] ragas = AR-005 · jev-calib · jev-drift = AR-008 · rerank-sim = AR-009
     eval_parser.add_argument("--set", default="v2", choices=SET_NAMES,
                              help="평가셋 ([bong][2026-12-01] onto = 온톨로지 평가셋, doc2 를 색인한 --db 에서)")
-    eval_parser.add_argument("--name", required=True, help="결과 이름 (eval/runs/<이름>.jsonl)")
+    # [bong][2026-12-18] AR-016 required=True → 실행 때 확인 (polarity-review · split-check 는 --name 없이 돌게)
+    eval_parser.add_argument("--name", default="", help="결과 이름 (eval/runs/<이름>.jsonl) — polarity-review · split-check 외에는 필수")
     eval_parser.add_argument("--limit", type=int, default=0, help="문항 수 제한 (0=전부)")
     eval_parser.add_argument("--no-generate", action="store_true", help="답 생성 없이 검색 · 판단만")
     eval_parser.add_argument("--batches", type=int, default=3, help="판정 묶음 파일 수")
@@ -1452,6 +1553,18 @@ def build_arg_parser()->argparse.ArgumentParser:
     # [bong][2026-12-17] AR-011 eval jev-calib --polarity-labels (모순 라벨로 J9 · J9C 성적표, --name 없이도 됨)
     eval_parser.add_argument("--polarity-labels", default="",
                              help="jev-calib: 모순 라벨 파일 (예: eval/polarity/labels.jsonl) — Jev 로 J9 · J9C 를 물어 polarity.md · J9C 줄")
+    #==============================================================
+    # [bong][2026-12-18] AR-016 eval polarity-review · split-check · jev-calib --group-by 옵션
+    #==============================================================
+    eval_parser.add_argument("--reviewer", default="", help="polarity-review: 검수자 이름 → eval/polarity/labels_review_<이름>.jsonl")
+    eval_parser.add_argument("--file", default="", help="polarity-review: 후보 파일 (default=eval/polarity/manual_candidates.jsonl)")
+    eval_parser.add_argument("--redo", action="store_true", help="polarity-review: 이미 판정한 줄도 다시 보기 (마지막 판정이 이김)")
+    eval_parser.add_argument("--agree", default="", help="polarity-review: 두 검수자 일치도 'a,b' (Cohen κ · 불일치 목록)")
+    eval_parser.add_argument("--group-by", default="", choices=["", "set"],
+                             help="jev-calib: 표본을 평가셋(set)별로 나눠 그룹별 보정표 calibration.<그룹>.json · groups.md (없으면 예전과 같음)")
+    eval_parser.add_argument("--evalset", default="", help="split-check: 평가셋 경로 쉼표 목록 (default=[eval].evalset_gov_v2,evalset_gov)")
+    eval_parser.add_argument("--calibset", default="", help="split-check: 보정용 셋 경로 (default=[eval].calibset_gov)")
+    #==============================================================
     # [bong][2026-12-16] AR-009 eval search · rerank-sim 옵션
     eval_parser.add_argument("--variants", default="",
                              help="search: 방식 이름 쉼표 목록 (예: hybrid_1_1,hybrid_1_1+rerank@nori+bigram_0.3, 없으면 전부)")

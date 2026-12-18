@@ -8,6 +8,8 @@
 # - 설치 : uv pip install -e "packages/arag_app[calib]"   (numpy · scipy · scikit-learn · matplotlib)
 # - 실행 : .venv/bin/python -m arag_app eval jev-calib --name RUN1,RUN2[,GOVRUN] [--fit]
 #          .venv/bin/python -m arag_app eval jev-drift --name drift_1216 --days 7
+#          [bong][2026-12-18] AR-016 문서군(평가셋)별 보정표 : ... eval jev-calib --name RUN1,GOVRUN --group-by set --fit
+#                             (이미 모은 표본만으로 : --samples eval/calib/ar008_v4/samples.jsonl --group-by set --fit --out ar016_group)
 # - 출처 : Guo et al. 2017 "On Calibration of Modern Neural Networks" (온도 스케일링 · ECE)
 #          Platt 1999 "Probabilistic Outputs for Support Vector Machines" (Platt 스케일링)
 #          PSI(Population Stability Index) — 분포 변화 지표 (0.1 주의 · 0.2 경보 관례)
@@ -39,7 +41,8 @@ from .jev_judges import judge_questions
 __all__ = ["expected_calibration_error", "brier_score", "auroc", "reliability_bins",
            "fit_temperature", "fit_platt", "bootstrap_intervals", "fit_judge_calibration", "split_of", "label_j9_sentence",
            "extract_span_records", "collect_samples", "metrics_rows", "suggest_thresholds",
-           "population_stability_index", "drift_level", "run_jev_calib", "run_jev_drift"]
+           "population_stability_index", "drift_level", "run_jev_calib", "run_jev_drift",
+           "group_split_of", "run_group_calibration", "run_group_calibration_from_file"]   # [bong][2026-12-18] AR-016
 
 #----------------------------------------------------------------------
 # 전역 변수들 선언
@@ -75,6 +78,7 @@ CALIB_DEFAULTS:dict = {
     "calib_ratio": 0.3,                     # 시드로 나눌 때 보정용 비율
     "doc_dbs": ["agentic_rag_gov07"],       # 청크 글을 찾을 추가 색인 DB (gov 평가는 회사 + 정부 문서 DB 에서 돌았음)
     "j7_testset": "",                       # J7 라벨 시험지 (Claude 판정 gold, 예: ../Scout/work/jev/j7_testset.jsonl) — 비우면 J7 은 라벨 없음
+    "min_group_n": 30,                      # [bong][2026-12-18] AR-016 --group-by : 그룹의 라벨 문항이 이보다 적으면 맞추지 않고 경고 (AR-012 보정용 최소 30 과 같은 기준)
 }
 
 # 판정 → (설정 절, 키, 의미) — 문턱 제안 때 현재 값 표시 · suggest.toml 에 씀
@@ -1399,11 +1403,12 @@ def write_report(path:str, names:list, samples:list, rows:list, stats:dict, prob
 # -option : j7_testset = J7 시험지 경로 (default=[eval.calib].j7_testset)
 # -option : polarity_labels = [bong][2026-12-17] AR-011 모순 라벨 파일 — 주면 Jev 로 J9 · J9C 를 물어 라벨 표본을 더함
 #           (names 가 비어 있어도 됨 = 라벨 파일만으로 성적표, 이때 J7 시험지는 안 붙임), polarity_decider = 시험용 가짜 Jev
-# -out: result:dict = {"out_dir","samples","problems","table","exit_code"}
+# -option : group_by = [bong][2026-12-18] AR-016 표본을 이 키(예: 'set')로 나눠 그룹별 보정표 · 지표표도 (default="" = 예전과 같음)
+# -out: result:dict = {"out_dir","samples","problems","table","exit_code"} (+ group_by 면 "groups")
 #----------------------------------------------------------------------
 def run_jev_calib(config:dict, names:list, fit:bool=False, out_name:str="", calib_out:str="",
                   j7_testset:str="", spans_fetcher=None, chunk_fetcher=None,
-                  polarity_labels:str="", polarity_decider=None)->dict:
+                  polarity_labels:str="", polarity_decider=None, group_by:str="")->dict:
     assert len(names) > 0 or polarity_labels, f'names is empty'      # [bong][2026-12-17] AR-011 라벨 파일만으로도 됨
     calib_config = calib_settings(config=config)
     default_out_name = names[0] if len(names) > 0 else "polarity"
@@ -1491,6 +1496,305 @@ def run_jev_calib(config:dict, names:list, fit:bool=False, out_name:str="", cali
             if table is not None:
                 line += f' | 보정 ECE={fmt(row.get("ece_cal"))} AUROC={fmt(row.get("auroc_cal"))}'
             print(line)
+
+    #==============================================================
+    # [bong][2026-12-18] AR-016 --group-by : 위 결과(전체)는 그대로 두고 그룹별 보정표 · 지표표를 더 만듦
+    #==============================================================
+    if group_by:
+        group_result = run_group_calibration(config=config, samples=samples, out_dir=out_dir, fit=fit, names=names,
+                                             group_by=group_by, pooled_table=table)
+        result["groups"] = group_result["groups"]
+    #==============================================================
+    return result
+
+
+#==============================================================
+# [bong][2026-12-18] AR-016 11-1) 문서군(평가셋)별 보정표 — eval jev-calib --group-by set
+#   => 문제 : v2 로 맞춘 보정 · 문턱이 gov 에서 α 를 못 지킴(AR-012) → 문서군마다 확률이 다르게 틀리는지 따로 잼
+#   => 방법 : 표본을 group_by 키(기본 set)로 나누고, 그룹마다 기존 fit_calibration(보정용 30% 맞춤 · 확인용 70% 확인)을 그대로 돌림
+#      gov 는 원래 늘 확인 전용("gov")이라 그룹 안에서는 문항 해시로 30/70 을 다시 나눔(늘 같은 결과)
+#   => 출력 : calibration.<그룹>.json (--fit), groups.md · groups.json (그룹 × 판정 지표 + 다른 그룹 보정표를 썼을 때 ECE)
+#   => 운영 설정에는 쓰지 않음 (보고서에 "그룹별 보정 필요 여부" 만 — plan 위험과 대책)
+#==============================================================
+GROUP_MISSING = "(없음)"        # 그룹 키가 없는 표본의 그룹 이름
+
+
+#----------------------------------------------------------------------
+# 그룹 안 분할 => 이미 calib · check 면 그대로(v2 분할 파일 유지), 아니면(gov 등) 시드 + 평가셋 + 문항 해시로 30/70
+#   => 문항 단위라 같은 문항의 반복 run · 청크는 늘 같은 쪽 (누출 방지 — AR-008 plan 결정 6 과 같음)
+# -in : sample = {"split": "gov", "set": "gov", "item_id": "G101"}
+# -option : seed = 7, calib_ratio = 0.3
+# -out: split:str = 'calib' | 'check'
+#----------------------------------------------------------------------
+def group_split_of(sample:dict, seed:int=7, calib_ratio:float=0.3)->str:
+    current_split = sample.get("split", "")
+    if current_split in ("calib", "check"):
+        return current_split
+    key_text = f'{seed}:group:{sample.get("set", "")}:{sample.get("item_id", "")}'
+    digest = hashlib.sha256(key_text.encode("utf-8")).hexdigest()
+    position = int(digest[:8], 16) / 0xFFFFFFFF          # 0~1
+    if position < calib_ratio:
+        return "calib"
+    return "check"
+
+
+#----------------------------------------------------------------------
+# 그룹 이름 → 파일 이름에 쓸 수 있는 글자 ('계약 · 조달' → '계약___조달')
+#----------------------------------------------------------------------
+def safe_group_name(group_name:str)->str:
+    return re.sub(r'[^\w.-]', '_', group_name)
+
+
+#----------------------------------------------------------------------
+# 표본을 그룹으로 나누기 (그룹 안 분할을 다시 붙인 복사본 — 원래 표본은 바꾸지 않음)
+# -in : samples, group_by = 'set'
+# -option : seed · calib_ratio = 분할 시드 · 비율
+# -out: groups:dict = {그룹: [표본 복사본, …]} (그룹 이름 순)
+#----------------------------------------------------------------------
+def split_samples_by_group(samples:list, group_by:str, seed:int=7, calib_ratio:float=0.3)->dict:
+    groups:dict = {}
+    for sample in samples:
+        group_value = sample.get(group_by)
+        if group_value is None or group_value == "":
+            group_name = GROUP_MISSING
+        else:
+            group_name = str(group_value)
+        group_sample = dict(sample)                      # 복사본 (split 만 바꿈)
+        group_sample["split"] = group_split_of(sample=sample, seed=seed, calib_ratio=calib_ratio)
+        groups.setdefault(group_name, []).append(group_sample)
+    sorted_groups:dict = {}
+    for group_name in sorted(groups.keys()):
+        sorted_groups[group_name] = groups[group_name]
+    return sorted_groups
+
+
+#----------------------------------------------------------------------
+# 라벨 있는 문항 수 (그룹 표본 부족 판단 — 표본 줄 수가 아니라 문항 수, AR-012 "보정용 질문 27개" 와 같은 단위)
+# -in : samples
+# -out: count:int
+#----------------------------------------------------------------------
+def labeled_item_count(samples:list)->int:
+    item_keys:set = set()
+    for sample in samples:
+        if sample.get("label") is None:
+            continue
+        item_keys.add((sample.get("set", ""), sample.get("item_id", "")))
+    return len(item_keys)
+
+
+#----------------------------------------------------------------------
+# 표 묶음의 ECE (보정표 하나로)
+# -in : samples = 라벨 있는 표본, table = 보정표 | None (None 이면 원래 확률)
+# -out: ece:float|None
+#----------------------------------------------------------------------
+def ece_with_table(samples:list, table:dict|None):
+    labels = [sample["label"] for sample in samples]                    # 라벨만
+    probs = [calibrated_prob(sample, table) for sample in samples]       # 보정표를 쓴 확률
+    return expected_calibration_error(probs, labels)
+
+
+#----------------------------------------------------------------------
+# 그룹별 보정표 · 지표표 만들기 (spec US2 · FR-004 · FR-005)
+#   1) 표본을 group_by 로 나눔 (그룹 안 30/70 다시 나눔)
+#   2) 그룹마다 라벨 문항 수 < min_group_n 이면 "표본 부족" 경고, 맞추지 않음 (지표는 냄)
+#   3) --fit 이면 그룹마다 fit_calibration → calibration.<그룹>.json
+#   4) 그룹 × 판정 지표 : 전체 ECE · Brier · AUROC, 확인용 ECE (원래 · 자기 그룹 보정 · 다른 그룹 보정 · 전체 보정)
+# -in : config, samples, out_dir, fit, names = 원본 run 이름들
+# -option : group_by = 'set' (default), pooled_table = 그룹 없이 맞춘 전체 보정표 (있으면 비교 칸)
+#           min_group_n = 그룹 최소 문항 수 (default=[eval.calib].min_group_n, 30)
+# -out: result:dict = {"groups": {그룹: {"status","n_items","n_samples","table_file","judges": {판정: 지표}}}, "warnings": [...]}
+#----------------------------------------------------------------------
+def run_group_calibration(config:dict, samples:list, out_dir:str, fit:bool, names:list, group_by:str="set",
+                          pooled_table:dict|None=None, min_group_n:int|None=None)->dict:
+    assert group_by, f'group_by is empty'
+    calib_config = calib_settings(config=config)
+    if min_group_n is None:
+        min_group_n = int(calib_config.get("min_group_n", 30))
+    seed = int(calib_config.get("split_seed", 7))
+    calib_ratio = float(calib_config.get("calib_ratio", 0.3))
+    result:dict = {"group_by": group_by, "min_group_n": min_group_n, "groups": {}, "warnings": []}
+
+    # 1) 나누기
+    groups = split_samples_by_group(samples=samples, group_by=group_by, seed=seed, calib_ratio=calib_ratio)
+
+    # 2) · 3) 그룹마다 표본 수 확인 → 맞춤
+    tables:dict = {}                 # {그룹: 보정표} — 맞춘 그룹만
+    for group_name, group_samples in groups.items():
+        item_count = labeled_item_count(group_samples)
+        group_info:dict = {"status": "ok", "n_items": item_count, "n_samples": len(group_samples),
+                           "table_file": "", "judges": {}}
+        if item_count < min_group_n:
+            group_info["status"] = "표본 부족"
+            warning = f'{group_by}={group_name} : 라벨 문항 {item_count} < {min_group_n} → 표본 부족, 보정표 안 맞춤'
+            result["warnings"].append(warning)
+            print(f'[warn]jev-calib --group-by=>{warning}')
+        elif fit:
+            table = fit_calibration(config=config, samples=group_samples, names=names)
+            table["group_by"] = group_by                 # 어떤 기준 · 어떤 그룹의 표인지 남김
+            table["group"] = group_name
+            table["group_split"] = "그룹 안 30/70 (calib · check 는 그대로, 나머지는 문항 해시)"
+            table_file = f'calibration.{safe_group_name(group_name)}.json'
+            with open(os.path.join(out_dir, table_file), "w", encoding="utf-8") as f:
+                json.dump(table, f, ensure_ascii=False, indent=2)
+            print(f'*그룹 보정표 저장:{os.path.join(out_dir, table_file)}')
+            tables[group_name] = table
+            group_info["table_file"] = table_file
+        result["groups"][group_name] = group_info
+
+    # 4) 그룹 × 판정 지표
+    for group_name, group_samples in groups.items():
+        group_info = result["groups"][group_name]
+        own_table = tables.get(group_name)
+        for judge_id in LABELED_JUDGES + ["J9C"]:
+            labeled = [sample for sample in group_samples if sample["judge"] == judge_id and sample["label"] is not None]
+            if len(labeled) == 0:
+                continue
+            check_samples = [sample for sample in labeled if sample["split"] == "check"]
+            labels = [sample["label"] for sample in labeled]
+            probs_raw = [sample["prob_raw"] for sample in labeled]
+            judge_info:dict = metrics_of(probs_raw, labels)              # 그룹 전체 원래 확률 지표
+            judge_info["check_n"] = len(check_samples)
+            judge_info["check_ece_raw"] = None
+            judge_info["check_ece_own"] = None
+            judge_info["check_ece_pooled"] = None
+            judge_info["check_ece_by"] = {}
+            judge_info["method"] = ""
+            if own_table is not None:
+                judge_info["method"] = own_table.get("judges", {}).get(judge_id, {}).get("method", "none")
+            if len(check_samples) > 0:
+                judge_info["check_ece_raw"] = ece_with_table(check_samples, None)
+                if own_table is not None:
+                    judge_info["check_ece_own"] = ece_with_table(check_samples, own_table)
+                if pooled_table is not None:
+                    judge_info["check_ece_pooled"] = ece_with_table(check_samples, pooled_table)
+                # 다른 그룹 보정표를 이 그룹에 썼을 때 (예: v2 표 → gov) — 그룹별 보정이 필요한지 보는 칸
+                for other_name, other_table in tables.items():
+                    if other_name == group_name:
+                        continue
+                    judge_info["check_ece_by"][other_name] = ece_with_table(check_samples, other_table)
+            group_info["judges"][judge_id] = judge_info
+
+    # 5) 파일
+    with open(os.path.join(out_dir, "groups.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    write_group_report(path=os.path.join(out_dir, "groups.md"), result=result, names=names, fit=fit,
+                       has_pooled=pooled_table is not None)
+    print(f'*그룹 지표표:{os.path.join(out_dir, "groups.md")}')
+    for group_name, group_info in result["groups"].items():
+        for judge_id, judge_info in group_info["judges"].items():
+            print(f'{group_by}={group_name:8s} {judge_id:4s} n={judge_info["n"]:5d} ECE={fmt(judge_info["ece"])} '
+                  f'확인용 ECE 원래={fmt(judge_info["check_ece_raw"])} 자기보정={fmt(judge_info["check_ece_own"])} '
+                  f'[{group_info["status"]}]')
+    return result
+
+
+#----------------------------------------------------------------------
+# groups.md 쓰기 — 그룹 요약 · 그룹 × 판정 지표 · 다른 그룹 보정표를 쓴 ECE
+# -in : path, result = run_group_calibration 결과, names, fit, has_pooled = 전체 보정표 칸 여부
+#----------------------------------------------------------------------
+def write_group_report(path:str, result:dict, names:list, fit:bool, has_pooled:bool):
+    group_by = result["group_by"]
+    group_names = list(result["groups"].keys())
+    lines:list = [f'# Jev 그룹별 보정 (AR-016, --group-by {group_by}) — {datetime.date.today().isoformat()}', "",
+                  f'- 평가 run : {", ".join(names) if names else "(표본 파일)"}',
+                  f'- 그룹 최소 라벨 문항 : {result["min_group_n"]} (미만이면 보정표를 맞추지 않음)',
+                  "- 그룹 안 분할 : calib · check 표본은 그대로, gov 처럼 확인 전용이던 표본은 문항 해시로 30/70",
+                  "- 확인용 ECE 칸 : 원래 확률 / 자기 그룹 보정표 / 전체(그룹 없이 맞춘) 보정표 / 다른 그룹 보정표 — 작을수록 좋음",
+                  "- 운영 보정표(config/jev_calibration)는 바꾸지 않음", ""]
+    if len(result["warnings"]) > 0:
+        lines.append("## 경고")
+        for warning in result["warnings"]:
+            lines.append(f'- {warning}')
+        lines.append("")
+
+    # 1) 그룹 요약
+    lines.append("## 그룹")
+    lines.append("| 그룹 | 상태 | 라벨 문항 | 표본 | 보정표 |")
+    lines.append("|---|---|---:|---:|---|")
+    for group_name, group_info in result["groups"].items():
+        table_file = group_info["table_file"]
+        if not table_file:
+            if fit:
+                table_file = "-"
+            else:
+                table_file = "(--fit 없음)"
+        lines.append(f'| {group_name} | {group_info["status"]} | {group_info["n_items"]} | {group_info["n_samples"]} | {table_file} |')
+    lines.append("")
+
+    # 2) 그룹 × 판정
+    header = "| 그룹 | 판정 | n | 1 비율 | ECE | Brier | AUROC | 방식 | 확인용 n | 확인용 ECE 원래 | 자기 보정 |"
+    divider = "|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|"
+    if has_pooled:
+        header += " 전체 보정 |"
+        divider += "---:|"
+    for other_name in group_names:
+        header += f' {other_name} 표 |'
+        divider += "---:|"
+    lines.append("## 그룹 × 판정 지표")
+    lines.append(header)
+    lines.append(divider)
+    for group_name, group_info in result["groups"].items():
+        for judge_id, judge_info in group_info["judges"].items():
+            line = (f'| {group_name} | {judge_id} | {judge_info["n"]} | {fmt(judge_info["pos_rate"])} | '
+                    f'{fmt(judge_info["ece"])} | {fmt(judge_info["brier"])} | {fmt(judge_info["auroc"])} | '
+                    f'{judge_info["method"] or "-"} | {judge_info["check_n"]} | {fmt(judge_info["check_ece_raw"])} | '
+                    f'{fmt(judge_info["check_ece_own"])} |')
+            if has_pooled:
+                line += f' {fmt(judge_info["check_ece_pooled"])} |'
+            for other_name in group_names:
+                if other_name == group_name:
+                    line += " (자기) |"
+                else:
+                    line += f' {fmt(judge_info["check_ece_by"].get(other_name))} |'
+            lines.append(line)
+    lines.append("")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+#----------------------------------------------------------------------
+# 이미 모은 표본 파일만으로 그룹별 보정 (평가 run · obs · Jev 를 다시 부르지 않음 — GPU · 서버 없이)
+#   => 그룹 없이 맞춘 전체 보정표도 같은 표본으로 다시 맞춰 비교 칸에 씀 (--fit 일 때)
+# -in : config, samples_path = 'eval/calib/ar008_v4/samples.jsonl', out_name = 'ar016_group'
+# -option : fit, group_by = 'set', names = 표 머리에 적을 run 이름 (없으면 표본의 run 이름들)
+# -out: result:dict = {"out_dir","exit_code","groups","pooled_table"}
+#----------------------------------------------------------------------
+def run_group_calibration_from_file(config:dict, samples_path:str, out_name:str, fit:bool=False,
+                                    group_by:str="set", names:list|None=None)->dict:
+    assert samples_path, f'samples_path is empty'
+    assert out_name, f'out_name is empty'
+    calib_config = calib_settings(config=config)
+    full_samples_path = project_path(config, samples_path)
+    result:dict = {"out_dir": "", "exit_code": 0, "groups": {}, "pooled_table": None}
+    if not os.path.isfile(full_samples_path):
+        print(f'[error]jev-calib --group-by=>표본 파일 없음:{full_samples_path}')
+        result["exit_code"] = 2
+        return result
+    out_dir = os.path.join(project_path(config, calib_config["out_dir"]), out_name)
+    os.makedirs(out_dir, exist_ok=True)
+    result["out_dir"] = out_dir
+
+    # 1) 표본 읽기 · run 이름
+    samples = read_jsonl(full_samples_path)
+    if names is None or len(names) == 0:
+        names = []
+        for sample in samples:
+            run_name = sample.get("run", "")
+            if run_name and run_name not in names:
+                names.append(run_name)
+
+    # 2) 전체 보정표 (비교용, --fit 일 때) — 운영 보정표 경로에는 쓰지 않음
+    pooled_table = None
+    if fit:
+        pooled_table = fit_calibration(config=config, samples=samples, names=names)
+        with open(os.path.join(out_dir, "calibration.json"), "w", encoding="utf-8") as f:
+            json.dump(pooled_table, f, ensure_ascii=False, indent=2)
+    result["pooled_table"] = pooled_table
+
+    # 3) 그룹별
+    group_result = run_group_calibration(config=config, samples=samples, out_dir=out_dir, fit=fit, names=names,
+                                         group_by=group_by, pooled_table=pooled_table)
+    result["groups"] = group_result["groups"]
     return result
 
 
