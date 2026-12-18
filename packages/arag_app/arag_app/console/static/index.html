@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<!--
+  AgenticRAG 운영 콘솔 1단계 (AR-006) — obs 실행 기록 읽기 화면
+  - 빌드 단계 없는 정적 HTML + 순수 JS (console.js). 값은 모두 textContent 로만 넣는다 (HTML 삽입 금지)
+  - 인라인 스크립트 · 스타일 없음 (서버 CSP 가 막음) → 스타일은 console.css, 동작은 console.js
+  - 화면 : 실행 목록(거르기 · 쪽) → run 상세(요약 · 단계 시간 막대 · 답 / 근거 / Verify / 원문 / 전체 JSON) / 단계 지표
+-->
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgenticRAG 운영 콘솔</title>
+  <link rel="stylesheet" href="/static/console.css">
+</head>
+<body>
+  <!-- 머리 : 제목 · 화면 고르기 · obs DB 연결 상태 -->
+  <header class="top">
+    <h1>AgenticRAG 운영 콘솔</h1>
+    <nav>
+      <a href="#runs" id="nav-runs">실행 목록</a>
+      <a href="#stages" id="nav-stages">단계 지표</a>
+    </nav>
+    <span id="db-status" class="db-status">연결 확인 중…</span>
+  </header>
+
+  <!-- 오류 한 줄 (obs DB 연결 실패 등) -->
+  <div id="error-line" class="error-line" hidden></div>
+
+  <main>
+    <!--=============================================================
+      1) 실행 목록 (US1)
+    ==============================================================-->
+    <section id="view-runs">
+      <form id="run-filter" class="filters" autocomplete="off">
+        <label>경로
+          <select name="route">
+            <option value="">전체</option>
+            <option value="simple">simple</option>
+            <option value="complex">complex</option>
+            <option value="auto">auto</option>
+            <option value="search">search (MCP)</option>
+            <option value="get_source">get_source (MCP)</option>
+          </select>
+        </label>
+        <label>상태
+          <select name="status">
+            <option value="">전체</option>
+            <option value="ok">ok</option>
+            <option value="error">error</option>
+            <option value="timeout">timeout</option>
+          </select>
+        </label>
+        <label>종류
+          <select name="kind">
+            <option value="">전체</option>
+            <option value="ask">ask</option>
+            <option value="eval">eval</option>
+            <option value="mcp">mcp</option>
+          </select>
+        </label>
+        <label>사용자 id <input name="user" type="text" size="10"></label>
+        <label>시작 <input name="since" type="datetime-local"></label>
+        <label>끝 <input name="until" type="datetime-local"></label>
+        <label>최소 ms <input name="min_ms" type="number" min="0" step="100" size="7"></label>
+        <label>정렬
+          <select name="sort">
+            <option value="recent">최신순</option>
+            <option value="slow">느린 순</option>
+          </select>
+        </label>
+        <label>줄 수
+          <select name="size">
+            <option value="20">20</option>
+            <option value="50" selected>50</option>
+            <option value="100">100</option>
+            <option value="200">200</option>
+          </select>
+        </label>
+        <button type="submit">조회</button>
+        <button type="button" id="filter-reset">초기화</button>
+      </form>
+
+      <table class="grid" id="run-table">
+        <thead>
+          <tr><th>시각</th><th>종류</th><th>경로</th><th>상태</th><th class="num">총 시간</th><th>사용자</th><th>질문</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <div class="pager">
+        <button type="button" id="page-prev">◀ 이전</button>
+        <span id="page-info"></span>
+        <button type="button" id="page-next">다음 ▶</button>
+      </div>
+    </section>
+
+    <!--=============================================================
+      2) run 상세 (US1 · US2)
+    ==============================================================-->
+    <section id="view-run" hidden>
+      <p><a href="#runs" id="back-to-list">◀ 목록으로</a></p>
+      <dl id="run-summary" class="summary"></dl>
+
+      <h2>단계 흐름 <small>(막대를 누르면 span 필드가 펼쳐짐)</small></h2>
+      <div id="timeline" class="timeline"></div>
+
+      <div class="tabs" id="detail-tabs">
+        <button type="button" data-tab="answer" class="active">답</button>
+        <button type="button" data-tab="evidence">근거</button>
+        <button type="button" data-tab="verify">Verify</button>
+        <button type="button" data-tab="payloads">원문</button>
+        <button type="button" data-tab="json">run 전체</button>
+      </div>
+      <div id="tab-body" class="tab-body"></div>
+    </section>
+
+    <!--=============================================================
+      3) 단계 지표 (US3)
+    ==============================================================-->
+    <section id="view-stages" hidden>
+      <form id="stage-filter" class="filters" autocomplete="off">
+        <label>기간
+          <select name="days">
+            <option value="1">1일</option>
+            <option value="7" selected>7일</option>
+            <option value="30">30일</option>
+            <option value="90">90일</option>
+            <option value="400">400일</option>
+          </select>
+        </label>
+        <label>또는 시작 <input name="since" type="datetime-local"></label>
+        <label>끝 <input name="until" type="datetime-local"></label>
+        <button type="submit">조회</button>
+      </form>
+      <p id="stage-range" class="note"></p>
+      <table class="grid" id="stage-table">
+        <thead>
+          <tr><th>단계</th><th>이름</th><th class="num">건수</th><th class="num">p50 ms</th><th class="num">p95 ms</th>
+              <th class="num">평균 ms</th><th class="num">실패</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer class="foot">읽기 전용 · obs 기록이 남긴 범위만 보여 줍니다 (원문은 [obs].level = full 일 때만)</footer>
+  <script src="/static/console.js"></script>
+</body>
+</html>

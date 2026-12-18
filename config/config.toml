@@ -574,6 +574,20 @@ max_text_chars = 1500          # ask 근거 · search 결과 글 앞부분 글�
 source_max_chars = 8000        # get_source 원문 글자 수 상한 (넘으면 자르고 truncated = true)
 strict_acl = false             # true = 그룹 제한 + ACL 미지원 경로 설정이면 시작 거부 (CLI --strict-acl 도 같음)
 
+#----------------------------------------------------------------------
+# [bong][2026-12-18] AR-006 운영 콘솔 1단계 (python -m arag_app console) — obs 실행 기록(runs · spans · stage_metrics) 읽기 화면
+# - 선택 설치 : uv pip install -e "packages/arag_app[console]"  → 브라우저 http://127.0.0.1:8090/
+# - 읽기 전용 : obs DB 에 find · aggregate 만 씀. 색인 DB 는 아예 열지 않음 (원문은 obs level 이 남긴 만큼만)
+# - 인증이 없으므로 기본은 이 컴퓨터(127.0.0.1)만. 다른 PC 에 열려면 allow_remote = true + 시작 경고 (고객 PC 공개 금지)
+#----------------------------------------------------------------------
+[console]
+host = "127.0.0.1"             # 열 주소 — 127.0.0.1(이 컴퓨터만) | 0.0.0.0(모든 주소, allow_remote = true 일 때만 허용)
+port = 8090                    # 열 포트 (브라우저 http://127.0.0.1:8090/)
+page_size = 50                 # 실행 목록 한 쪽 줄 수 (화면에서 고르는 크기의 기본값, 상한 200)
+allow_remote = false           # true 면 127.0.0.1 · localhost 밖의 주소로 여는 것을 허용 (시작 때 경고) — 기본 false = 거부
+mongo_uri = ""                 # 읽을 MongoDB 주소 — 비우면 [obs].uri → [mongo].uri. 읽기 전용 사용자 URI 를 주면 더 안전 ("env:이름" 가능)
+stage_days = 7                 # 단계 지표 탭 기본 기간(일) — 화면에서 바꿀 수 있음
+
 # [bong][2026-12-16] AR-010 답변 스트리밍 (specs/AR-010-streaming-answer) — CLI ask · chat 에서 답을 만들어지는 대로 흘려 찍기
 #   => [bong][2026-12-17] 기본 켬(사용자 결정). 켜면 근거 목록 → 답이 글자 단위로 → 끝에 상세. --stream · --no-stream 이 이 값보다 우선
 #   => 평가(eval run) · MCP 는 이 값과 상관없이 스트리밍을 안 씀 (eval run --stream-check 만 예외 — 확인용)

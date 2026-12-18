@@ -4,6 +4,7 @@
 # - 실행 : python -m arag_app index          (증분 색인)
 #          python -m arag_app status         (색인 현황)
 #          python -m arag_app obs replay-spool
+#          python -m arag_app console        ([bong][2026-12-18] AR-006 운영 콘솔, [console] 선택 설치)
 #----------------------------------------------------------------------
 [project]
 name = "arag_app"
@@ -22,6 +23,11 @@ mcp = ["mcp==2.3.0"]
 # [bong][2026-12-16] AR-008 선택 설치 — eval jev-calib · jev-drift (보정 맞춤 · AUROC 확인 · 신뢰도 도표)
 #   uv pip install -e "packages/arag_app[calib]"
 calib = ["numpy>=1.26", "scipy>=1.11", "scikit-learn>=1.4", "matplotlib>=3.8"]
+# [bong][2026-12-18] AR-006 선택 설치 — 운영 콘솔 1단계 (obs 실행 기록 읽기 화면, python -m arag_app console)
+#   uv pip install -e "packages/arag_app[console]"
+#   => 판 고정 : 나온 지 2주 넘은 판만 (fastapi 0.165.1 = 2026-12-03, uvicorn 0.55.0 = 2026-11-28, httpx 0.29.0 = 2026-11-26)
+#   => httpx 는 시험(FastAPI TestClient)용 — 콘솔 실행에는 필요 없지만 같이 넣어 시험이 건너뛰어지지 않게 함
+console = ["fastapi==0.165.1", "uvicorn==0.55.0", "httpx==0.29.0"]
 
 [project.scripts]
 agentic-rag = "arag_app.cli:main"
@@ -31,4 +37,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["arag_app"]
+packages = ["arag_app", "arag_app.console"]   # [bong][2026-12-18] AR-006 콘솔 하위 패키지 추가 (일반 설치에서도 들어가게)
+
+# [bong][2026-12-18] AR-006 콘솔 화면 파일(정적 HTML · JS)도 패키지에 넣음
+[tool.setuptools.package-data]
+"arag_app.console" = ["static/*"]

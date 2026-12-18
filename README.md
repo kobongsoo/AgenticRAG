@@ -30,7 +30,7 @@ Retrieve → Analyze → Summarize → Aggregate → Reason → Generate → Ver
 
 서버 주소는 모두 `config/config.toml` 에 있습니다.
 
-### 추가 기능 현황 (백로그 AR-xxx, 2026-12-17 기준)
+### 추가 기능 현황 (백로그 AR-xxx, 2026-12-18 기준)
 
 개발 백로그 「제품 기능·기술 개발 후보」 AgenticRAG 탭에서 **완료**로 닫은 항목입니다. 기본값은 지금 `config/config.toml` 기준입니다.
 
@@ -40,6 +40,7 @@ Retrieve → Analyze → Summarize → Aggregate → Reason → Generate → Ver
 | AR-002 | OKF 번들 점검 · 오류장부 | 명령 | `lint-okf`, `[okf.lint]` | [사용설명서](report/OKF_번들점검_사용설명서_20261216.md) |
 | AR-003 | 문서 판(버전) 필터 — 현행 판 우선 | **켬** | `[retrieve].version_filter = "current"`, `versions` | [사용설명서](report/판필터_사용설명서_20261216.md) · [평가](report/판필터_평가보고서_20261216.md) |
 | AR-005 | OpenTelemetry 내보내기 · RAGAS 지표 | 끔 | `[obs.otel]`, `eval ragas` | [사용설명서](report/OTel_RAGAS_사용설명서_20261216.md) · [평가](report/OTel_RAGAS_평가보고서_20261216.md) |
+| AR-006 | 운영 콘솔 1단계 — 실행 기록(run · span · 근거 · 단계 지표) 읽기 화면, 로컬 전용 | 명령 | `console`, `[console]` (선택 설치 `[console]`) | [사용설명서](report/운영콘솔_사용설명서_20261218.md) |
 | AR-007 | MCP 서버 (ask · search · get_source, ACL 유지) | 명령 | `mcp --groups` | [사용설명서](report/MCP서버_사용설명서_20261216.md) · [평가](report/MCP서버_평가보고서_20261216.md) |
 | AR-008 | Jev 확률 보정표 · 분포 감시 | 끔 | `[jev.calibration]`, `eval jev-calib` · `jev-drift` | [사용설명서](report/Jev보정_사용설명서_20261216.md) · [평가](report/Jev보정_평가보고서_20261216.md) |
 | AR-009 | 리랭커 적응형 생략 · BM25 분석기 변형 | 끔 (Nori 유지) | `[retrieve.adaptive_rerank]`, `[mongo].text_variant` | [사용설명서](report/리랭커생략_BM25분석기_사용설명서_20261216.md) · [평가](report/리랭커생략_BM25분석기_평가보고서_20261216.md) |
@@ -270,7 +271,17 @@ uv pip install -e "packages/arag_app[calib]"
 <!-- [bong][2026-12-17] AR-011 모순 판정 -->
 **답 문장 모순 판정 (AR-011, 기본 끔)** — `[verify] polarity = true` 면 J9 에 걸린 문장에만 J9C "이 문장은 근거와 모순되는가?" 를 더 물어 `contradict`(근거와 반대) / `unsupported`(근거에 없음)로 나눠 기록 · 표시만 합니다(`[verify].action` 은 그대로). 라벨로 품질 재기: `eval jev-calib --name ar011_pol --polarity-labels eval/polarity/labels.jsonl --fit`. 자세한 것은 [report/모순판정_J9C_사용설명서_20261217.md](report/모순판정_J9C_사용설명서_20261217.md).
 
-### 4.9 시험
+<!-- [bong][2026-12-18] AR-006 운영 콘솔 1단계 -->
+### 4.9 운영 콘솔 — 실행 기록 보기 화면 (선택)
+
+obs DB(`agentic_rag_obs`)의 질문 목록 · 단계 시간 막대 · 답 · 근거 · Verify · 단계별 p50/p95 를 브라우저로 봅니다(AR-006). **읽기 전용**이고 기본은 이 컴퓨터(127.0.0.1)에서만 열립니다. 원문(근거 글 · 프롬프트)은 `[obs].level = "full"` 로 기록된 만큼만 보입니다. 자세한 것은 [report/운영콘솔_사용설명서_20261218.md](report/운영콘솔_사용설명서_20261218.md).
+
+```bash
+uv pip install -e "packages/arag_app[console]"
+.venv/bin/python -m arag_app console            # → http://127.0.0.1:8090/
+```
+
+### 4.10 시험
 
 ```bash
 .venv/bin/python -m pytest tests -q

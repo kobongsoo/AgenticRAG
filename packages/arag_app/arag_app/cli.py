@@ -1521,6 +1521,15 @@ def build_arg_parser()->argparse.ArgumentParser:
     mcp_parser.add_argument("--no-obs", action="store_true", help="실행 기록을 남기지 않음")
     #==============================================================
 
+    #==============================================================
+    # [bong][2026-12-18] AR-006 console — 운영 콘솔 1단계 (obs 실행 기록 읽기 화면, 선택 설치 [console])
+    #==============================================================
+    console_parser = commands.add_parser("console", help="운영 콘솔 (실행 기록 읽기 화면) — http://127.0.0.1:8090/")
+    console_parser.add_argument("--host", default=None,
+                                help="열 주소 (없으면 [console].host). 127.0.0.1 밖은 [console].allow_remote = true 일 때만")
+    console_parser.add_argument("--port", type=int, default=None, help="열 포트 (없으면 [console].port = 8090)")
+    #==============================================================
+
     # obs replay-spool
     obs_parser = commands.add_parser("obs", help="실행 기록 관리")
     obs_parser.add_argument("action", choices=["replay-spool"])
@@ -1580,5 +1589,9 @@ def main():
         from .mcp_server import run_mcp                   # mcp 는 선택 설치 — 이 명령에서만 가져옴
         exit_code = run_mcp(config=config, cli_groups=args.groups, strict=args.strict_acl,
                             make_recorder=make_recorder, obs_enabled=not args.no_obs)
+    #-------------------------------------------------------------------
+    elif args.command == "console":                       # [bong][2026-12-18] AR-006 운영 콘솔 (읽기 전용)
+        from .console import run_console                  # fastapi 는 선택 설치 — run_console 안에서 확인 · 안내
+        exit_code = run_console(config=config, cli_host=args.host, cli_port=args.port)
 
     sys.exit(exit_code)
