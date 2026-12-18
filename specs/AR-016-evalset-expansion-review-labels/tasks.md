@@ -36,7 +36,7 @@
 - [x] T016 [US3] `split_check()` · `group_counts()` 구현 + CLI `eval split-check` — packages/arag_app/arag_app/evalsets.py, cli.py
 - [x] T017 [US3] gov 확장 문항 작성(문서군별 층화, 100+) — dataset/eval/evalset_gov_v2.jsonl  ← 검수자 작업 — **[2026-12-18] 106문항 · 문서군 9개(7~18문항) — Claude 초안(근거 인용문은 gov07 청크와 글자 대조) → 사용자 정답 확인 106/106 `review=확인`. 확인표 dataset/eval/gov_v2_정답확인표_20261218.md**
 - [x] T018 [US3] 보정용 질문 30+ 작성(평가셋과 겹침 0) — dataset/eval/calibset_gov_v1.jsonl  ← 검수자 작업 — **[2026-12-18] 31문항, 사용자 확인 31/31. `eval split-check` 겹침 0 · 목표 106/100 · 31/30 충족**
-- [ ] T019 [US3] 모순 후보 검수로 진짜 모순 30+ 확보(SC-001), 두 번째 검수자 50건 κ — eval/polarity/ — **미착수(검수자 작업, 도구는 T007 · T008 완료)**
+- [ ] T019 [US3] 모순 후보 검수로 진짜 모순 30+ 확보(SC-001), 두 번째 검수자 50건 κ — eval/polarity/ — **[2026-12-18] 진짜 모순 30+ 는 충족, κ 남음.** 검수 294건(Claude 판정 초안 → bong 확인, `labels_review_bong.jsonl`) → `make_labels.py --merge` 로 labels.jsonl 474건(모순 138 · 근거에 없음 169 · 뒷받침 167). 모순 출처: 실제 답 17(1차 57 · 2차 82 후보, 2차는 1차에 안 쓴 run 13개) · 규칙 변조 81(98건 중 17건은 자동 라벨이 틀려 u/s 로 바꿈, 어색한 변조 `odd` 표시) · 판 차이 40(agentic_rag_onto 옛 판 ↔ 새 판 13개 조항, candidates_version.jsonl, item_id=VER:<규정>:<조>). 남은 것: 두 번째 검수자 50건 `--agree` κ. 확인표는 dataset/eval/polarity_draft/ (git 밖)
 - [ ] T020 [US3] 재측정: gov v2 로 기존 켬/끔 비교 `eval compare`(MDE), AR-012 conformal 문턱(보정용 셋), AR-011 J9C 정밀도 · 재현율 — eval/runs/, eval/calib/ — **미착수: 생성 LLM(8085) 재측정 필요, GPU 사용 중이라 보류**
 
 ## Phase 6 — Polish
