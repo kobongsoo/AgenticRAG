@@ -34,8 +34,8 @@
 
 - [x] T015 [US3] 시험 먼저: 겹침 검사(id · 질문 정규화 문장), 문서군별 집계 — tests/test_evalsets.py
 - [x] T016 [US3] `split_check()` · `group_counts()` 구현 + CLI `eval split-check` — packages/arag_app/arag_app/evalsets.py, cli.py
-- [ ] T017 [US3] gov 확장 문항 작성(문서군별 층화, 100+) — dataset/eval/evalset_gov_v2.jsonl  ← 검수자 작업 — **미착수(검수자 작업)**
-- [ ] T018 [US3] 보정용 질문 30+ 작성(평가셋과 겹침 0) — dataset/eval/calibset_gov_v1.jsonl  ← 검수자 작업 — **미착수(검수자 작업)**
+- [x] T017 [US3] gov 확장 문항 작성(문서군별 층화, 100+) — dataset/eval/evalset_gov_v2.jsonl  ← 검수자 작업 — **[2026-12-18] 106문항 · 문서군 9개(7~18문항) — Claude 초안(근거 인용문은 gov07 청크와 글자 대조) → 사용자 정답 확인 106/106 `review=확인`. 확인표 dataset/eval/gov_v2_정답확인표_20261218.md**
+- [x] T018 [US3] 보정용 질문 30+ 작성(평가셋과 겹침 0) — dataset/eval/calibset_gov_v1.jsonl  ← 검수자 작업 — **[2026-12-18] 31문항, 사용자 확인 31/31. `eval split-check` 겹침 0 · 목표 106/100 · 31/30 충족**
 - [ ] T019 [US3] 모순 후보 검수로 진짜 모순 30+ 확보(SC-001), 두 번째 검수자 50건 κ — eval/polarity/ — **미착수(검수자 작업, 도구는 T007 · T008 완료)**
 - [ ] T020 [US3] 재측정: gov v2 로 기존 켬/끔 비교 `eval compare`(MDE), AR-012 conformal 문턱(보정용 셋), AR-011 J9C 정밀도 · 재현율 — eval/runs/, eval/calib/ — **미착수: 생성 LLM(8085) 재측정 필요, GPU 사용 중이라 보류**
 
