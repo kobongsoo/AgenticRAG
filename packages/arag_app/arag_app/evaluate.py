@@ -62,10 +62,12 @@ SET_NAMES = ["v2", "mismatch", "onto", "gov", "multi", "spacing"]     # [bong][2
                                                            # [bong][2026-12-16] spacing = 띄어쓰기 · 고유명사 · 조사 · 오타 20문항 (AR-009 분석기 비교)
 SET_NAMES.append(KOPUB_SET)    # [bong][2026-12-17] AR-013 kopub = KoPub-VDR 공공문서 600문항 (페이지 Recall, 전용 DB 에서만)
 SET_NAMES.append("shift")      # [bong][2026-12-17] shift = 멀티턴 주제 바뀜 30문항 (앞 대화 뒤 다른 문서 질문)
+SET_NAMES.append("shift2")     # [bong][2026-12-18] AR-015 shift2 = 사례 모양 (같은 문서 주변 거절 1~2턴 뒤 다른 문서 질문, 일상어 1/3 이상)
 DEFAULT_EVALSET_MULTI = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 설정에 [eval].evalset_multi 가 없을 때 (실험 설정 파일들)
 DEFAULT_EVALSET_SPACING = "dataset/eval/evalset_spacing_v1.jsonl"
 # [bong][2026-12-17] 멀티턴 주제 바뀜 평가셋 — 앞 대화(다른 문서 질문 · 답, 또는 거절 2턴) 뒤 새 주제 질문 (v2 문항 근거 재사용, Claude 작성)
 DEFAULT_EVALSET_SHIFT = "dataset/eval/evalset_shift_v1.jsonl"   # [bong][2026-12-16] AR-009 설정에 [eval].evalset_spacing 이 없을 때
+DEFAULT_EVALSET_SHIFT2 = "dataset/eval/evalset_shift_v2.jsonl"  # [bong][2026-12-18] AR-015 설정에 [eval].evalset_shift2 가 없을 때
 W_FACT = 0.75           # Answer Correctness 사실 F1 비중 (RAGAS, DecideRAG 와 같음)
 W_SIM = 0.25            # 코사인 비중
 
@@ -161,6 +163,12 @@ def load_items(config:dict, set_name:str)->list:
         if not os.path.isabs(shift_path):
             shift_path = os.path.join(config["_root"], shift_path)       # 프로젝트 폴더 기준
         return read_jsonl(shift_path)
+    # [bong][2026-12-18] AR-015 사례 모양 멀티턴 평가셋 — shift 와 같은 모양, 회사문서가 근거라 운영 DB 에서
+    if set_name == "shift2":
+        shift2_path = config["eval"].get("evalset_shift2", DEFAULT_EVALSET_SHIFT2)
+        if not os.path.isabs(shift2_path):
+            shift2_path = os.path.join(config["_root"], shift2_path)     # 프로젝트 폴더 기준
+        return read_jsonl(shift2_path)
     #==============================================================
     # [bong][2026-12-17] AR-013 KoPub-VDR 평가셋 (eval kopub-import 가 만듦) — 전용 DB(agentic_rag_kopub)에서만
     #==============================================================
@@ -630,6 +638,9 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
         "p_j4": result.get("p_j4"), "route_upgraded": result.get("route_upgraded", False),
         "upgrade_reason": result.get("upgrade_reason"), "verify": result.get("verify"),
         "refusal_retry": result.get("refusal_retry"),          # [bong][2026-12-01] 4회차
+        # [bong][2026-12-18] AR-015 앞 대화 없이 다시 답하기(시도했을 때만 값) · 사전이 붙인 추가 질의(사전 켬일 때만 값)
+        "history_free_retry": result.get("history_free_retry"),
+        "term_queries": result.get("term_queries"),
         # [bong][2026-12-17] 멀티턴 주제 바뀜 — 후속 판정 확률 · 앞 질문 붙임 · 답 생성에서 앞 대화 뺌
         "follow_up_p": result.get("follow_up_p"), "history_used": result.get("history_used"),
         "history_dropped": result.get("history_dropped", False),
@@ -908,6 +919,27 @@ def report(config:dict, name:str)->dict:
         summary["conformal_keep_rate"] = (kept_total / checked_total) if checked_total > 0 else 0.0
         summary["conformal_empty_rate"] = empty_count / len(conformal_records)
         summary["conformal_refused"] = refused_count
+    #==============================================================
+    #==============================================================
+    # [bong][2026-12-18] AR-015 앞 대화 없이 다시 답하기 — 시도 · 답함 수 (시도한 문항이 있는 run 에만 키를 넣음)
+    #   => 사전 추가 질의가 붙은 문항 수도 (사전 켬 run 에만)
+    #==============================================================
+    history_free_tried = 0
+    history_free_answered = 0
+    term_query_rows = 0
+    for row in rows:
+        history_free_record = row.get("history_free_retry") or {}
+        if history_free_record.get("tried"):
+            history_free_tried += 1
+        if history_free_record.get("answered"):
+            history_free_answered += 1
+        if row.get("term_queries"):
+            term_query_rows += 1
+    if history_free_tried > 0:
+        summary["history_free_tried"] = history_free_tried
+        summary["history_free_answered"] = history_free_answered
+    if term_query_rows > 0:
+        summary["term_query_items"] = term_query_rows
     #==============================================================
     summary["evidence_tokens_mean"] = mean([row["counts"]["evidence_tokens"] for row in rows])
     summary["tokens_in_mean"] = mean([row["counts"]["tokens_in_large"] for row in rows

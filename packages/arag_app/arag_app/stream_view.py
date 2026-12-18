@@ -87,6 +87,10 @@ def stage_message(event:dict)->str:
     elif name == "retry_refusal" and status == "start":
         return "다시 찾는 중…"
     #-------------------------------------------------------------------
+    # [bong][2026-12-18] AR-015 멀티턴 거절이면 이번 질문만으로 다시 찾음
+    elif name == "history_free_retry" and status == "start":
+        return "앞 대화 없이 다시 찾는 중…"
+    #-------------------------------------------------------------------
     elif name == "verify" and status == "start":
         return "근거 확인 중"
     #-------------------------------------------------------------------

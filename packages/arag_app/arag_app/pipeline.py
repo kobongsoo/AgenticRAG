@@ -51,6 +51,8 @@ from .jev_judges import calibration_settings, judge_questions
 from arag_core.contracts import EVENT_SINK, EventSink, current_sink, emit_reset, emit_stage
 # [bong][2026-12-18] AR-012 conformal 선택적 답변 — 적용 여부 판단 · 문장 거르기
 from .conformal_apply import CONFORMAL_ACTION, UNVERIFIED_NOTE, conformal_settings, filter_answer
+# [bong][2026-12-18] AR-015 일상어 → 규정 용어 사전 (검색 추가 질의 · 선택 실험 용어 한 줄)
+from .term_map import hint_lines, load_term_map, queries_with_terms
 
 __all__ = ["Pipeline", "make_query_text", "MODES", "attach_otel"]   # [bong][2026-12-16] AR-005 attach_otel 추가
 
@@ -101,6 +103,8 @@ def attach_otel(config:dict, recorder):
 #----------------------------------------------------------------------
 # [bong][2026-12-17] 멀티턴 주제 바뀜 · 질의 다시 쓰기 기본값 (설정 [routing] 에 없을 때)
 #----------------------------------------------------------------------
+DEFAULT_HISTORY_FREE_RETRY = False   # [bong][2026-12-18] AR-015 멀티턴 거절이면 앞 대화 없이 1회 더 — 검증 전이라 기본 끔
+DEFAULT_TERM_MAP_FILE = "config/term_map.yaml"   # [bong][2026-12-18] AR-015 [retrieve].term_map_file 이 없을 때
 DEFAULT_DROP_HISTORY_ON_NEW_TOPIC = False    # 새 주제면 답 생성 · 다시 쓰기에 앞 대화를 넣지 않음 — J_FOLLOW 가 불안정해 기본 끔
 DEFAULT_REWRITE_LLM = "small"                # 거절 재시도의 질의 다시 쓰기 모델 — small(요약 모델, 예전) | large(답 생성 모델)
 
@@ -285,6 +289,10 @@ class Pipeline:
         #==============================================================
         self.versions_config:dict = dict(config.get("versions", {}))
         #==============================================================
+        # [bong][2026-12-18] AR-015 일상어 사전 — 처음 쓸 때 한 번 읽음 (_term_map). 켬/끔은 [retrieve].term_map
+        self.term_map_cache:dict|None = None       # 읽은 사전 (None = 아직 안 읽음)
+        self.term_map_path:str = ""                # 읽은 사전 파일 경로 (설정이 바뀌면 다시 읽으려고)
+        self.term_hint_on:bool = bool(config.get("generate", {}).get("term_hint", False))   # 선택 실험 (from_config 가 덮어쓰기 반영)
 
     #------------------------------------------------------------------
     # 설정으로 조립
@@ -577,6 +585,7 @@ class Pipeline:
         pipeline.analyze_config = analyze_config
         pipeline.agent_config = sections["agent"]
         pipeline.routing_config = sections["routing"]
+        pipeline.term_hint_on = bool(sections["generate"].get("term_hint", False))   # [bong][2026-12-18] AR-015 (덮어쓰기 반영)
         pipeline.verify_config = sections["verify"]
         pipeline.conformal_settings = conformal          # [bong][2026-12-18] AR-012 보정 적용 여부를 반영한 값
         return pipeline
@@ -711,6 +720,14 @@ class Pipeline:
         result["version_notes"] = version_notes
         #==============================================================
         result["run_id"] = run_id
+        #==============================================================
+        # [bong][2026-12-18] AR-015 사전이 붙인 추가 질의 (사전 켬일 때만 키를 넣음 — 끔이면 결과 모양이 예전과 같음)
+        #==============================================================
+        if self._term_map() is not None:
+            used_query = result.get("query", query_text)
+            queries_used = self._queries_with_terms(query_text=used_query, question=question)
+            result["term_queries"] = queries_used[1:]
+        #==============================================================
         # [bong][2026-12-07] simple · complex 에서 한 후속 판정을 결과 · 호출 수에 더함
         if follow_output is not None:
             result["follow_up_p"] = follow_output.follow_up_p
@@ -867,6 +884,13 @@ class Pipeline:
                 item.version = version_label(meta=meta, label_date=decision["label_date"])
         self._attach_version_notes(inp=inp, decision=decision)    # [bong][2026-12-17] AR-004 판 간 상충 시점 안내
         #==============================================================
+        # [bong][2026-12-18] AR-015 (선택 실험) [generate].term_hint 켬 + 사전 켬 → 걸린 일상어만 '[용어] 할아버지 = 조부모'
+        #   => 기본 끔 — 끔이면 term_hints 가 비어 프롬프트가 지금과 같다. 잡담(direct) 답에는 안 붙임
+        #==============================================================
+        if self.term_hint_on and not inp.direct:
+            inp.term_hints = hint_lines(question=inp.question, term_map=self._term_map())
+        #==============================================================
+        #==============================================================
         # [bong][2026-12-16] AR-010 생성 직전 — 근거 목록 사건(인용 번호 범위) + 진행 표시
         # => 이 질문에서 이미 흘린 답이 있는데 다시 생성하면(정해진 reset 을 안 낸 경로) 안전하게 reset("regenerate")
         #==============================================================
@@ -898,8 +922,9 @@ class Pipeline:
         timings:dict = {}
         degraded:list = []
 
-        # 1) Retrieve
-        retrieve_output = await self._retrieve(RetrieveInput(queries=[query_text], groups=groups))
+        # 1) Retrieve — [bong][2026-12-18] AR-015 사전 단어가 있으면 용어 붙인 질의를 추가 (끔이면 [query_text] 그대로)
+        queries = self._queries_with_terms(query_text=query_text, question=question)
+        retrieve_output = await self._retrieve(RetrieveInput(queries=queries, groups=groups))
         timings["retrieve"] = round(sum(retrieve_output.timings_ms.values()), 1)
         degraded.extend(retrieve_output.degraded)
 
@@ -956,7 +981,7 @@ class Pipeline:
         notes_all:list = []
         first_hits:list = []
         judged_all:list = []
-        queries = [query_text]
+        queries = self._queries_with_terms(query_text=query_text, question=question)   # [bong][2026-12-18] AR-015 첫 라운드만 (재검색은 Replan 질의)
         doc_filter = None
         aggregate_output = None
         reason_output = None
@@ -1207,7 +1232,9 @@ class Pipeline:
 
         # 3) 첫 라운드 Retrieve → Analyze (complex 상한으로 — simple 로 가면 그대로 씀)
         stage_start = time.perf_counter()
-        retrieve_output = await self._retrieve(RetrieveInput(queries=[query_text], groups=groups))
+        # [bong][2026-12-18] AR-015 사전 단어가 있으면 용어 붙인 질의를 추가 (끔이면 [query_text] 그대로)
+        first_queries = self._queries_with_terms(query_text=query_text, question=question)
+        retrieve_output = await self._retrieve(RetrieveInput(queries=first_queries, groups=groups))
         timings["retrieve"] = (time.perf_counter() - stage_start) * 1000
         degraded.extend(retrieve_output.degraded)
         stage_start = time.perf_counter()
@@ -1303,6 +1330,10 @@ class Pipeline:
                     result, evidence_for_verify = await self._retry_refusal(
                         result=result, question=question, history=history, groups=groups, query_text=query_text,
                         evidence=evidence, counts=counts, generate_prompt=generate_prompt)
+                    # [bong][2026-12-18] AR-015 그래도 거절이고 앞 대화가 있으면 앞 대화 없이 1회 더 (기본 끔)
+                    result, evidence_for_verify = await self._history_free_retry(
+                        result=result, question=question, history=history, groups=groups,
+                        evidence=evidence_for_verify, counts=counts, generate_prompt=generate_prompt)
                     return await self._apply_verify(result=result, question=question, history=history,
                                                     evidence=evidence_for_verify, extra_input=None, counts=counts)
                 route_info["upgrade_reason"] = "refused_with_high_j6"
@@ -1331,6 +1362,12 @@ class Pipeline:
             result=result, question=question, history=history, groups=groups, query_text=query_text,
             evidence=evidence_objects, counts=result["counts"], generate_prompt=generate_prompt)
         if retried_result.get("refusal_retry", {}).get("answered"):
+            extra_input = None
+        # [bong][2026-12-18] AR-015 그래도 거절이고 앞 대화가 있으면 앞 대화 없이 1회 더 (기본 끔) — 답했으면 complex 입력 없이 검증
+        retried_result, evidence_for_verify = await self._history_free_retry(
+            result=retried_result, question=question, history=history, groups=groups,
+            evidence=evidence_for_verify, counts=retried_result["counts"], generate_prompt=generate_prompt)
+        if retried_result.get("history_free_retry", {}).get("answered"):
             extra_input = None
         return await self._apply_verify(result=retried_result, question=question, history=history,
                                         evidence=evidence_for_verify, extra_input=extra_input,
@@ -1442,8 +1479,8 @@ class Pipeline:
         # 1) 질의 다시 쓰기 (4B) — 실패하면 원 질의만
         rewritten = await self._rewrite_query(question=question, history=history, counts=counts)
         trace["rewritten"] = rewritten
-        queries = [query_text]
-        if rewritten and rewritten != query_text:
+        queries = self._queries_with_terms(query_text=query_text, question=question)   # [bong][2026-12-18] AR-015 (끔이면 [query_text])
+        if rewritten and rewritten not in queries:
             queries.append(rewritten)
 
         # 2) 검색 · 3) 낮은 문턱으로 근거 고르기
@@ -1553,6 +1590,124 @@ class Pipeline:
         if not is_usable_rewrite(rewritten):
             return ""
         return rewritten
+
+    #==================================================================
+    # [bong][2026-12-18] AR-015 멀티턴 거절 회복 — 앞 대화 없이 다시 답하기(US1) · 일상어 사전 추가 질의(US2)
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # 일상어 사전 => [retrieve].term_map 이 켜져 있으면 사전 dict, 꺼져 있으면 None
+    #   => 처음 쓸 때 한 번 읽고 캐시 (파일이 없으면 빈 사전 — 질의가 지금과 같음)
+    # -out: term_map:dict|None
+    #------------------------------------------------------------------
+    def _term_map(self)->dict|None:
+        if not self.retrieve_config.get("term_map", False):
+            return None                                             # 끔 (기본)
+        path = self.retrieve_config.get("term_map_file", DEFAULT_TERM_MAP_FILE)
+        if self.term_map_cache is None or self.term_map_path != path:
+            self.term_map_cache = load_term_map(path, root=self.config.get("_root", ""))
+            self.term_map_path = path
+        return self.term_map_cache
+
+    #------------------------------------------------------------------
+    # 검색 질의 목록 => 사전 끔이거나 사전 단어가 없으면 [query_text] (지금과 같음), 걸리면 [query_text, 용어 붙인 질의]
+    #   => 원래 질의가 늘 queries[0] (리랭커 기준). 사전 단어는 이번 질문(question)에서만 찾는다
+    # -in : query_text = 검색 질의 (앞 질문이 붙어 있을 수 있음), question = 이번 질문
+    # -out: queries:list
+    #------------------------------------------------------------------
+    def _queries_with_terms(self, query_text:str, question:str)->list:
+        queries, _terms = queries_with_terms(query_text=query_text, question=question, term_map=self._term_map())   # 덧붙인 용어는 여기선 안 씀
+        return queries
+
+    #------------------------------------------------------------------
+    # 거절이면 앞 대화 없이 한 번 더 켰는지 — [routing].history_free_retry (기본 false)
+    # -out: bool
+    #------------------------------------------------------------------
+    def _history_free_retry_enabled(self)->bool:
+        return bool(self.routing_config.get("history_free_retry", DEFAULT_HISTORY_FREE_RETRY))
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-18] AR-015 US1 — 멀티턴에서 최종 답이 거절이면 앞 대화 없이 1회 더 (plan Phase 1 · D1~D4)
+    # => 작동 조건 : 설정 켬 · 앞 대화 있음(len(history) > 0) · 지금 결과가 거절 — 아니면 아무것도 안 함(호출 수도 같음)
+    #    1) 검색 = 이번 질문만 ([question] + 사전 질의, 앞 질문을 붙이지 않음)
+    #    2) 근거 고르기 = 첫 시도와 같은 문턱 (낮은 retry_drop 을 안 씀 — 문서에 없는 질문 누출 방지, D3)
+    #    3) 근거가 없으면 원래 결과
+    #    4) 앞 대화 없이(history=[]) 답 생성 — 화면은 reset('history_free') 뒤 새 답
+    #    5) 새 답이 거절 · 오류면 원래 결과, 답이면 새 답 · 새 근거 (_retry_refusal 과 같은 갱신 규칙)
+    #    => 진짜 생략 질문("그럼 부장은?")은 앞 대화 없이는 답을 못 해 거절로 남는다 (지어낸 답보다 낫다)
+    # -in : result = 지금 결과 (거절 재시도 뒤), question · history · groups
+    # -in : evidence = 지금 근거 (Evidence 목록 — 그대로 돌려줄 때 씀), counts = 호출 수 (더함)
+    # -option : generate_prompt = 이번만 쓸 프롬프트 판 (계산 유형 등, default=None)
+    # -out: (result, evidence) = 답했으면 새 결과 · 새 근거, 아니면 그대로 (+ 시도했으면 result["history_free_retry"])
+    #------------------------------------------------------------------
+    async def _history_free_retry(self, result:dict, question:str, history:list, groups:list, evidence:list,
+                                  counts:dict, generate_prompt:str|None=None):
+        # 0) 작동 조건 — 하나라도 아니면 그대로
+        is_enabled = self._history_free_retry_enabled()
+        has_history = len(history) > 0
+        is_refused = bool(result.get("refused"))
+        if not (is_enabled and has_history and is_refused):
+            return result, evidence
+
+        stage_start = time.perf_counter()
+        trace:dict = {"tried": True, "answered": False, "evidence": 0, "ms": 0.0}
+        await emit_stage(name="history_free_retry", status="start")     # 화면 '앞 대화 없이 다시 찾는 중…'
+
+        # 1) 검색 — 이번 질문만 (+ 사전 추가 질의)
+        queries = self._queries_with_terms(query_text=question, question=question)
+        retrieve_output = await self._retrieve(RetrieveInput(queries=queries, groups=groups))
+
+        # 2) 근거 고르기 — 평소 문턱, 상한은 complex 와 같게
+        analyze_output = await self.analyze.run(AnalyzeInput(
+            question=question, hits=retrieve_output.hits,
+            max_evidence=self.agent_config["complex_max_evidence"],
+            total_max_tokens=self.agent_config["complex_total_max_tokens"],
+            pinned_chunk_ids=retrieve_output.pinned))
+        counts["jev"] += analyze_output.jev_calls
+        new_evidence = list(analyze_output.evidence)
+        trace["evidence"] = len(new_evidence)
+
+        # 3) 근거가 있을 때만 4) 앞 대화 없이 답 생성
+        if len(new_evidence) > 0:
+            await emit_reset("history_free")                             # 거절 답 대신 새 답을 흘림
+            generate_output = await self._generate(GenerateInput(question=question, history=[],
+                                                                    evidence=new_evidence, prompt=generate_prompt))
+            counts["qwen_large"] += generate_output.llm_calls
+            counts["tokens_in_large"] += generate_output.tokens_in
+            counts["tokens_out_large"] += generate_output.tokens_out
+
+            # 5) 답이면 새 결과 (거절 · 오류면 아래에서 원래 결과)
+            is_answer = not generate_output.refused and generate_output.status != "error"
+            if is_answer:
+                trace["answered"] = True
+                new_result = dict(result)
+                new_result["answer"] = generate_output.answer
+                new_result["refused"] = False
+                new_result["citations"] = generate_output.citations
+                base = self._base_result(query_text=question, hits=retrieve_output.hits, evidence=new_evidence,
+                                         judged=analyze_output.judged, generate_output=None,
+                                         timings={}, degraded=[], counts=dict(counts))
+                new_result["evidence"] = base["evidence"]
+                # 답 끝 줄 생성 정보도 새 답 것으로 (모델 · TTFT · TPS)
+                new_result["generation"] = {"model": generate_output.model, "ttft_ms": generate_output.ttft_ms,
+                                            "ttft_mode": generate_output.ttft_mode, "tps": generate_output.tps,
+                                            "tokens_out": generate_output.tokens_out,
+                                            "streamed": generate_output.streamed}
+                new_result["counts"]["evidence_tokens"] = self._tokens_of(new_evidence)
+                retry_ms = (time.perf_counter() - stage_start) * 1000
+                trace["ms"] = round(retry_ms, 1)
+                new_result["timings_ms"]["history_free_retry"] = round(retry_ms, 1)
+                new_result["timings_ms"]["total"] = round(new_result["timings_ms"].get("total", 0) + retry_ms, 1)
+                new_result["history_free_retry"] = trace
+                return new_result, new_evidence
+
+        # 새 답도 거절 · 근거 없음 → 원래 결과 그대로 (시도 기록만)
+        retry_ms = (time.perf_counter() - stage_start) * 1000
+        trace["ms"] = round(retry_ms, 1)
+        result["timings_ms"]["history_free_retry"] = round(retry_ms, 1)
+        result["timings_ms"]["total"] = round(result["timings_ms"].get("total", 0) + retry_ms, 1)
+        result["history_free_retry"] = trace
+        return result, evidence
 
     #------------------------------------------------------------------
     # [bong][2026-12-17] 새 주제일 때 앞 대화를 뺄지 — [routing].drop_history_on_new_topic (기본 true)

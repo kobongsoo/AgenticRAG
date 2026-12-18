@@ -177,6 +177,11 @@ version_filter = "current"
 version_today = ""
 # [bong][2026-12-16] AR-009 nori+bigram 변형일 때 갈래 점수에 곱할 값 (text_variant = "nori+bigram" 일 때만 씀)
 # text_weights = { nori = 1.0, bigram = 0.3 }
+# [bong][2026-12-18] AR-015 일상어 → 규정 용어 사전 (할아버지 → 조부모 · 와이프 → 배우자 …)
+#   => 질문에 사전 단어가 있으면 규정 용어를 덧붙인 질의를 '추가 질의'로 함께 검색 (원래 질의가 queries[0] = 리랭커 기준)
+#   => 답 생성 프롬프트는 안 건드림 (12-17 프롬프트에 넣었을 때 v2 0.845 → 0.836). 검증 전이라 기본 끔
+term_map = false
+term_map_file = "config/term_map.yaml"   # 사람이 고치는 사전 파일 (AgenticRAG 폴더 기준 경로)
 
 #----------------------------------------------------------------------
 # [bong][2026-12-16] AR-009 리랭커 생략 — 주 질의의 갈래 정보(벡터 · BM25 순위 · 점수)로 규칙이 맞으면 리랭커를 건너뜀
@@ -274,6 +279,9 @@ history_turns = 2              # 프롬프트에 넣을 이전 대화 턴 수 (0
 # [bong][2026-12-17] 이전 대화의 거절 답('찾을 수 없습니다')은 프롬프트에서 빼고 질문 줄만 남김
 #   => 학자금 2턴이 모두 거절이면 다음의 다른 질문("할아버지 돌아가시면 유급휴가?")도 따라 거절하던 문제
 history_skip_refusal = true
+# [bong][2026-12-18] AR-015 (선택 실험, plan D7) 사전에 걸린 질문에만 근거 앞에 '[용어] 할아버지 = 조부모' 한 줄을 넣음
+#   => [retrieve].term_map 과 함께 켜야 작동. 프롬프트에 닿으므로 v2 영향을 따로 잰 뒤에만 켠다 — 기본 끔
+term_hint = false
 # [bong][2026-12-07] 답 생성 프롬프트 글 — 여기 쓴 글을 그대로 쓴다 (비우면 코드의 prompt 판)
 #   => 모델마다 맞는 프롬프트가 달라서 LLM 을 바꾸면 이 글도 같이 바꾼다 — 27B 는 config.qwen38.toml (g2) 을 쓴다
 #   => system_prompt = 지시(system 메시지) · complex_prompt = complex 경로에서 지시 뒤에 덧붙이는 말 · {REFUSAL_TEXT} = 거절 문장 자리
@@ -362,6 +370,9 @@ evalset_gov = "dataset/eval/evalset_gov_v1.jsonl"       # [bong][2026-12-02] 정
 evalset_multi = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 다항목 질문 20문항 ("A와 B, C" 형, AR-001 클레임 판정 측정용, Claude 작성) — 운영 DB 에서
 evalset_spacing = "dataset/eval/evalset_spacing_v1.jsonl"   # [bong][2026-12-16] AR-009 띄어쓰기 8 · 고유명사 6 · 조사 3 · 오타 3 (v2 문항 근거 재사용, Claude 작성) — 운영 DB(복사본)에서
 evalset_shift = "dataset/eval/evalset_shift_v1.jsonl"   # [bong][2026-12-17] 멀티턴 주제 바뀜 30문항 (다른 문서 문답 1턴 15 · 거절 2턴 15 뒤 v2 단일 질문, Claude 작성) — 운영 DB 에서
+# [bong][2026-12-18] AR-015 사례 모양 평가셋 (같은 문서 주변 답 없는 질문 1~2턴 거절 뒤 다른 문서 질문, 일상어 1/3 이상)
+#   => tools/ar015/make_shift_v2.py 가 후보 60개(evalset_shift_v2_cand.jsonl)를 만들고, 지금 판으로 돌려 거절 문항 우선 30개를 골라 이 파일로 둔다
+evalset_shift2 = "dataset/eval/evalset_shift_v2.jsonl"
 # [bong][2026-12-18] AR-016 gov 확장셋(문서군별 층화 100+, group 필드) · conformal 보정용 질문(30+, 평가셋과 겹침 0)
 #   => 둘 다 검수자가 만드는 파일(git 제외) — 파일이 없으면 eval split-check 가 "없음" 만 알리고 다른 명령은 안 읽음 (기존 동작 그대로)
 evalset_gov_v2 = "dataset/eval/evalset_gov_v2.jsonl"
@@ -512,6 +523,10 @@ rewrite_llm = "small"
 #   => J_FOLLOW 가 진짜 후속 질문("유치원은 지원하나?")도 0.15 로 '새 주제' 라 해서, 켜면 앞 맥락 없이 엉뚱한 답(청탁금지법)을 냄
 #      (후속 26 · 주제 바뀜 26 측정: AUC 0.86, 문턱 0.2 에서 주제 바뀜 14/26 을 후속으로 봄) → 끔. 대신 [generate].history_skip_refusal
 drop_history_on_new_topic = false
+# [bong][2026-12-18] AR-015 멀티턴에서 최종 답이 거절이면 앞 대화 없이 1회 더 (이번 질문만 검색 → 근거 고르기 → history=[] 로 답)
+#   => 앞 대화가 있고 거절 재시도까지 거절일 때만 작동 — 첫 턴 · 단일 질문(v2)은 호출 수까지 그대로. 새 답도 거절이면 원래 결과
+#   => 사례 "할아버지 돌아가시면 유급휴가는 며칠" 3턴째 거절 대응. 검증(v2 · shift2) 전이라 기본 끔
+history_free_retry = false
 
 [verify]                       # 6.8 — 답 문장마다 J9 로 근거에 뒷받침되는지 확인
 enabled = true                 # false 면 검증을 건너뜀 (J9 호출 없음)

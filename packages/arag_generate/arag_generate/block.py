@@ -231,6 +231,9 @@ class GenerateInput(Contract):
     # [bong][2026-12-17] AR-004 판 간 상충 답 정책 — 'current_first' 면 판 안내가 붙은 상충에 "현행 판 기준" 지시 한 줄
     #   => '' · 'ask' 면 지시 없음 (판 안내 줄만 붙고 지금처럼 확인 필요 안내)
     version_conflict_policy: str = ""
+    # [bong][2026-12-18] AR-015 (선택 실험 T017) 사전에 걸린 일상어 → 규정 용어 ['할아버지 = 조부모']
+    #   => 비어 있으면(기본) 프롬프트가 지금과 글자까지 같다. pipeline 이 [generate].term_hint 켬일 때만 채운다
+    term_hints: list[str] = []
 
 
 class GenerateOutput(Contract):
@@ -330,6 +333,13 @@ class Generate:
                     continue
                 lines.append(f'도우미: {previous_answer}')
             parts.append("\n".join(lines))
+
+        #==============================================================
+        # [bong][2026-12-18] AR-015 (선택 실험) 일상어 → 규정 용어 한 줄 — 사전에 걸린 질문에만, 근거 앞에
+        #   => 근거에 '조부모 사망 3일' 이 있어도 "'할아버지' 는 명시돼 있지 않다" 며 거절하던 문제 (12-17 조사)
+        #==============================================================
+        if len(inp.term_hints) > 0:
+            parts.append("[용어]\n" + "\n".join(inp.term_hints))
 
         # 근거
         evidence_texts = [format_evidence(item) for item in inp.evidence]   # 근거마다 번호 붙인 글

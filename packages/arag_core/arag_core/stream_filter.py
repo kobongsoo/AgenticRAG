@@ -44,6 +44,7 @@ RESET_DIVIDERS = {
     "fallback": "── 다시 받은 답 ──",
     "refusal_retry": "── 다시 찾아 쓴 답 ──",
     "regenerate": "── 다시 쓴 답 ──",
+    "history_free": "── 앞 대화 없이 다시 쓴 답 ──",     # [bong][2026-12-18] AR-015 거절이면 앞 대화 없이 1회 더
 }
 FINISH_DIVIDER = "── 정리된 답 ──"      # 끝에 맞추다가 앞부분이 달라 통째로 다시 찍을 때
 
@@ -225,7 +226,7 @@ class StreamFilter:
 
     #------------------------------------------------------------------
     # 답을 통째로 다시 만들기 => 사유별 구분선을 찍고 상태를 비움
-    # -in : reason = 'cjk' | 'verify' | 'refusal_retry' | 'fallback' | 'regenerate'
+    # -in : reason = 'cjk' | 'verify' | 'refusal_retry' | 'fallback' | 'regenerate' | 'history_free'
     # -in : attempt = 새 답 번호 (이 번호가 붙은 조각만 받음)
     # -out: divider:str = 찍은 구분선 ('' = 안 찍음)
     #------------------------------------------------------------------

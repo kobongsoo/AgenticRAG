@@ -278,6 +278,7 @@ from typing import Any, Awaitable, Callable, TypedDict
 
 EVENT_TYPES = ["stage", "evidence", "token", "reset", "done"]          # 사건 종류 (HTTP SSE event: 이름과 같게)
 RESET_REASONS = ["refusal_retry", "cjk", "verify", "fallback", "regenerate"]   # reset 사유 (regenerate = 그 밖의 다시 생성)
+RESET_REASONS.append("history_free")   # [bong][2026-12-18] AR-015 멀티턴 거절이면 앞 대화 없이 다시 쓴 답
 
 
 #----------------------------------------------------------------------
