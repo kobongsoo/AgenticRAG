@@ -45,8 +45,18 @@ async def run_versions(config:dict, args, store=None, llm=None)->int:
     force = bool(getattr(args, "force", False))
     as_of = args.as_of or date.today().isoformat()       # 상태를 볼 기준일 (보기용)
     print('=' * 80)
-    print(f'*DB:{mongo_config["db"]}  기준일:{as_of}  {"채우기(--apply)" if args.apply else "보기만"}'
-          f'{"  개정 요지(--summarize)" if summarize else ""}{"  다시 만들기(--force)" if force else ""}')
+    # 머리줄 — 무엇을 할지 (--summarize --apply 는 요지만 저장, 판 메타는 안 씀)
+    if summarize and args.apply:
+        mode_text = "개정 요지(--summarize) 저장(--apply)"
+    elif summarize:
+        mode_text = "개정 요지(--summarize) 보기만"
+    elif args.apply:
+        mode_text = "채우기(--apply)"
+    else:
+        mode_text = "보기만"
+    if force:
+        mode_text += "  다시 만들기(--force)"
+    print(f'*DB:{mongo_config["db"]}  기준일:{as_of}  {mode_text}')
 
     try:
         # 1) 문서 → 판 메타 계산
@@ -227,7 +237,13 @@ async def summarize_versions(config:dict, store, docs:list, meta_by_doc:dict, ap
                     print(f'    {valid_from} {doc_id}  {title}  — {info["reason"]} (요지 없음, 저장 안 함)')
                     continue
                 stats["made"] += 1
-                why_text = "" if force else f' ({stale_reason})'
+                # 왜 만들었는지 — 처음 · 다시(앞 판 바뀜 · 본문 바뀜 · 형식 판 바뀜) · --force
+                if force:
+                    why_text = " (--force 다시 만듦)"
+                elif stale_reason == "요지 없음":
+                    why_text = " (새로 만듦)"
+                else:
+                    why_text = f' (다시 만듦: {stale_reason})'
                 print(f'    {valid_from} {doc_id}  {title}  — 이전 판({prev_valid_from}) 대비{why_text}')
                 print(f'      개정: {record["summary"]}')
                 if record.get("addendum_date"):

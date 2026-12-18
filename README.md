@@ -39,6 +39,7 @@ Retrieve → Analyze → Summarize → Aggregate → Reason → Generate → Ver
 | AR-001 | 클레임 단위 충분성 판정 · 표적 재검색 | 끔 | `[agent].claim_mode` | [사용설명서](report/클레임판정_사용설명서_20261216.md) · [평가](report/클레임판정_평가보고서_20261216.md) |
 | AR-002 | OKF 번들 점검 · 오류장부 | 명령 | `lint-okf`, `[okf.lint]` | [사용설명서](report/OKF_번들점검_사용설명서_20261216.md) |
 | AR-003 | 문서 판(버전) 필터 — 현행 판 우선 | **켬** | `[retrieve].version_filter = "current"`, `versions` | [사용설명서](report/판필터_사용설명서_20261216.md) · [평가](report/판필터_평가보고서_20261216.md) |
+| AR-004 | 규정 판 간 상충 시점 안내 · 판별 개정 요지(조문 차이 + 한 줄 요약) · 판 비교 질문 요지 근거 (요지 생성 · 평가는 GPU 사용 가능해지면) | 상충 안내 **켬** · 요지 끔 | `[versions]` (`conflict_note` · `summary_in_conflict` · `summary_evidence`), `versions --summarize [--apply] [--force]` | [사용설명서(상충 안내)](report/판상충_시점안내_사용설명서_20261217.md) · [사용설명서(개정 요지)](report/개정요지_사용설명서_20261218.md) |
 | AR-005 | OpenTelemetry 내보내기 · RAGAS 지표 | 끔 | `[obs.otel]`, `eval ragas` | [사용설명서](report/OTel_RAGAS_사용설명서_20261216.md) · [평가](report/OTel_RAGAS_평가보고서_20261216.md) |
 | AR-006 | 운영 콘솔 1단계 — 실행 기록(run · span · 근거 · 단계 지표) 읽기 화면, 로컬 전용 | 명령 | `console`, `[console]` (선택 설치 `[console]`) | [사용설명서](report/운영콘솔_사용설명서_20261218.md) |
 | AR-007 | MCP 서버 (ask · search · get_source, ACL 유지) | 명령 | `mcp --groups` | [사용설명서](report/MCP서버_사용설명서_20261216.md) · [평가](report/MCP서버_평가보고서_20261216.md) |

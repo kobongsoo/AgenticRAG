@@ -44,6 +44,7 @@ from arag_verify import Verify, VerifyConfig, VerifyInput                      #
 from .version_policy import decide_version, fixed_date_warning, resolve_base_date, version_label
 # [bong][2026-12-17] AR-004 판끼리 상충할 때 시점 안내 (LLM 호출 없음)
 from .version_policy import CONFLICT_POLICIES, conflict_version_note
+from .version_policy import revision_evidence     # [bong][2026-12-18] AR-004 US3 판 비교 질문의 개정 요지 근거
 # [bong][2026-12-16] AR-008 Jev 보정표 — 판정 id ↔ 질문 표 · [jev.calibration] 읽기
 from arag_adapters.jev import load_calibration_table
 from .jev_judges import calibration_settings, judge_questions
@@ -568,6 +569,9 @@ class Pipeline:
         conflict_policy = versions_config.get("conflict_policy", "current_first")
         assert conflict_policy in CONFLICT_POLICIES, f'versions.conflict_policy is wrong:{conflict_policy}'
         need_version_docs = version_setting != "all" or bool(versions_config.get("conflict_note", False))
+        # [bong][2026-12-18] AR-004 US3 개정 요지 근거는 판 필터 all 질문에서만 쓰므로 판 메타가 꼭 있어야 한다
+        if bool(versions_config.get("summary_evidence", False)):
+            need_version_docs = True
         #==============================================================
         version_store = None
         if need_version_docs:                            # [bong][2026-12-17] AR-004 (예전: version_setting != "all")
@@ -719,6 +723,17 @@ class Pipeline:
                 version_notes += 1
         result["version_notes"] = version_notes
         #==============================================================
+        # [bong][2026-12-18] AR-004 US3 개정 요지 근거 — 켬일 때만 결과 키를 넣음 (끔이면 결과 모양이 예전과 같음)
+        #==============================================================
+        revision_row = version_decision.pop("_revision_row", None)
+        if bool(self.versions_config.get("summary_evidence", False)):
+            result["revision_evidence"] = revision_row is not None
+            evidence_rows = result.get("evidence")
+            if revision_row is not None and isinstance(evidence_rows, list):
+                known_eids = [row.get("eid") for row in evidence_rows]       # 근거 목록에 이미 있는 번호
+                if revision_row["eid"] not in known_eids:
+                    evidence_rows.append(revision_row)
+        #==============================================================
         result["run_id"] = run_id
         #==============================================================
         # [bong][2026-12-18] AR-015 사전이 붙인 추가 질의 (사전 켬일 때만 키를 넣음 — 끔이면 결과 모양이 예전과 같음)
@@ -747,7 +762,7 @@ class Pipeline:
                     result["degraded"].append(degraded_name)
 
         status = "error" if result.get("error") else "ok"
-        self.recorder.end_run(run_id, status, {
+        run_output = {
             "answer": result["answer"], "refused": result["refused"], "sufficient": result.get("sufficient"),
             "route": result["route"], "route_upgraded": result.get("route_upgraded", False),
             "qtype": result.get("qtype"),
@@ -758,7 +773,11 @@ class Pipeline:
             "citations": result["citations"], "timings_ms": dict(result["timings_ms"]), "counts": result["counts"],
             "version": result["version"],              # [bong][2026-12-16] AR-003 판 필터 기준일 · 출처
             "version_notes": result["version_notes"],  # [bong][2026-12-17] AR-004 판 시점 안내 붙은 상충 수
-        })
+        }
+        # [bong][2026-12-18] AR-004 개정 요지 근거를 넣었는지 — summary_evidence 켬일 때만 (끔이면 기록 모양 그대로)
+        if "revision_evidence" in result:
+            run_output["revision_evidence"] = result["revision_evidence"]
+        self.recorder.end_run(run_id, status, run_output)
         return result
 
     #==================================================================
@@ -791,6 +810,10 @@ class Pipeline:
                                              "valid_from": doc.get("valid_from"), "valid_to": doc.get("valid_to"),
                                              "superseded_by": doc.get("superseded_by"),
                                              "chunks": counts.get("chunks", 0)}
+            # [bong][2026-12-18] AR-004 개정 요지 · 제목 (versions --summarize --apply 가 저장한 것만 — 없으면 키 없음)
+            if doc.get("revision_summary"):
+                self.version_docs[doc["_id"]]["revision_summary"] = doc["revision_summary"]
+                self.version_docs[doc["_id"]]["title"] = doc.get("title") or ""
         self.version_ready = ready
         self.version_reason = reason
         if not ready:
@@ -863,10 +886,44 @@ class Pipeline:
             conflict.version_note = conflict_version_note(conflict=conflict, facts=inp.facts, evidence=inp.evidence,
                                                           version_docs=self.version_docs,
                                                           label_date=decision["label_date"],
-                                                          from_question=decision.get("source") == "question")
+                                                          from_question=decision.get("source") == "question",
+                                                          # [bong][2026-12-18] AR-004 US2 새 판 개정 요지 한 줄 (기본 끔)
+                                                          with_summary=bool(self.versions_config.get("summary_in_conflict", False)))
             if conflict.version_note:
                 notes += 1
         return notes
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-18] AR-004 US3 판 비교 질문에 개정 요지 근거 1개 더하기 (spec FR-009, 기본 끔)
+    #   => 판 필터가 all 로 정해진 질문 + [versions].summary_evidence = true 일 때만
+    #   => 더한 근거는 decision 에 적어 두고(같은 질문의 모든 생성 경로가 같은 dict 를 봄) ask 끝에서 결과 근거 목록에 넣는다
+    # -in : inp = GenerateInput (evidence 끝에 하나 더함)
+    # -in : decision = 이 질문의 판 결정 (None 이면 아무것도 안 함)
+    # -out: added:bool = 근거를 더했는지
+    #------------------------------------------------------------------
+    def _attach_revision_evidence(self, inp:GenerateInput, decision:dict|None)->bool:
+        is_enabled = bool(self.versions_config.get("summary_evidence", False))
+        if not is_enabled or decision is None:
+            return False
+        if decision.get("filter") != "all" or inp.direct:
+            return False                                   # 판 비교 질문이 아님 · 잡담 답
+
+        # 근거에 없는 판의 제목 (요지가 있는 판만 title 을 들고 있음)
+        doc_titles:dict = {}
+        for doc_id, meta in self.version_docs.items():
+            if meta.get("title"):
+                doc_titles[doc_id] = meta["title"]
+        item = revision_evidence(evidence=inp.evidence, version_docs=self.version_docs, decision=decision,
+                                 doc_titles=doc_titles)
+        if item is None:
+            return False
+        inp.evidence.append(item)
+        decision["revision_evidence"] = item.eid           # 결과 · 실행 기록용 (켬일 때만 키가 생김)
+        decision["_revision_row"] = {"eid": item.eid, "doc_id": item.doc_id, "doc_title": item.doc_title,
+                                     "chunk_ids": [], "rel": None, "round": 0, "tokens": item.tokens,
+                                     "text": item.text, "source": item.source, "version": item.version,
+                                     "section_id": None, "path": [], "page_from": None, "page_to": None}
+        return True
     #==================================================================
 
     #------------------------------------------------------------------
@@ -883,6 +940,7 @@ class Pipeline:
                 meta = self.version_docs.get(item.doc_id)          # 그래프 · OKF 근거는 없을 수 있음 → ''
                 item.version = version_label(meta=meta, label_date=decision["label_date"])
         self._attach_version_notes(inp=inp, decision=decision)    # [bong][2026-12-17] AR-004 판 간 상충 시점 안내
+        self._attach_revision_evidence(inp=inp, decision=decision)  # [bong][2026-12-18] AR-004 US3 개정 요지 근거
         #==============================================================
         # [bong][2026-12-18] AR-015 (선택 실험) [generate].term_hint 켬 + 사전 켬 → 걸린 일상어만 '[용어] 할아버지 = 조부모'
         #   => 기본 끔 — 끔이면 term_hints 가 비어 프롬프트가 지금과 같다. 잡담(direct) 답에는 안 붙임

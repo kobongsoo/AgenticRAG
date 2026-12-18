@@ -294,3 +294,84 @@ def test_revision_evidence_none_without_summary():
     # 판 결정 · 판 메타 없음
     assert revision_evidence(evidence=case["evidence"], version_docs=version_docs, decision=None) is None
     assert revision_evidence(evidence=case["evidence"], version_docs={}, decision=decision) is None
+
+
+#======================================================================
+# [bong][2026-12-18] AR-004 T029 조립기 연결 — 상충 안내 요지 한 줄 · 개정 요지 근거 (켬/끔) · 판 메타 요지 · cli 인자
+#======================================================================
+def test_pipeline_summary_in_conflict_switch():
+    case = load_case()
+    version_docs = version_docs_with_summary(case)
+    decision = {"label_date": LABEL_DATE, "source": "retrieve"}
+    # 켬 → '/ 개정: …'
+    fake_on = SimpleNamespace(versions_config={"conflict_note": True, "summary_in_conflict": True},
+                              version_docs=version_docs)
+    inp = make_pipeline_input(case)
+    Pipeline._attach_version_notes(fake_on, inp=inp, decision=decision)
+    assert inp.conflicts[0].version_note.endswith(" / 개정: 제5조 지원금 월 3만원 → 5만원")
+    # 기본(키 없음) → US1 과 같은 글
+    fake_default = SimpleNamespace(versions_config={"conflict_note": True}, version_docs=version_docs)
+    inp = make_pipeline_input(case)
+    Pipeline._attach_version_notes(fake_default, inp=inp, decision=decision)
+    assert inp.conflicts[0].version_note.endswith("2025-04-01 시행 · 현행")
+
+
+def test_pipeline_attach_revision_evidence_on_off():
+    case = load_case()
+    version_docs = version_docs_with_summary(case)
+    version_docs["d_club25"]["title"] = "07.동호회규정_25.04.01"
+
+    # 1) 켬 + 판 필터 all → 근거 1개 추가, decision 에 기록
+    fake = SimpleNamespace(versions_config={"summary_evidence": True}, version_docs=version_docs)
+    decision = {"filter": "all", "label_date": LABEL_DATE, "source": "today"}
+    inp = GenerateInput(question="동호회 규정 예전과 뭐가 바뀌었어?", evidence=case["evidence"][:2])
+    assert Pipeline._attach_revision_evidence(fake, inp=inp, decision=decision) is True
+    assert len(inp.evidence) == 3 and inp.evidence[-1].doc_title.startswith(REVISION_TITLE)
+    assert decision["revision_evidence"] == "E3"
+    assert decision["_revision_row"]["text"].startswith("[개정 요지] 2025-04-01 판")
+    # 같은 입력으로 다시 생성(Verify 뒤) → 중복 없음
+    assert Pipeline._attach_revision_evidence(fake, inp=inp, decision=decision) is False
+    assert len(inp.evidence) == 3
+
+    # 2) 판 필터가 all 이 아님 (current · as_of) → 그대로
+    inp = GenerateInput(question="q", evidence=case["evidence"][:2])
+    assert Pipeline._attach_revision_evidence(fake, inp=inp, decision={"filter": "current", "label_date": LABEL_DATE}) is False
+    assert len(inp.evidence) == 2
+
+    # 3) 끔(기본) → 그대로
+    fake_off = SimpleNamespace(versions_config={}, version_docs=version_docs)
+    inp = GenerateInput(question="q", evidence=case["evidence"][:2])
+    decision = {"filter": "all", "label_date": LABEL_DATE, "source": "today"}
+    assert Pipeline._attach_revision_evidence(fake_off, inp=inp, decision=decision) is False
+    assert len(inp.evidence) == 2 and "revision_evidence" not in decision
+
+
+def test_pipeline_load_versions_keeps_revision_summary():
+    import asyncio
+
+    class FakeStore:
+        async def version_filter_ready(self):
+            return True, ""
+
+        async def list_version_docs(self):
+            return [{"_id": "d_club11", "title": "07.동호회규정_11.06.01", "version_group": "동호회규정",
+                     "valid_from": "2011-06-01", "valid_to": "2025-03-31", "superseded_by": "d_club25"},
+                    {"_id": "d_club25", "title": "07.동호회규정_25.04.01", "version_group": "동호회규정",
+                     "valid_from": "2025-04-01", "valid_to": None, "superseded_by": None,
+                     "revision_summary": CLUB_SUMMARY, "counts": {"chunks": 4}}]
+
+    fake = SimpleNamespace(version_loaded=False, version_store=FakeStore(), version_docs={},
+                           version_ready=False, version_reason="")
+    asyncio.run(Pipeline._load_versions(fake))
+    assert fake.version_docs["d_club25"]["revision_summary"]["summary"] == "제5조 지원금 월 3만원 → 5만원"
+    assert fake.version_docs["d_club25"]["title"] == "07.동호회규정_25.04.01"
+    assert "revision_summary" not in fake.version_docs["d_club11"]           # 요지 없는 판은 예전 모양 그대로
+    assert set(fake.version_docs["d_club11"]) == {"version_group", "valid_from", "valid_to", "superseded_by", "chunks"}
+
+
+def test_cli_versions_summarize_arguments():
+    from arag_app.cli import build_arg_parser
+    args = build_arg_parser().parse_args(["versions", "--summarize", "--apply", "--force"])
+    assert args.summarize is True and args.apply is True and args.force is True
+    args = build_arg_parser().parse_args(["versions"])
+    assert args.summarize is False and args.force is False

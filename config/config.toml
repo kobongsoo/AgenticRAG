@@ -589,6 +589,12 @@ merge_jev = 0.85                # 합침: Jev "같은 대상인가" 확률 이 �
 [versions]
 conflict_note = true            # 같은 규정의 다른 판끼리 상충이면 시행일 · 판 상태를 덧붙임 (끄면 예전과 같음)
 conflict_policy = "current_first"   # current_first = 현행 판 값으로 답하고 다른 판은 '이전 기준' 으로 | ask = 판 줄만 붙이고 지시 없음
+# [bong][2026-12-18] AR-004 US2 · US3 개정 요지 — 요지는 versions --summarize --apply 로 미리 만들어 둔다 (질의 때 LLM 호출 없음)
+#   => 사용설명서 report/개정요지_사용설명서_20261218.md
+summary_in_conflict = false     # true = 판 간 상충 안내 끝에 새 판의 개정 요지 한 줄 '/ 개정: …' (요지가 있을 때만)
+summary_evidence = false        # true = 판 필터가 all 로 정해진 질문(판 비교)에 '[개정 요지]' 근거 1개 추가
+summary_llm = "large"           # versions --summarize 요지 LLM — large = [llm] (Mac 8085) | small = [llm_small] ([graph.build].llm 과 같은 뜻)
+summary_max_articles = 12       # 바뀐 조(변경+신설+삭제)가 이보다 많으면 LLM 없이 '전면 개정 — …' 으로 요약
 
 #----------------------------------------------------------------------
 # [bong][2026-12-16] AR-007 MCP 서버 (python -m arag_app mcp) — stdio, 도구 ask · search · get_source

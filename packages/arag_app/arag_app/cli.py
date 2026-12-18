@@ -9,6 +9,7 @@
 #          .venv/bin/python -m arag_app lint-okf [--fail-on error|warn|never|코드,코드] [--json]   # [bong][2026-12-16] OKF 번들 점검 (AR-002)
 #          .venv/bin/python -m arag_app status                # 문서 · 청크 수, 실패 문서
 #          .venv/bin/python -m arag_app --db agentic_rag_onto versions [--apply] [--as-of 2024-10-01]   # [bong][2026-12-16] 판 메타 보기 · 채우기 (AR-003)
+#          .venv/bin/python -m arag_app --db agentic_rag_onto versions --summarize [--apply] [--force]   # [bong][2026-12-18] 개정 요지 (AR-004)
 #          .venv/bin/python -m arag_app obs replay-spool      # MongoDB 장애 때 쌓인 logs/obs-*.jsonl 넣기
 #          [bong][2026-12-01] 2단계
 #          .venv/bin/python -m arag_app ask "부장 출장 숙박비 한도는?"
@@ -1490,6 +1491,11 @@ def build_arg_parser()->argparse.ArgumentParser:
     versions_parser = commands.add_parser("versions", help="규정 판(버전) 메타 보기 · 채우기 (다시 색인 안 함)")
     versions_parser.add_argument("--apply", action="store_true", help="검색 인덱스에 판 필드를 더하고 판 메타를 씀 (없으면 보기만)")
     versions_parser.add_argument("--as-of", default="", help="상태를 볼 기준일 YYYY-MM-DD (없으면 오늘)")
+    # [bong][2026-12-18] AR-004 US2 개정 요지 — --summarize 만 주면 보기, --apply 를 같이 주면 documents 에 저장
+    versions_parser.add_argument("--summarize", action="store_true",
+                                 help="판마다 바로 앞 판 대비 개정 요지 만들기 (LLM 호출, --apply 와 함께면 저장)")
+    versions_parser.add_argument("--force", action="store_true",
+                                 help="--summarize 에서 두 판 본문이 그대로여도 요지를 다시 만들기")
 
     # [bong][2026-12-01] ask
     ask_parser = commands.add_parser("ask", help="질문 하나 답하기 (simple 경로)")
