@@ -127,6 +127,9 @@ class IndexDocResult(Contract):
     sdp_rc: int = 0                         # 파서 반환 코드 (0=성공)
     error: str | None = None
     timings_ms: dict[str, float] = {}       # {"parse":…, "embed":…, "write":…}
+    # [bong][2026-12-18] AR-017 그림 · 표 쪽 OCR 채움 — OCR 한 쪽 수 · 합친 쪽 수 (끔이면 0)
+    ocr_fill_pages: int = 0
+    ocr_fill_merged: int = 0
 
 
 #######################################################################################################

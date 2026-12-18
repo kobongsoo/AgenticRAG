@@ -23,6 +23,15 @@ ocr_mode    = "inline"         # inline = 파싱 안에서 바로 OCR (글자층
 #   => "" = 끔(기본) | "missing_digits" = 켬. 켜면 청크 지문이 바뀌어 모든 문서가 다시 색인됨. 회사 문서에선 청탁 Q&A 1건만 해당(+140초)
 ocr_force_when = ""
 ocr_force_mode = "fill"        # fill = 빠진 숫자 틈만 채움(구조 유지) | replace = 그 쪽 본문을 OCR 글로 바꿈(제목 구조 사라짐)
+# [bong][2026-12-18] AR-017 그림 · 표 쪽 숫자 채움 OCR (위 missing_digits 와 별개 — 그건 법령 글 빈 숫자용)
+#   => PDF 쪽 중 그림(이미지) · 표가 있고 글자층 숫자가 적은 쪽만 렌더해 파서 OCR(CPU), 숫자가 충분히 늘면
+#      같은 쪽 청크(source="ocr_fill")를 더함. 원문 청크는 그대로. 켜면 청크 지문이 바뀌어 모든 문서가 다시 색인됨
+#   => 선택 설치 필요: uv pip install -e "packages/arag_parse[figure_ocr]" (pypdfium2). 효과 측정 전이라 기본 끔
+figure_ocr = ""                 # "" = 끔(기본) | "missing_numbers" = 그림 · 표 있고 글자층 숫자 적은 쪽만
+figure_ocr_max_pages = 50       # 문서당 OCR 쪽 상한 (쪽당 약 1초, CPU 4스레드)
+figure_ocr_min_gain = [1.5, 3]  # OCR 숫자 덩어리 > 글자층 × 1.5 + 3 이면 합침 (보고서 11장 ourfill 규칙)
+figure_ocr_dpi = 170            # 쪽 그림 해상도 (150~200)
+figure_ocr_max_text_digits = 10 # 글자층 숫자 덩어리(2자리 이상)가 이보다 많은 쪽은 고르지 않음
 
 [parser.chunk]                 # 설계서 4.1 SDP_OPEN.chunk — 파서에 그대로 넘기는 청킹 옵션
 tokenizer = "models/bge-m3-ko/tokenizer.json"   # 임베딩 모델의 토크나이저로 토큰 수를 잰다 (임베딩 입력 한계와 맞추려고)

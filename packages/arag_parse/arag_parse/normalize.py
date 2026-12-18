@@ -21,7 +21,7 @@ from datetime import datetime
 from arag_core.textutil import strip_prefix_line
 
 __all__ = ["make_doc_id", "nfc", "file_sha256", "make_chunk_rows", "make_section_rows", "make_card",
-           "strip_prefix_line", "count_ocr_pages", "text_key"]
+           "strip_prefix_line", "count_ocr_pages", "text_key", "append_extra_rows"]
 
 #----------------------------------------------------------------------
 # 전역 변수들 선언
@@ -78,17 +78,19 @@ def text_key(text:str)->str:
 #----------------------------------------------------------------------
 # OCR 로 읽은 쪽 수 => 파서 결과 ocr.done 의 길이 (whole=true 면 전체 쪽)
 # -in : result = 파서 결과 dict
+# -option : extra_pages = [bong][2026-12-18] AR-017 그림 · 표 쪽 OCR 로 더 읽은 쪽 수 (default=0)
+#           => 그림 OCR 은 파서가 이미 OCR 한 쪽을 고르지 않으므로 그냥 더해도 겹치지 않는다
 # -out: count:int
 #----------------------------------------------------------------------
-def count_ocr_pages(result:dict)->int:
+def count_ocr_pages(result:dict, extra_pages:int=0)->int:
     ocr_info = result.get("ocr") or {}
     if ocr_info.get("whole") is True:
         pages = result.get("pages")
         if pages is None:
             return 0
-        return pages
+        return pages                                # 전체 OCR 이면 그림 OCR 은 하지 않음 (extra_pages = 0)
     done_pages = ocr_info.get("done") or []
-    return len(done_pages)
+    return len(done_pages) + extra_pages
 
 
 #----------------------------------------------------------------------
@@ -128,6 +130,30 @@ def make_chunk_rows(result:dict, doc_id:str, doc_title:str, acl_groups:list, now
         rows.append(row)
 
     # 혹시 순서가 섞여 와도 no 순서로
+    rows_sorted = sorted(rows, key=lambda row: row["no"])
+    return rows_sorted
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-18] AR-017 원문 청크 뒤에 추가 청크(그림 · 표 쪽 OCR 채움, source='ocr_fill') 합치기
+#   => 원문 행은 그대로 두고(FR-005) 추가 행만 붙인다. 번호(no) · id 가 겹치면 바로 멈춘다
+# -in : chunk_rows = make_chunk_rows 결과
+# -in : extra_rows = figure_ocr.merge_rows 결과 (없으면 [])
+# -out: rows:list = no 순서로 합친 목록
+#----------------------------------------------------------------------
+def append_extra_rows(chunk_rows:list, extra_rows:list)->list:
+    if len(extra_rows) == 0:
+        return chunk_rows                           # 끔이거나 합칠 쪽이 없으면 원래 목록 그대로
+
+    used_ids:set = set()
+    for chunk_row in chunk_rows:
+        used_ids.add(chunk_row["_id"])
+    for extra_row in extra_rows:
+        assert extra_row["_id"] not in used_ids, f'chunk id 겹침:{extra_row["_id"]}'
+        used_ids.add(extra_row["_id"])
+
+    rows = list(chunk_rows)
+    rows.extend(extra_rows)
     rows_sorted = sorted(rows, key=lambda row: row["no"])
     return rows_sorted
 

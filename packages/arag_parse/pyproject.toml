@@ -10,6 +10,11 @@ description = "AgenticRAG 문서 파싱 · 색인"
 requires-python = ">=3.11"
 dependencies = ["arag_core"]
 
+# [bong][2026-12-18] AR-017 그림 · 표 쪽 OCR 채움용 PDF 쪽 렌더 (선택 설치 — 끔이면 필요 없음)
+#   => uv pip install -e "packages/arag_parse[figure_ocr]"  (5.15.2 = 2026-11-09 공개, 2주 이상 지난 판으로 고정)
+[project.optional-dependencies]
+figure_ocr = ["pypdfium2==5.15.2"]
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

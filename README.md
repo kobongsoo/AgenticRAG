@@ -48,6 +48,7 @@ Retrieve → Analyze → Summarize → Aggregate → Reason → Generate → Ver
 | AR-010 | 답변 스트리밍 (진행 · 근거 먼저, 답은 토큰 단위) | **켬** | `[cli].stream`, `--no-stream` | [사용설명서](report/답변스트리밍_사용설명서_20261216.md) · [평가](report/답변스트리밍_평가보고서_20261216.md) |
 | AR-015 | 멀티턴 거절 회복 — 거절이면 앞 대화 없이 다시 답하기 · 일상어 → 규정 용어 사전 추가 질의 · 사례 모양 평가셋 shift2 후보 (평가는 GPU 사용 가능해지면) | 끔 | `[routing].history_free_retry`, `[retrieve].term_map` · `config/term_map.yaml`, `eval run --set shift2` | [사용설명서](report/멀티턴거절회복_사용설명서_20261218.md) |
 | AR-016 | 평가셋 확장 1단계 — 모순 라벨 검수 대기열 · 두 검수자 κ · 문서군별 보정표 · 평가셋 겹침 검사 (2단계 라벨 · 문항 작성은 검수자 몫) | 명령 | `eval polarity-review`, `eval jev-calib --group-by set`, `eval split-check` | [사용설명서](report/평가셋확장_검수라벨_사용설명서_20261218.md) · [평가](report/평가셋확장_검수라벨_보고서_20261218.md) |
+| AR-017 | 그림 · 표 쪽 숫자 채움 OCR — 그림 · 표가 있고 글자층 숫자가 적은 PDF 쪽만 렌더해 파서 OCR(CPU), 숫자가 충분히 늘면 같은 쪽 청크(`ocr_fill`) 추가 · KoPub 그림 PDF 가져오기 (효과 측정은 GPU 사용 가능해지면) | 끔 | `[parser].figure_ocr*` (선택 설치 `arag_parse[figure_ocr]`), `status --ocr-pages`, `eval kopub-import --with-image` | [사용설명서](report/그림쪽OCR채움_사용설명서_20261218.md) |
 
 ### 질문 경로 (`[routing]`)
 

@@ -7,6 +7,8 @@
 #             글자 층이 있는 PDF 한 쪽으로 다시 써서 기존 색인(index --root)이 쪽 번호(page_from · page_to)를 그대로 얻게 한다
 # - 하는 일
 #     · import_kopub     : 원본 → 색인용 PDF 폴더 + 평가셋(evalset_kopub_v1.jsonl) + 쪽 출처 목록(_manifest.jsonl)
+#                          [bong][2026-12-18] AR-017 with_image=True 면 쪽 그림을 바탕에 깔고 글을 보이지 않는 글자층으로
+#                          얹은 PDF (그림 · 표 쪽 OCR 채움을 실제 색인 경로로 재려고) — write_image_pdf
 #     · page_hits        : 검색 결과 청크의 (문서, 쪽 범위)로 정답 쪽 적중 — page_recall@1 · @3 · @5 (any-hit)
 #     · kopub_db_allowed : 운영 DB 로 이 평가를 돌리지 않게 DB 이름 검사
 #     · diagnose_misses  : 놓친 문항의 원인 (doc_failed · no_chunk · out_of_k) + 정답 쪽 글에 답의 수치가 있는지
@@ -36,7 +38,8 @@ import os
 import re
 
 __all__ = ["KOPUB_SET", "DEFAULT_PAGE_KS", "map_query_type", "ocr_to_text", "choose_page_text", "doc_rel_path",
-           "build_evalset_rows", "import_kopub", "write_text_pdf", "page_hits", "kopub_settings",
+           "build_evalset_rows", "import_kopub", "write_text_pdf", "write_image_pdf", "read_corpus_images",
+           "page_hits", "kopub_settings",
            "kopub_db_allowed", "load_indexed_paths", "diagnose_misses", "compare_variants", "classify_miss",
            "answer_numbers", "number_coverage", "run_kopub_diag", "summarize_page_scores"]
 
@@ -68,6 +71,10 @@ FONT_SIZE = 9.0                             # 글자 크기(pt) — 색인에는
 LINE_HEIGHT = 12.0                          # 줄 간격(pt)
 NUMBER_PATTERN = re.compile(r'\d[\d,]*(?:\.\d+)?')   # 답 속 수치 (51,963 · 64.8 · 2018)
 MIN_NUMBER_DIGITS = 2                       # 한 자리 수(1 · 2 …)는 어디에나 있어 진단에서 뺌
+# [bong][2026-12-18] AR-017 쪽 그림 PDF (with_image)
+IMAGE_CACHE_NAME = "_page_img_cache"        # 코퍼스에서 꺼낸 쪽 그림을 잠시 두는 폴더 (out_docs 부모 아래, 끝나면 지움)
+IMAGE_READ_BATCH = 64                       # 그림 열을 읽을 때 한 번에 읽는 행 수 (22GB 를 메모리에 다 올리지 않게)
+INVISIBLE_TEXT_MODE = 3                     # PDF 글자 그리기 방식 3 = 보이지 않음 (글자층만 있고 그림 위에 안 보임)
 
 
 #======================================================================
@@ -107,6 +114,37 @@ def read_corpus_pages(corpus_path:str, wanted:set|None=None)->dict:
                 pages[global_index] = row
         row_number += len(batch_rows)
     return pages
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-18] AR-017 코퍼스 쪽 그림 꺼내기 => 원하는 행의 image 열 바이트를 파일로 (메모리에 모으지 않음)
+# -in : corpus_path, wanted = {14330, …}, cache_dir = '/…/KoPub_VDR/_page_img_cache'
+# -out: image_paths:dict = {행 번호: 그림 파일 경로} — 그림이 비어 있는 행은 빠짐
+#----------------------------------------------------------------------
+def read_corpus_images(corpus_path:str, wanted:set, cache_dir:str)->dict:
+    import pyarrow.parquet as pq
+    assert os.path.isfile(corpus_path), f'corpus not found:{corpus_path}'
+    os.makedirs(cache_dir, exist_ok=True)
+    parquet_file = pq.ParquetFile(corpus_path)
+    image_paths:dict = {}
+    row_number = 0
+    for batch in parquet_file.iter_batches(batch_size=IMAGE_READ_BATCH, columns=["image"]):
+        image_column = batch.column(0).to_pylist()      # [{"bytes": b'…', "path": '…'}, …]
+        for offset, image_value in enumerate(image_column):
+            global_index = row_number + offset
+            if global_index not in wanted:
+                continue
+            image_bytes = b""
+            if isinstance(image_value, dict):
+                image_bytes = image_value.get("bytes") or b""
+            if len(image_bytes) == 0:
+                continue                                # 그림이 없는 행 — 글만 있는 쪽으로 씀
+            image_path = os.path.join(cache_dir, f'{global_index}.img')
+            with open(image_path, "wb") as f:
+                f.write(image_bytes)
+            image_paths[global_index] = image_path
+        row_number += len(image_column)
+    return image_paths
 
 
 #----------------------------------------------------------------------
@@ -224,9 +262,12 @@ def doc_rel_path(file_id:str)->str:
 # -in : qa_rows = QA parquet 행들 (순서 그대로 → id kopub-0001 …)
 # -in : page_location = {코퍼스 행 번호: (문서 상대경로 'prism/….pdf', 쪽 번호 1부터)}
 # -option : selected_paths = 변환한 문서 경로 집합 (None 이면 전부 — --limit-docs 때 이 문서의 문항만)
+# -option : doc_prefix = [bong][2026-12-18] AR-017 문서 경로 앞부분 (default=DOC_PATH_PREFIX 'KoPub_VDR/docs/')
+#           => 그림 PDF 폴더(docs_img)로 만들면 'KoPub_VDR/docs_img/' — 색인 path 와 맞춰야 쪽 적중이 잡힘
 # -out: (rows:list, missing:list = [{"id","qid","reason"}])
 #----------------------------------------------------------------------
-def build_evalset_rows(qa_rows:list, page_location:dict, selected_paths:set|None=None)->tuple:
+def build_evalset_rows(qa_rows:list, page_location:dict, selected_paths:set|None=None,
+                       doc_prefix:str=DOC_PATH_PREFIX)->tuple:
     rows:list = []
     missing:list = []
     for position, qa_row in enumerate(qa_rows):
@@ -241,7 +282,7 @@ def build_evalset_rows(qa_rows:list, page_location:dict, selected_paths:set|None
                 unknown_pages.append(int(global_index))
                 continue
             rel_path, page_number = location
-            doc_path = DOC_PATH_PREFIX + rel_path
+            doc_path = doc_prefix + rel_path               # [bong][2026-12-18] AR-017 폴더 앞부분을 바꿀 수 있게
             gold_pages.append({"doc": doc_path, "page": page_number})
             if doc_path not in doc_paths:
                 doc_paths.append(doc_path)
@@ -254,7 +295,7 @@ def build_evalset_rows(qa_rows:list, page_location:dict, selected_paths:set|None
         if selected_paths is not None:
             outside = False
             for doc_path in doc_paths:
-                if doc_path[len(DOC_PATH_PREFIX):] not in selected_paths:
+                if doc_path[len(doc_prefix):] not in selected_paths:
                     outside = True
             if outside:
                 continue
@@ -352,16 +393,88 @@ def write_text_pdf(pdf_path:str, pages:list, font_path:str)->int:
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-18] AR-017 쪽 그림 + 보이지 않는 글자층 PDF 쓰기 (FR-008)
+#   => 그림이 있는 쪽 : 쪽 크기 = 그림 비율(폭 595pt), 그림을 쪽 전체에 깔고 글을 보이지 않게(Tr 3) 얹음
+#      글이 많으면 줄 간격을 줄여 한 쪽 안에 넣는다 (보이지 않으니 겹쳐도 됨, 쪽 번호 유지가 중요)
+#   => 그림이 없는 쪽 : write_text_pdf 와 같은 보이는 글 쪽
+#   invariant=1 : 같은 입력이면 같은 파일 (다시 변환해도 색인 지문이 안 바뀜)
+# -in : pdf_path, pages = [(쪽 글, 그림 경로 또는 None), …], font_path
+# -out: page_count:int
+#----------------------------------------------------------------------
+def write_image_pdf(pdf_path:str, pages:list, font_path:str)->int:
+    from reportlab.lib.utils import ImageReader     # pip install reportlab (그림 읽기는 pillow)
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
+    font_name = "KoPubFont"
+    if font_name not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont(font_name, font_path))
+    max_width = PAGE_WIDTH - PAGE_MARGIN * 2
+
+    os.makedirs(os.path.dirname(pdf_path), exist_ok=True)
+    pdf = canvas.Canvas(pdf_path, invariant=1)
+    for page_text, image_path in pages:
+        # 1) 줄 나누기
+        lines:list = []
+        for raw_line in page_text.split("\n"):
+            lines.extend(wrap_line(line=raw_line.replace("\t", " "), font_name=font_name, max_width=max_width))
+
+        #==============================================================
+        # 2-1) 그림 없는 쪽 — 보이는 글 (write_text_pdf 와 같은 모양)
+        #==============================================================
+        if image_path is None:
+            needed_height = len(lines) * LINE_HEIGHT + PAGE_MARGIN * 2
+            page_height = max(PAGE_MIN_HEIGHT, needed_height)
+            pdf.setPageSize((PAGE_WIDTH, page_height))
+            pdf.setFont(font_name, FONT_SIZE)
+            y_position = page_height - PAGE_MARGIN
+            for line in lines:
+                if line:
+                    pdf.drawString(PAGE_MARGIN, y_position, line)
+                y_position -= LINE_HEIGHT
+            pdf.showPage()
+            continue
+
+        #==============================================================
+        # 2-2) 그림 쪽 — 그림 바탕 + 보이지 않는 글자층
+        #==============================================================
+        image_reader = ImageReader(image_path)
+        image_width, image_height = image_reader.getSize()
+        page_height = PAGE_WIDTH * image_height / max(1, image_width)   # 그림 비율 그대로
+        pdf.setPageSize((PAGE_WIDTH, page_height))
+        pdf.drawImage(image_reader, 0, 0, width=PAGE_WIDTH, height=page_height)
+
+        # 줄 간격 — 기본 간격으로 넘치면 쪽 높이에 맞게 줄임 (최소 1pt)
+        usable_height = max(1.0, page_height - PAGE_MARGIN * 2)
+        line_height = LINE_HEIGHT
+        if len(lines) * LINE_HEIGHT > usable_height:
+            line_height = max(1.0, usable_height / max(1, len(lines)))
+        text_object = pdf.beginText()
+        text_object.setTextRenderMode(INVISIBLE_TEXT_MODE)              # 3 = 보이지 않는 글 (OCR PDF 와 같은 방식)
+        text_object.setFont(font_name, FONT_SIZE, leading=line_height)
+        text_object.setTextOrigin(PAGE_MARGIN, page_height - PAGE_MARGIN)
+        for line in lines:
+            text_object.textLine(line)
+        pdf.drawText(text_object)
+        pdf.showPage()
+    pdf.save()
+    return len(pages)
+
+
+#----------------------------------------------------------------------
 # 원본 → 색인용 PDF 폴더 + 평가셋 + 쪽 출처 목록 (FR-001 · FR-002)
 # -in : src = 원본 폴더 ('…/KoPub_VDR/_raw' — parquet 3개)
 # -in : out_docs = 변환 PDF 폴더 ('…/KoPub_VDR/docs'), out_evalset = 평가셋 파일
 # -option : limit_docs = 앞에서 N 문서만 (file_id 이름순, default=0 → 전부)
 # -option : font_path = 한글 TTF (default='' → 자동), force = 이미 있는 PDF 도 다시 씀 (default=False)
 # -option : prefer = 쪽 글 우선순위 'text'(pypdf) | 'ocr'(OCR 마크다운) (default='text') — 바꾸면 out_docs 도 다른 폴더로
-# -out: summary:dict = {"docs","pages","items","missing","types","page_sources","skipped_pdf","written_pdf"}
+# -option : with_image = [bong][2026-12-18] AR-017 True 면 쪽 그림 + 보이지 않는 글자층 PDF (default=False)
+#           => out_docs 를 다른 폴더(예: docs_img)로 주고, 평가셋 · 쪽 출처 목록의 문서 경로도 그 폴더 이름을 따른다
+# -out: summary:dict = {"docs","pages","items","missing","types","page_sources","skipped_pdf","written_pdf","images"}
 #----------------------------------------------------------------------
 def import_kopub(src:str, out_docs:str, out_evalset:str, limit_docs:int=0, font_path:str="", force:bool=False,
-                 prefer:str="text")->dict:
+                 prefer:str="text", with_image:bool=False)->dict:
     assert os.path.isdir(src), f'src not found:{src}'
     qa_path = os.path.join(src, "SDS-KoPub-QA.parquet")
     annotation_path = os.path.join(src, "SDS-KoPub-annotations.parquet")
@@ -394,6 +507,23 @@ def import_kopub(src:str, out_docs:str, out_evalset:str, limit_docs:int=0, font_
     # 3) 코퍼스 글 읽기
     corpus_pages = read_corpus_pages(corpus_path=corpus_path, wanted=wanted_pages)
 
+    #==============================================================
+    # [bong][2026-12-18] 3-1) AR-017 쪽 그림 꺼내기 (with_image 일 때만) + 문서 경로 앞부분
+    #   => 기본 폴더(docs)면 'KoPub_VDR/docs/' 그대로, docs_img 면 'KoPub_VDR/docs_img/'
+    #==============================================================
+    out_parent = os.path.dirname(os.path.normpath(out_docs))
+    doc_prefix = DOC_PATH_PREFIX
+    docs_folder_name = os.path.basename(os.path.normpath(out_docs))
+    if docs_folder_name != "docs":
+        doc_prefix = f'KoPub_VDR/{docs_folder_name}/'
+    image_paths:dict = {}
+    image_cache_dir = os.path.join(out_parent, IMAGE_CACHE_NAME)
+    if with_image:
+        print(f'*쪽 그림 꺼내는 중 (image 열, {len(wanted_pages)}쪽) → {image_cache_dir}', flush=True)
+        image_paths = read_corpus_images(corpus_path=corpus_path, wanted=wanted_pages, cache_dir=image_cache_dir)
+        print(f'*쪽 그림:{len(image_paths)}/{len(wanted_pages)}')
+    #==============================================================
+
     # 4) 문서마다 PDF 쓰기 + 쪽 출처 기록
     manifest_rows:list = []
     page_sources = {"text": 0, "ocr": 0, "empty": 0, "absent": 0}
@@ -403,8 +533,10 @@ def import_kopub(src:str, out_docs:str, out_evalset:str, limit_docs:int=0, font_
         rel_path = doc_rel_path(annotation["file_id"])
         pdf_path = os.path.join(out_docs, rel_path)
         page_texts:list = []
+        page_images:list = []                       # [bong][2026-12-18] AR-017 쪽마다 그림 경로 (없으면 None)
         sources:list = []
         for global_index in annotation["page_indices"]:
+            page_images.append(image_paths.get(int(global_index)))
             page_row = corpus_pages.get(int(global_index))
             if page_row is None:
                 page_texts.append("")
@@ -416,11 +548,15 @@ def import_kopub(src:str, out_docs:str, out_evalset:str, limit_docs:int=0, font_
             sources.append(source)
             page_sources[source] += 1
         if force or not os.path.isfile(pdf_path):
-            write_text_pdf(pdf_path=pdf_path, pages=page_texts, font_path=font_path)
+            if with_image:
+                # [bong][2026-12-18] AR-017 쪽 그림 + 보이지 않는 글자층
+                write_image_pdf(pdf_path=pdf_path, pages=list(zip(page_texts, page_images)), font_path=font_path)
+            else:
+                write_text_pdf(pdf_path=pdf_path, pages=page_texts, font_path=font_path)
             written_pdf += 1
         else:
             skipped_pdf += 1
-        manifest_rows.append({"doc": DOC_PATH_PREFIX + rel_path, "file_id": annotation["file_id"],
+        manifest_rows.append({"doc": doc_prefix + rel_path, "file_id": annotation["file_id"],
                               "file_name": annotation.get("file_name", ""), "pages": len(page_texts),
                               "page_sources": sources, "down_url": annotation.get("down_url", ""),
                               "license": annotation.get("indication_of_the_source", "")})
@@ -433,7 +569,7 @@ def import_kopub(src:str, out_docs:str, out_evalset:str, limit_docs:int=0, font_
     if limit_docs > 0:
         selected_paths = set(rel_paths)
     evalset_rows, missing = build_evalset_rows(qa_rows=qa_rows, page_location=page_location,
-                                               selected_paths=selected_paths)
+                                               selected_paths=selected_paths, doc_prefix=doc_prefix)
     if limit_docs > 0:
         missing = []                    # 일부 문서만 변환할 때 나머지 문서 문항은 누락이 아님
     os.makedirs(os.path.dirname(out_evalset), exist_ok=True)
@@ -442,7 +578,11 @@ def import_kopub(src:str, out_docs:str, out_evalset:str, limit_docs:int=0, font_
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     # 6) 쪽 출처 목록 (docs 폴더 부모에 — 색인 대상 폴더를 어지럽히지 않게)
-    manifest_path = os.path.join(os.path.dirname(os.path.normpath(out_docs)), MANIFEST_NAME)
+    # [bong][2026-12-18] AR-017 그림 PDF 폴더는 목록 이름을 따로 (_manifest_docs_img.jsonl) — 글 PDF 목록을 덮지 않게
+    manifest_name = MANIFEST_NAME
+    if docs_folder_name != "docs":
+        manifest_name = f'_manifest_{docs_folder_name}.jsonl'
+    manifest_path = os.path.join(out_parent, manifest_name)
     with open(manifest_path, "w", encoding="utf-8") as f:
         for row in manifest_rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -454,7 +594,13 @@ def import_kopub(src:str, out_docs:str, out_evalset:str, limit_docs:int=0, font_
     summary = {"docs": len(annotations), "pages": len(wanted_pages), "items": len(evalset_rows),
                "missing": len(missing), "missing_items": missing, "types": type_counts,
                "page_sources": page_sources, "written_pdf": written_pdf, "skipped_pdf": skipped_pdf,
-               "evalset": out_evalset, "docs_dir": out_docs, "manifest": manifest_path}
+               "evalset": out_evalset, "docs_dir": out_docs, "manifest": manifest_path,
+               "images": len(image_paths)}         # [bong][2026-12-18] AR-017 그림을 깐 쪽 수
+
+    # [bong][2026-12-18] AR-017 쪽 그림 임시 폴더 지우기 (PDF 안에 들어갔으므로)
+    if with_image and os.path.isdir(image_cache_dir):
+        import shutil
+        shutil.rmtree(image_cache_dir)
     print(f'*변환 끝 — 문서 {summary["docs"]} · 쪽 {summary["pages"]} · 문항 {summary["items"]} · 누락 {summary["missing"]}')
     print(f'*유형:{type_counts}  쪽 글 출처:{page_sources}  PDF 새로 {written_pdf} · 그대로 {skipped_pdf}')
     print(f'*평가셋:{out_evalset}')

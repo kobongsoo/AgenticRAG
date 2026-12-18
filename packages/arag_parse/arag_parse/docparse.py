@@ -113,9 +113,12 @@ class DocParserWrapper:
     # -option : call_ocr_options = 파싱 때마다 넘길 OCR 호출 옵션 (default=None → 안 넘김)
     #           예: {"force_when": "missing_digits"} = 글자층에 숫자 빠짐 흔적("제 조제 항")이 있는 쪽을 OCR 해 채움
     #           ([bong][2026-12-17] AR-013 2차 — 파서 0.4.0+ 호출 옵션, 0.7.0 README)
+    # -option : figure_ocr_options = [bong][2026-12-18] AR-017 그림 · 표 쪽 OCR 채움 옵션 (default=None → 끔)
+    #           예: figure_hash_options(FigureOcrSettings) = {"mode": "missing_numbers", "max_pages": 50, …}
+    #           => 청크 글을 바꾸므로 지문(options_hash)에만 넣는다. 실제 채움은 색인기(FigureOcrFiller)가 한다
     #------------------------------------------------------------------
     def __init__(self, lib_path:str, binding_dir:str, min_version:str, chunk_options:dict,
-                 ocr_options:dict|None=None, call_ocr_options:dict|None=None):
+                 ocr_options:dict|None=None, call_ocr_options:dict|None=None, figure_ocr_options:dict|None=None):
         assert os.path.isfile(lib_path), f'lib_path not found:{lib_path}'
         assert os.path.isfile(os.path.join(binding_dir, "struct_docparse.py")), f'binding not found:{binding_dir}'
         assert "tokenizer" in chunk_options, f'chunk_options.tokenizer is empty'
@@ -149,11 +152,22 @@ class DocParserWrapper:
         # => 켜면 청크 글이 바뀌므로 지문(options_hash)에 넣어, 켜고 끌 때 문서가 다시 색인되게 한다
         #    (비어 있으면 지문은 예전과 같음 → 운영 DB 는 다시 색인되지 않음)
         #==============================================================
+        #   [bong][2026-12-18] AR-017 — 그림 OCR 옵션도 같은 방식으로 더한다. 둘 다 비면 지문은 청킹 옵션만으로 낸
+        #   예전 값 그대로, 호출 OCR 만 있으면 AR-013 때 값 그대로 (그때 색인한 DB 도 다시 색인되지 않음)
+        #==============================================================
         self.call_ocr_options:dict = {}
+        self.figure_ocr_options:dict = {}
+        hash_input = dict(chunk_options)
+        has_extra_options = False
         if call_ocr_options:
             self.call_ocr_options = dict(call_ocr_options)
-            hash_input = dict(chunk_options)
             hash_input["_call_ocr"] = self.call_ocr_options     # 청킹 옵션 + 호출 OCR 옵션을 함께 지문으로
+            has_extra_options = True
+        if figure_ocr_options:
+            self.figure_ocr_options = dict(figure_ocr_options)
+            hash_input["_figure_ocr"] = self.figure_ocr_options # [bong][2026-12-18] AR-017 그림 OCR 옵션도 지문으로
+            has_extra_options = True
+        if has_extra_options:
             self.options_hash = chunk_options_hash(hash_input)
         #==============================================================
         self.parser_name = f'struct_docparse {self.version_text.split()[0]}'   # 'struct_docparse 0.5.0'
@@ -206,6 +220,23 @@ class DocParserWrapper:
             parse_ms = (time.perf_counter() - start_time) * 1000
             print(f'[error]DocParserWrapper.parse=>{os.path.basename(file_path)}:{e}')
             return ParseOutcome(result=None, rc=-99, error=f'{type(e).__name__}: {e}'[:1000], parse_ms=parse_ms)
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-18] AR-017 그림 파일(PNG) 하나를 OCR 해 글만 돌려주기 => FigureOcrFiller 의 ocr_text_fn
+    #   => 그림 파일은 글자층이 없어 열 때 정한 OCR(inline)로 읽힌다. 청킹은 하지 않는다 (chunk 를 안 넘김)
+    #   => 파서 OCR 은 CPU(onnxruntime CPUExecutionProvider) — GPU 를 쓰지 않는다
+    # -in : image_path = '/tmp/arag_figocr_…/page_3.png'
+    # -out: text:str = 블록 글을 줄바꿈으로 이은 것 (실패면 예외 — 부르는 쪽이 그 쪽만 건너뜀)
+    #------------------------------------------------------------------
+    def ocr_image_text(self, image_path:str)->str:
+        assert os.path.isfile(image_path), f'image not found:{image_path}'
+        result = self.parser.parse(image_path)
+        block_texts:list = []
+        for block in result.get("blocks") or []:
+            block_text = str(block.get("text", "") or "").strip()
+            if block_text:
+                block_texts.append(block_text)
+        return "\n".join(block_texts)
 
     #------------------------------------------------------------------
     # 닫기 (OCR 엔진도 내림)

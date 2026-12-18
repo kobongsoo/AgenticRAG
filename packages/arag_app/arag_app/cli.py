@@ -55,6 +55,7 @@ import argparse
 import asyncio
 import json
 import os
+import re          # [bong][2026-12-18] AR-017 status --ocr-pages 문서 이름 찾기 (re.escape)
 import signal      # [bong][2026-12-16] AR-010 chat 에서 답 흘리는 중 Ctrl+C 로 그 답만 멈추기
 import sys
 import time
@@ -70,6 +71,8 @@ from pymongo import MongoClient     # pip install pymongo
 from arag_adapters import BgeEmbedder, MongoIndexStore, MongoRecorder, ObsWriter, ensure_obs_schema, replay_spool
 from arag_core.recorder import NOOP_RECORDER
 from arag_parse import DocParserWrapper, Indexer, IndexerConfig
+# [bong][2026-12-18] AR-017 그림 · 표 쪽 OCR 채움 설정 · 채우기
+from arag_parse.figure_ocr import FigureOcrFiller, FigureOcrSettings, figure_hash_options
 
 from .config import CONFIG_DIR_NAME, DEFAULT_CONFIG_NAME, load_config   # [bong][2026-12-16] CONFIG_DIR_NAME 추가
 from .evaluate import make_packets, report, run_eval, run_search_compare, score_ac   # [bong][2026-12-01] 2단계 평가
@@ -152,6 +155,14 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
         call_ocr_options["force_when"] = ocr_force_when                      # 지금 파서가 아는 값은 missing_digits 뿐
         call_ocr_options["force_mode"] = config["parser"].get("ocr_force_mode", "fill")   # fill = 빠진 숫자 틈만 채움 | replace
     #==============================================================
+    # [bong][2026-12-18] AR-017 [parser] figure_ocr = "missing_numbers" 면 그림 · 표 쪽 OCR 채움 (기본 "" = 끔)
+    #   => 끔이면 None — 지문(options_hash)에 아무것도 안 더해 운영 DB 가 다시 색인되지 않는다
+    #==============================================================
+    figure_settings = FigureOcrSettings.from_parser_config(config["parser"])
+    figure_hash:dict|None = None
+    if figure_settings is not None:
+        figure_hash = figure_hash_options(figure_settings)
+    #==============================================================
     parser = DocParserWrapper(
         lib_path=config["parser"]["lib_path"],
         binding_dir=config["parser"]["binding_dir"],
@@ -159,6 +170,7 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
         chunk_options=config["parser"]["chunk"],
         ocr_options={"enabled": True, "mode": config["parser"].get("ocr_mode", "inline")},
         call_ocr_options=call_ocr_options,     # [bong][2026-12-17] AR-013 2차
+        figure_ocr_options=figure_hash,        # [bong][2026-12-18] AR-017 (끔이면 None)
     )
     embed_config = config["embed"]
     embedder = BgeEmbedder(url=embed_config["url"], model=embed_config["model"], dim=embed_config["dim"],
@@ -171,6 +183,21 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
     print(f'*파서:{parser.version_text}')
     if call_ocr_options:
         print(f'*파싱 호출 OCR 옵션:{call_ocr_options}')     # [bong][2026-12-17] AR-013 2차
+    #==============================================================
+    # [bong][2026-12-18] AR-017 그림 쪽 OCR 채움기 — 켰는데 pypdfium2 가 없으면 여기서 분명한 오류로 멈춘다
+    #==============================================================
+    figure_filler = None
+    if figure_settings is not None:
+        try:
+            figure_filler = FigureOcrFiller(settings=figure_settings, ocr_text_fn=parser.ocr_image_text)
+        except RuntimeError:
+            parser.close()
+            raise
+        print(f'*그림 쪽 OCR:{figure_settings.mode} (쪽 상한 {figure_settings.max_pages} · 합침 기준 '
+              f'×{figure_settings.min_gain[0]}+{figure_settings.min_gain[1]:g} · {figure_settings.dpi}dpi)')
+    else:
+        print('*그림 쪽 OCR:끔')
+    #==============================================================
     print(f'*청킹 옵션 지문:{parser.options_hash}  임베딩:{embedder.model_name}  DB:{mongo_config["db"]}')
     print(f'*폴더:{roots}  force:{args.force}  prune:{indexer_config.prune}')
 
@@ -199,7 +226,8 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
                     make_extra_text_fields(chunk_rows=chunk_rows, field_names=extra_text_fields)
                 print(f'*검색용 추가 필드:{extra_text_fields}')
             indexer = Indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder,
-                              version_planner=version_planner, text_field_maker=text_field_maker)
+                              version_planner=version_planner, text_field_maker=text_field_maker,
+                              figure_filler=figure_filler)     # [bong][2026-12-18] AR-017 (끔이면 None)
         else:
             # [bong][2026-12-09] OKF 색인기 (arag_okf.OkfIndexer) — 문서 id · 제목 · 추가 필드만 다름
             indexer = make_indexer(parser=parser, embedder=embedder, store=store, config=indexer_config, recorder=recorder)
@@ -703,13 +731,82 @@ def run_lint_okf(config:dict, args)->int:
     return exit_code
 
 
+# [bong][2026-12-18] AR-017 쪽 선택 이유 → 화면 표시 (status --ocr-pages)
+REASON_LABELS = {
+    "figure": "그림", "table": "표", "figure+table": "그림+표", "enough_digits": "글자층 숫자 충분",
+    "already_ocr": "파서가 이미 OCR", "page_limit": "쪽 상한 넘음", "ocr_error": "OCR 실패", "no_figure": "그림 · 표 없음",
+}
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-18] AR-017 문서 하나의 그림 OCR 쪽 표 만들기 (status --ocr-pages) — 순수 함수 (시험용)
+# -in : document = documents 행 {"path", "title", "ocr_fill": {"picked_pages", "merged_pages", "ocr_ms", "pages": [...]}}
+# -out: lines:list = 출력할 줄들
+#----------------------------------------------------------------------
+def format_ocr_fill_lines(document:dict)->list:
+    lines:list = []
+    title = document.get("title") or document.get("path") or ""
+    fill_info = document.get("ocr_fill")
+    if not fill_info:
+        lines.append(f'*{title}: 그림 쪽 OCR 기록 없음 (figure_ocr 를 켜고 색인한 문서만 기록이 있음)')
+        return lines
+
+    lines.append(f'*{title}: OCR {fill_info.get("picked_pages", 0)}쪽 · 합침 {fill_info.get("merged_pages", 0)}쪽'
+                 f' · {fill_info.get("ocr_ms", 0) / 1000:.1f}초')
+    if fill_info.get("skipped"):
+        lines.append(f'\t건너뜀:{fill_info["skipped"]}')
+    lines.append('\t쪽 | 이유 | 그림 | 표 | 글자층 숫자 | OCR 숫자 | 합침')
+    for page_record in fill_info.get("pages") or []:
+        reason = page_record.get("reason", "")
+        reason_label = REASON_LABELS.get(reason, reason)
+        merged_label = "-"
+        if page_record.get("picked"):
+            merged_label = "아니오"
+            if page_record.get("merged"):
+                merged_label = "예"
+        lines.append(f'\t{page_record.get("page")} | {reason_label} | {page_record.get("figure_blocks", 0) + page_record.get("figure_objects", 0)}'
+                     f' | {page_record.get("table_blocks", 0)} | {page_record.get("text_digits", 0)}'
+                     f' | {page_record.get("ocr_digits", 0)} | {merged_label}')
+    return lines
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-18] AR-017 status --ocr-pages <문서> => 이름(제목 · 경로 일부)이 맞는 문서마다 그림 OCR 쪽 표
+# -in : db = 색인 DB, name = '37_청탁금지법_Q&A_사례집'
+# -out: exit_code:int = 0=찾음, 1=문서 없음
+#----------------------------------------------------------------------
+def print_ocr_fill_pages(db, name:str)->int:
+    pattern = re.escape(name)                   # 사용자가 준 글을 그대로 찾기 (정규식 기호를 글자로)
+    query = {"$or": [{"title": {"$regex": pattern}}, {"path": {"$regex": pattern}}]}
+    documents = list(db.documents.find(query, {"title": 1, "path": 1, "ocr_fill": 1}).limit(20))
+    if len(documents) == 0:
+        print(f'[error]문서를 찾지 못함:{name}')
+        return 1
+    for document in documents:
+        for line in format_ocr_fill_lines(document):
+            print(line)
+    return 0
+
+
 #----------------------------------------------------------------------
 # status 명령 => 색인 현황 (문서 형식별 수 · 실패 문서 · 최근 색인 기록)
 # -in : config = 설정 dict
+# -option : ocr_pages = [bong][2026-12-18] AR-017 문서 이름 — 주면 그 문서의 그림 OCR 쪽 표만 (default='')
 # -out: exit_code:int = 0
 #----------------------------------------------------------------------
-def run_status(config:dict)->int:
+def run_status(config:dict, ocr_pages:str="")->int:
     client = MongoClient(config["mongo"]["uri"], tz_aware=True)
+    #==============================================================
+    # [bong][2026-12-18] AR-017 --ocr-pages : 문서 하나의 쪽 표만 보이고 끝
+    #==============================================================
+    if ocr_pages:
+        print('=' * 80)
+        print(f'*DB:{config["mongo"]["db"]}')
+        exit_code = print_ocr_fill_pages(db=client[config["mongo"]["db"]], name=ocr_pages)
+        print('=' * 80)
+        client.close()
+        return exit_code
+    #==============================================================
     db = client[config["mongo"]["db"]]
     obs_db = client[config["obs"]["db"]]
 
@@ -1312,11 +1409,24 @@ async def run_eval_command(config:dict, args)->int:
             print('[error][eval kopub-import] --src 로 원본 폴더를 주세요 (예: dataset/KoPub_VDR/_raw)')
             return 2
         kopub_config = kopub_settings(config=config)
+        #==============================================================
+        # [bong][2026-12-18] AR-017 --with-image : 쪽 그림 PDF — --out 폴더 · 평가셋 이름을 글 PDF 판과 따로
+        #   => --out 이 없으면 dataset/KoPub_VDR/docs_img, 평가셋은 [eval.kopub].evalset 이름에 _img 를 붙임
+        #==============================================================
+        out_docs = kopub_config["docs_dir"]
+        out_evalset = kopub_config["evalset"]
+        if args.with_image:
+            out_docs = args.out or os.path.join(os.path.dirname(os.path.normpath(kopub_config["docs_dir"])), "docs_img")
+            evalset_stem, evalset_ext = os.path.splitext(kopub_config["evalset"])
+            out_evalset = f'{evalset_stem}_img{evalset_ext}'
+        elif args.out:
+            out_docs = args.out
+        #==============================================================
         import_kopub(src=project_dir_path(config, args.src),
-                     out_docs=project_dir_path(config, kopub_config["docs_dir"]),
-                     out_evalset=project_dir_path(config, kopub_config["evalset"]),
+                     out_docs=project_dir_path(config, out_docs),
+                     out_evalset=project_dir_path(config, out_evalset),
                      limit_docs=args.limit_docs, font_path=args.font, force=args.rewrite_pdf,
-                     prefer=args.prefer_text)
+                     prefer=args.prefer_text, with_image=args.with_image)
     #-------------------------------------------------------------------
     elif args.action == "kopub-diag":
         from .kopub import kopub_db_allowed, kopub_settings, run_kopub_diag
@@ -1485,7 +1595,9 @@ def build_arg_parser()->argparse.ArgumentParser:
     lint_okf_parser.add_argument("--status-trust", action="store_true", help="status_trust_mismatch 규칙 켜기 (기본 꺼짐)")
 
     # status
-    commands.add_parser("status", help="색인 현황")
+    status_parser = commands.add_parser("status", help="색인 현황")
+    # [bong][2026-12-18] AR-017 그림 · 표 쪽 OCR 대상 쪽 보기
+    status_parser.add_argument("--ocr-pages", default="", help="문서 이름(제목 · 경로 일부) — 그 문서의 그림 쪽 OCR 쪽 표")
 
     # [bong][2026-12-16] versions — 규정 판 메타 보기 · 채우기 (AR-003, 다시 색인하지 않음)
     versions_parser = commands.add_parser("versions", help="규정 판(버전) 메타 보기 · 채우기 (다시 색인 안 함)")
@@ -1543,7 +1655,8 @@ def build_arg_parser()->argparse.ArgumentParser:
     eval_parser.add_argument("--tag", default="", help="ragas: 결과 파일 꼬리표 (같은 채점 모델로 다시 돌릴 때, 예: r2)")
     # [bong][2026-12-16] AR-008 eval jev-calib · jev-drift 옵션 (--name 은 쉼표로 여러 run: v2 run 들 + gov run)
     eval_parser.add_argument("--fit", action="store_true", help="jev-calib: 보정용 30%% 로 판정별 보정표 + 문턱 제안(suggest.toml)")
-    eval_parser.add_argument("--out", default="", help="jev-calib: 결과 폴더 이름 eval/calib/<이름> (default=첫 run 이름)")
+    eval_parser.add_argument("--out", default="", help="jev-calib: 결과 폴더 이름 eval/calib/<이름> (default=첫 run 이름)"
+                             " · kopub-import: 변환 PDF 폴더 ([bong][2026-12-18] AR-017, 없으면 docs_dir · --with-image 면 docs_img)")
     eval_parser.add_argument("--calib-out", default="", help="jev-calib: 보정표를 이 경로에도 저장 (예: config/jev_calibration/jev-v4-q4_k_m.json)")
     eval_parser.add_argument("--j7-testset", default="", help="jev-calib: J7 라벨 시험지 jsonl (default=[eval.calib].j7_testset)")
     eval_parser.add_argument("--days", type=int, default=7, help="jev-drift: 최근 며칠 obs 를 볼지")
@@ -1596,6 +1709,9 @@ def build_arg_parser()->argparse.ArgumentParser:
     eval_parser.add_argument("--limit-docs", type=int, default=0, help="kopub-import: 이름순 앞 N 문서만 (0=전부, 스모크용)")
     eval_parser.add_argument("--font", default="", help="kopub-import: PDF 글자 층 한글 TTF (없으면 AppleGothic 등 자동)")
     eval_parser.add_argument("--rewrite-pdf", action="store_true", help="kopub-import: 이미 있는 PDF 도 다시 씀")
+    # [bong][2026-12-18] AR-017 쪽 그림 PDF 가져오기
+    eval_parser.add_argument("--with-image", action="store_true",
+                             help="kopub-import: 쪽 그림 + 보이지 않는 글자층 PDF (그림 쪽 OCR 효과 측정용, 기본 폴더 docs_img)")
     eval_parser.add_argument("--prefer-text", default="text", choices=["text", "ocr"],
                              help="kopub-import: 쪽 글 우선 (text=pypdf 추출 글, ocr=OCR 마크다운 — 이때는 [eval.kopub].docs_dir 를 따로)")
     eval_parser.add_argument("--variant", default="", help="kopub-diag: 진단할 방식 (없으면 기록의 마지막 방식)")
@@ -1681,7 +1797,7 @@ def main():
         exit_code = run_lint_okf(config=config, args=args)
     #-------------------------------------------------------------------
     elif args.command == "status":
-        exit_code = run_status(config=config)
+        exit_code = run_status(config=config, ocr_pages=args.ocr_pages)   # [bong][2026-12-18] AR-017 --ocr-pages
     #-------------------------------------------------------------------
     elif args.command == "versions":                      # [bong][2026-12-16] 판 메타 보기 · 채우기 (AR-003)
         exit_code = asyncio.run(run_versions(config=config, args=args))

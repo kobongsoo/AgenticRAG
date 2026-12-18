@@ -7,6 +7,8 @@
 #   4) 부모 절(sections) · 문서 카드(card) 만들기
 #   5) 트랜잭션으로 documents · chunks · sections 교체
 #   6) 폴더에서 사라진 문서는 색인에서 지움 (prune)
+#   2-1) [bong][2026-12-18] AR-017 그림 · 표 쪽 OCR 채움 (설정했을 때만) — PDF 의 그림 · 표 쪽 중 글자층 숫자가
+#        적은 쪽을 OCR 해, 숫자가 충분히 늘면 같은 쪽 청크(source='ocr_fill')를 더한다 (figure_filler)
 #   7) [bong][2026-12-16] AR-003 판 메타 다시 계산 — 같은 규정의 판 묶음이 바뀌면(추가 · 삭제 · 개정) 묶음 전체를 고침
 #      => 판 계산 함수는 조립기가 넣어 준다 (version_planner = arag_extract.versions.compute_document_versions)
 #         블록 패키지끼리 import 하지 않는다는 규칙(설계서 16.7) 때문에 여기서 직접 import 하지 않는다
@@ -29,7 +31,8 @@ from arag_core.errors import PortError
 from arag_core.recorder import NOOP_RECORDER
 
 from .docparse import DocParserWrapper
-from .normalize import (count_ocr_pages, file_sha256, make_card, make_chunk_rows, make_doc_id,
+from .figure_ocr import merge_rows
+from .normalize import (append_extra_rows, count_ocr_pages, file_sha256, make_card, make_chunk_rows, make_doc_id,
                         make_section_rows, nfc, text_key)
 
 __all__ = ["IndexerConfig", "Indexer"]
@@ -72,9 +75,11 @@ class Indexer:
     #           docs:list[{"_id","title"}] → {doc_id: {"version_group","valid_from","valid_to","superseded_by"}}
     # -option : text_field_maker = [bong][2026-12-16] AR-009 청크 행에 검색용 필드를 더하는 함수 (default=None → 안 씀)
     #           chunk_rows:list → 없음 (제자리에서 text_morph · text_bigram 등을 더함, [index].extra_text_fields)
+    # -option : figure_filler = [bong][2026-12-18] AR-017 그림 · 표 쪽 OCR 채움 (default=None → 안 씀)
+    #           FigureOcrFiller — run(pdf_path, result) → {"fills": {쪽: 글}, "picked_pages", …}
     #------------------------------------------------------------------
     def __init__(self, parser:DocParserWrapper, embedder, store, config:IndexerConfig, recorder=NOOP_RECORDER,
-                 version_planner=None, text_field_maker=None):
+                 version_planner=None, text_field_maker=None, figure_filler=None):
         assert parser is not None, f'parser is empty'
         assert embedder is not None, f'embedder is empty'
         assert store is not None, f'store is empty'
@@ -88,6 +93,7 @@ class Indexer:
         self.port_down_error:str = ""   # [bong][2026-12-01] 임베딩 서버가 안 되면 여기에 이유를 적고 색인을 멈춘다
         self.version_planner = version_planner   # [bong][2026-12-16] AR-003 판 메타 계산 함수 (None 이면 안 씀)
         self.text_field_maker = text_field_maker # [bong][2026-12-16] AR-009 검색용 추가 필드 함수 (None 이면 안 씀)
+        self.figure_filler = figure_filler       # [bong][2026-12-18] AR-017 그림 · 표 쪽 OCR 채움 (None 이면 안 씀)
 
     #==================================================================
     # 1부. 전체 흐름
@@ -147,6 +153,16 @@ class Indexer:
 
         # 4) 합계
         summary = self._summarize(job_id=job_id, files=files, results=results)
+        #==============================================================
+        # [bong][2026-12-18] AR-017 그림 OCR 합계 — 켰을 때만 넣는다 (끈 상태의 기록 모양은 예전 그대로)
+        #==============================================================
+        fill_totals:dict = {}
+        if self.figure_filler is not None:
+            fill_totals = self._sum_ocr_fill(results=results)
+            summary["ocr_fill"] = fill_totals
+            print(f'*그림 쪽 OCR 합계: OCR {fill_totals["pages"]}쪽 · 합침 {fill_totals["merged"]}쪽'
+                  f' · {fill_totals["ms"] / 1000:.1f}초')
+        #==============================================================
         summary["version_changed"] = version_changed     # [bong][2026-12-16] 판 메타를 바꾼 문서 id
         summary["aborted"] = self.port_down_error      # [bong][2026-12-01] 중단 이유 ('' = 끝까지 함)
         job_status = "ok"
@@ -160,8 +176,38 @@ class Indexer:
             "removed": summary["removed"], "embed_new": summary["embed_new"],
             # [bong][2026-12-01] 복사해서 넘긴다 — 기록기가 total 을 더하면서 summary 쪽 dict 까지 바뀌던 것 막음
             "embed_cache_hits": summary["embed_cache_hits"], "timings_ms": dict(summary["timings_ms"]),
+            **self._fill_job_fields(fill_totals=fill_totals),   # [bong][2026-12-18] AR-017 (끔이면 아무것도 안 더함)
         })
         return summary
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-18] AR-017 문서별 그림 OCR 결과 합치기
+    # -in : results = IndexDocResult 목록
+    # -out: totals:dict = {"pages": OCR 쪽 수, "merged": 합친 쪽 수, "ms": OCR 시간 합, "docs": OCR 한 문서 수}
+    #------------------------------------------------------------------
+    @staticmethod
+    def _sum_ocr_fill(results:list)->dict:
+        totals = {"pages": 0, "merged": 0, "ms": 0.0, "docs": 0}
+        for result in results:
+            if result.ocr_fill_pages > 0:
+                totals["docs"] += 1
+            totals["pages"] += result.ocr_fill_pages
+            totals["merged"] += result.ocr_fill_merged
+            totals["ms"] += result.timings_ms.get("ocr_fill", 0.0)
+        totals["ms"] = round(totals["ms"], 1)
+        return totals
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-18] AR-017 index_jobs 끝 기록에 더할 필드 (FR-007)
+    # -in : fill_totals = _sum_ocr_fill 결과 (끔이면 {})
+    # -out: dict = {"ocr_fill_pages", "ocr_fill_merged", "ocr_fill_ms"} | {}
+    #------------------------------------------------------------------
+    @staticmethod
+    def _fill_job_fields(fill_totals:dict)->dict:
+        if not fill_totals:
+            return {}
+        return {"ocr_fill_pages": fill_totals["pages"], "ocr_fill_merged": fill_totals["merged"],
+                "ocr_fill_ms": fill_totals["ms"]}
 
     #==============================================================
     # [bong][2026-12-09] 하위 클래스 확장점 3개 — OKF 번들 색인(arag_okf)이 개념 경로 id · 제목 · 추가 필드를 넣는다
@@ -306,6 +352,20 @@ class Indexer:
             # 글이 하나도 안 나온 문서 (그림만 있고 OCR 도 비었거나, 빈 문서)
             return await self._mark_failed(doc_id=doc_id, rel_path=rel_path, content_hash=content_hash,
                                            rc=0, error="청크 0개 (글 없음)", timings=timings, now=now)
+        #==============================================================
+        # [bong][2026-12-18] 2-1) AR-017 그림 · 표 쪽 OCR 채움 — 설정했을 때만, PDF 만 (그 밖은 건너뛰고 로그)
+        #   => 원문 청크는 그대로, 합칠 쪽만 새 청크(source='ocr_fill')를 뒤에 붙인다
+        #==============================================================
+        fill_report:dict|None = None
+        if self.figure_filler is not None:
+            fill_report = await asyncio.to_thread(self.figure_filler.run, abs_path, result)   # 렌더 · OCR 은 CPU 일
+            timings["ocr_fill"] = fill_report["ocr_ms"]
+            if fill_report["skipped"] != "":
+                print(f'\t[info]그림 쪽 OCR 건너뜀({fill_report["skipped"]}) {os.path.basename(abs_path)}')
+            fill_rows = merge_rows(chunk_rows=chunk_rows, fills=fill_report["fills"], doc_id=doc_id,
+                                   doc_title=doc_title, now=now, acl_groups=acl_groups)
+            chunk_rows = append_extra_rows(chunk_rows=chunk_rows, extra_rows=fill_rows)
+        #==============================================================
         # [bong][2026-12-16] AR-009 검색용 추가 필드 (Kiwi 형태소 text_morph 등) — 설정했을 때만
         if self.text_field_maker is not None:
             await asyncio.to_thread(self.text_field_maker, chunk_rows)     # 형태소 분석은 CPU 일이라 스레드로
@@ -349,12 +409,19 @@ class Indexer:
             "card_embedding": card_vector,
             "counts": {"blocks": len(result.get("blocks") or []), "chunks": len(chunk_rows),
                        "sections": len(section_rows)},
-            "ocr_pages": count_ocr_pages(result),
+            "ocr_pages": count_ocr_pages(result, extra_pages=self._fill_count(fill_report, "picked_pages")),
             "warnings": (result.get("warnings") or [])[:20],    # 너무 많으면 앞 20개만
             "indexed_at": now,
             "updated_at": now,
         }
         document.update(self.document_extra(abs_path=abs_path, rel_path=rel_path))   # [bong][2026-12-09] 하위 클래스 추가 필드
+        #==============================================================
+        # [bong][2026-12-18] AR-017 쪽별 그림 OCR 기록 (status --ocr-pages 가 읽음) — 켰을 때만 필드를 만든다
+        #   => 고르지 않은 쪽(no_figure 등)은 많아서 빼고, 골라졌거나 OCR 이 필요 없다고 본 이유가 있는 쪽만 남긴다
+        #==============================================================
+        if fill_report is not None:
+            document["ocr_fill"] = self._fill_document_field(fill_report=fill_report)
+        #==============================================================
 
         #==============================================================
         # [bong][2026-12-16] AR-003 판 필드 자리 — 새 청크도 처음부터 null 을 가진다
@@ -378,7 +445,37 @@ class Indexer:
             doc_id=doc_id, path=rel_path, status=status, format=document["format"], pages=document["pages"],
             ocr_pages=document["ocr_pages"], blocks=document["counts"]["blocks"], chunks=len(chunk_rows),
             sections=len(section_rows), embed_new=embed_new, embed_cache_hits=embed_hits, timings_ms=timings,
+            ocr_fill_pages=self._fill_count(fill_report, "picked_pages"),     # [bong][2026-12-18] AR-017
+            ocr_fill_merged=self._fill_count(fill_report, "merged_pages"),
         )
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-18] AR-017 그림 OCR 보고에서 수 하나 꺼내기 (끔이면 0)
+    # -in : fill_report = FigureOcrFiller.run 결과 | None, key = 'picked_pages'
+    # -out: int
+    #------------------------------------------------------------------
+    @staticmethod
+    def _fill_count(fill_report:dict|None, key:str)->int:
+        if fill_report is None:
+            return 0
+        return int(fill_report.get(key, 0))
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-18] AR-017 documents.ocr_fill 필드 (data-model, plan.md)
+    # -in : fill_report = FigureOcrFiller.run 결과
+    # -out: dict = {"picked_pages", "merged_pages", "ocr_ms", "skipped", "error", "pages": [...]}
+    #       pages 에는 '그림 · 표가 있는 쪽' 만 (no_figure 쪽은 빼서 문서 행이 커지지 않게)
+    #------------------------------------------------------------------
+    @staticmethod
+    def _fill_document_field(fill_report:dict)->dict:
+        kept_pages:list = []
+        for page_record in fill_report["pages"]:
+            if page_record["reason"] == "no_figure":
+                continue
+            kept_pages.append(page_record)
+        return {"picked_pages": fill_report["picked_pages"], "merged_pages": fill_report["merged_pages"],
+                "ocr_ms": fill_report["ocr_ms"], "skipped": fill_report["skipped"], "error": fill_report["error"],
+                "pages": kept_pages}
 
     #------------------------------------------------------------------
     # 파싱 · 임베딩 실패 기록 => documents 에 상태만 (이전 판 청크는 그대로)
