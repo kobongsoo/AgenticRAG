@@ -193,8 +193,12 @@ async def run_index(config:dict, args, roots_override:list|None=None, make_index
         except RuntimeError:
             parser.close()
             raise
+        tables_label = "끔"                       # [bong][2026-12-18] 표만 있는 쪽 옵션 표시
+        if figure_settings.tables:
+            tables_label = "켬(그림 쪽 먼저)"
         print(f'*그림 쪽 OCR:{figure_settings.mode} (쪽 상한 {figure_settings.max_pages} · 합침 기준 '
-              f'×{figure_settings.min_gain[0]}+{figure_settings.min_gain[1]:g} · {figure_settings.dpi}dpi)')
+              f'×{figure_settings.min_gain[0]}+{figure_settings.min_gain[1]:g} · {figure_settings.dpi}dpi'
+              f' · 표만 있는 쪽 {tables_label})')
     else:
         print('*그림 쪽 OCR:끔')
     #==============================================================
@@ -734,7 +738,8 @@ def run_lint_okf(config:dict, args)->int:
 # [bong][2026-12-18] AR-017 쪽 선택 이유 → 화면 표시 (status --ocr-pages)
 REASON_LABELS = {
     "figure": "그림", "table": "표", "figure+table": "그림+표", "enough_digits": "글자층 숫자 충분",
-    "already_ocr": "파서가 이미 OCR", "page_limit": "쪽 상한 넘음", "ocr_error": "OCR 실패", "no_figure": "그림 · 표 없음",
+    "already_ocr": "파서가 이미 OCR", "page_limit": "쪽 상한 넘음",
+    "table_only_skipped": "표만 있는 쪽 (figure_ocr_tables 끔)",     # [bong][2026-12-18] 사용자 결정 "ocr_error": "OCR 실패", "no_figure": "그림 · 표 없음",
 }
 
 

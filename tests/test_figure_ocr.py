@@ -115,16 +115,58 @@ def test_page_summaries_counts_tables_digits_and_ocr_pages():
     assert summaries[4]["already_ocr"] is True                                           # ocr_fix 블록
 
 
-def test_pick_pages_reasons_and_page_limit():
+def test_pick_pages_reasons_default_skips_table_only():
+    # [bong][2026-12-18] 사용자 결정 — 표만 있는 쪽은 기본으로 고르지 않음 (figure_ocr_tables = false)
     summaries = page_summaries(fake_result())
     picks = pick_pages(summaries=summaries, figure_objects={1: 1, 3: 2, 4: 1}, max_text_digits=10, max_pages=50)
     reasons = {pick["page"]: pick["reason"] for pick in picks}
-    assert reasons == {1: "figure", 2: "table", 3: "enough_digits", 4: "already_ocr"}
+    assert reasons == {1: "figure", 2: "table_only_skipped", 3: "enough_digits", 4: "already_ocr"}
+    assert [pick["page"] for pick in picks if pick["picked"]] == [1]
+    assert [pick["page"] for pick in picks] == [1, 2, 3, 4]                 # 결과는 늘 쪽 번호 순서
+
+
+def test_pick_pages_tables_on_reasons():
+    summaries = page_summaries(fake_result())
+    picks = pick_pages(summaries=summaries, figure_objects={1: 1}, max_text_digits=10, max_pages=50,
+                       include_tables=True)
+    reasons = {pick["page"]: pick["reason"] for pick in picks}
+    assert reasons[1] == "figure" and reasons[2] == "table"
     assert [pick["page"] for pick in picks if pick["picked"]] == [1, 2]
 
-    # 쪽 상한 1 → 2쪽은 page_limit
-    limited = pick_pages(summaries=summaries, figure_objects={1: 1}, max_text_digits=10, max_pages=1)
-    assert {pick["page"]: pick["reason"] for pick in limited}[2] == "page_limit"
+
+#----------------------------------------------------------------------
+# 표 켬 + 상한 — 그림 쪽을 먼저 채우고 남는 자리만 표 쪽 (앞쪽 표 쪽이 뒤쪽 그림 쪽을 밀어내지 않음)
+#----------------------------------------------------------------------
+def make_mixed_summaries()->dict:
+    blocks:list = []
+    for page in [1, 2, 3]:                          # 1~3쪽 = 표만
+        blocks.append({"type": "table", "text": "| 가 | 나 |", "page": page, "source": "parser"})
+    for page in [4, 5]:                             # 4~5쪽 = 그림 (아래 figure_objects)
+        blocks.append({"type": "paragraph", "text": "그림 설명", "page": page, "source": "parser"})
+    blocks.append({"type": "table", "text": "| 다 |", "page": 6, "source": "parser"})   # 6쪽 = 그림 + 표
+    result = {"format": "pdf", "pages": 6, "blocks": blocks, "ocr": {"done": [], "whole": False}}
+    return page_summaries(result)
+
+
+def test_pick_pages_tables_on_figure_pages_first_under_cap():
+    summaries = make_mixed_summaries()
+    figure_objects = {4: 1, 5: 1, 6: 1}
+    picks = pick_pages(summaries=summaries, figure_objects=figure_objects, max_text_digits=10, max_pages=4,
+                       include_tables=True)
+    reasons = {pick["page"]: pick["reason"] for pick in picks}
+    assert reasons == {1: "table", 2: "page_limit", 3: "page_limit", 4: "figure", 5: "figure", 6: "figure+table"}
+    assert [pick["page"] for pick in picks if pick["picked"]] == [1, 4, 5, 6]
+
+    # 상한이 그림 쪽 수보다 작으면 그림 쪽만 (쪽 번호 앞에서부터), 표 쪽은 모두 page_limit
+    tight = pick_pages(summaries=summaries, figure_objects=figure_objects, max_text_digits=10, max_pages=2,
+                       include_tables=True)
+    assert [pick["page"] for pick in tight if pick["picked"]] == [4, 5]
+    assert {pick["page"]: pick["reason"] for pick in tight}[1] == "page_limit"
+
+    # 표 끔이면 표 쪽은 상한과 상관없이 table_only_skipped
+    off = pick_pages(summaries=summaries, figure_objects=figure_objects, max_text_digits=10, max_pages=2)
+    assert {pick["page"]: pick["reason"] for pick in off}[1] == "table_only_skipped"
+    assert {pick["page"]: pick["reason"] for pick in off}[6] == "page_limit"
 
 
 def test_fill_lines_keeps_only_new_digit_lines_without_duplicates():
@@ -167,6 +209,10 @@ def test_settings_from_parser_config():
     settings = FigureOcrSettings.from_parser_config({"figure_ocr": "missing_numbers", "figure_ocr_max_pages": 7,
                                                      "figure_ocr_min_gain": [2, 1], "figure_ocr_dpi": 150})
     assert settings.max_pages == 7 and settings.min_gain == [2.0, 1.0] and settings.dpi == 150
+    assert settings.tables is False                                    # 표만 있는 쪽은 기본 끔
+    tables_on = FigureOcrSettings.from_parser_config({"figure_ocr": "missing_numbers", "figure_ocr_tables": True})
+    assert tables_on.tables is True
+    assert figure_hash_options(tables_on) != figure_hash_options(FigureOcrSettings())
     with pytest.raises(AssertionError):
         FigureOcrSettings.from_parser_config({"figure_ocr": "everything"})
 
@@ -176,7 +222,7 @@ def test_settings_from_parser_config():
 #======================================================================
 
 def test_filler_merges_only_figure_page(tmp_path):
-    filler = make_fake_filler()
+    filler = make_fake_filler(settings=FigureOcrSettings(tables=True))   # 표 쪽도 OCR 하는 경로
     report = filler.run(pdf_path=str(tmp_path / "x.pdf"), result=fake_result())
     assert report["picked_pages"] == 2 and report["merged_pages"] == 1           # 1쪽(그림) · 2쪽(표) OCR, 1쪽만 합침
     assert list(report["fills"].keys()) == [1]
@@ -185,6 +231,12 @@ def test_filler_merges_only_figure_page(tmp_path):
     assert pages[1]["merged"] is True and pages[1]["ocr_digits"] == 7
     assert pages[2]["merged"] is False                                             # 표 쪽은 새 숫자 없음
     assert pages[4]["reason"] == "already_ocr" and pages[4]["picked"] is False   # 중복 OCR 없음 (T014)
+
+
+def test_filler_default_skips_table_only_page(tmp_path):
+    report = make_fake_filler().run(pdf_path=str(tmp_path / "x.pdf"), result=fake_result())
+    assert report["picked_pages"] == 1 and report["merged_pages"] == 1              # 1쪽(그림)만 OCR
+    assert {record["page"]: record["reason"] for record in report["pages"]}[2] == "table_only_skipped"
 
 
 def test_filler_skips_non_pdf():
@@ -214,7 +266,7 @@ def test_filler_never_reocrs_parser_fixed_page(tmp_path):
 
     result = fake_result()
     result["blocks"][0]["source"] = "ocr_fix"      # 1쪽(그림 쪽)을 파서가 missing_digits 로 이미 고침
-    filler = FigureOcrFiller(settings=FigureOcrSettings(), ocr_text_fn=counting_ocr, render_fn=fake_render,
+    filler = FigureOcrFiller(settings=FigureOcrSettings(tables=True), ocr_text_fn=counting_ocr, render_fn=fake_render,
                              figure_count_fn=fake_figure_count)
     report = filler.run(pdf_path=str(tmp_path / "x.pdf"), result=result)
     assert {record["page"]: record["reason"] for record in report["pages"]}[1] == "already_ocr"
@@ -332,7 +384,7 @@ def test_indexer_off_keeps_old_shape(tmp_path):
 
 
 def test_indexer_on_adds_fill_chunk_and_stats(tmp_path):
-    store, recorder, summary = index_once(tmp_path, figure_filler=make_fake_filler())
+    store, recorder, summary = index_once(tmp_path, figure_filler=make_fake_filler(settings=FigureOcrSettings(tables=True)))
     document = list(store.documents.values())[0]
     chunks = list(store.chunks.values())[0]
     fill_chunks = [chunk for chunk in chunks if chunk["source"] == FILL_SOURCE]
@@ -356,7 +408,8 @@ def test_status_ocr_pages_table(tmp_path):
     store, recorder, summary = index_once(tmp_path, figure_filler=make_fake_filler())
     document = list(store.documents.values())[0]
     lines = format_ocr_fill_lines(document)
-    assert lines[0].startswith("*국방예산: OCR 2쪽 · 합침 1쪽")
+    assert lines[0].startswith("*국방예산: OCR 1쪽 · 합침 1쪽")
+    assert any(line.startswith("\t2 | 표만 있는 쪽 (figure_ocr_tables 끔)") for line in lines)
     assert any(line.startswith("\t1 | 그림 | 1 | 0 | 0 | 7 | 예") for line in lines)
     assert any(line.startswith("\t4 | 파서가 이미 OCR") for line in lines)
     assert "기록 없음" in format_ocr_fill_lines({"title": "x"})[0]
@@ -396,10 +449,12 @@ def test_options_hash_unchanged_when_off_and_changes_when_on():
         "figure": make_wrapper(config, figure_ocr_options=figure_options),
         "call": make_wrapper(config, call_ocr_options=missing_digits),
         "call_figure": make_wrapper(config, call_ocr_options=missing_digits, figure_ocr_options=figure_options),
+        "figure_tables": make_wrapper(config, figure_ocr_options=figure_hash_options(FigureOcrSettings(tables=True))),
     }
     try:
         # 끔 = 오늘 지문 (청킹 옵션만으로 낸 값) → 운영 DB 다시 색인 없음 (SC-004)
         assert wrappers["plain"].options_hash == chunk_options_hash(config["parser"]["chunk"])
+        assert wrappers["plain"].options_hash == "d0d43b4c1126"            # 운영 sdp07 · gov07 에 적힌 지문 (12-18 확인)
         assert wrappers["empty"].options_hash == wrappers["plain"].options_hash
         # AR-013 missing_digits 만 켠 지문도 예전 계산 그대로
         old_call_input = dict(config["parser"]["chunk"])
@@ -409,6 +464,8 @@ def test_options_hash_unchanged_when_off_and_changes_when_on():
         assert wrappers["figure"].options_hash != wrappers["plain"].options_hash
         assert wrappers["call_figure"].options_hash not in [wrappers["call"].options_hash,
                                                              wrappers["figure"].options_hash]
+        # [bong][2026-12-18] 그림 OCR 켬일 때 표 쪽 옵션도 지문을 바꿈
+        assert wrappers["figure_tables"].options_hash != wrappers["figure"].options_hash
     finally:
         for wrapper in wrappers.values():
             wrapper.close()

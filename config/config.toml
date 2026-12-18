@@ -27,11 +27,15 @@ ocr_force_mode = "fill"        # fill = 빠진 숫자 틈만 채움(구조 유�
 #   => PDF 쪽 중 그림(이미지) · 표가 있고 글자층 숫자가 적은 쪽만 렌더해 파서 OCR(CPU), 숫자가 충분히 늘면
 #      같은 쪽 청크(source="ocr_fill")를 더함. 원문 청크는 그대로. 켜면 청크 지문이 바뀌어 모든 문서가 다시 색인됨
 #   => 선택 설치 필요: uv pip install -e "packages/arag_parse[figure_ocr]" (pypdfium2). 효과 측정 전이라 기본 끔
-figure_ocr = ""                 # "" = 끔(기본) | "missing_numbers" = 그림 · 표 있고 글자층 숫자 적은 쪽만
+figure_ocr = ""                 # "" = 끔(기본) | "missing_numbers" = 그림 있고 글자층 숫자 적은 쪽 (표만 있는 쪽은 아래 figure_ocr_tables)
 figure_ocr_max_pages = 50       # 문서당 OCR 쪽 상한 (쪽당 약 1초, CPU 4스레드)
 figure_ocr_min_gain = [1.5, 3]  # OCR 숫자 덩어리 > 글자층 × 1.5 + 3 이면 합침 (보고서 11장 ourfill 규칙)
 figure_ocr_dpi = 170            # 쪽 그림 해상도 (150~200)
 figure_ocr_max_text_digits = 10 # 글자층 숫자 덩어리(2자리 이상)가 이보다 많은 쪽은 고르지 않음
+# [bong][2026-12-18] AR-017 사용자 결정 — 표만 있는 쪽은 따로 켜는 옵션, 그림 쪽을 먼저 채움
+#   => 표 글은 보통 글자층에 이미 있어 OCR 로 숫자가 늘 가능성이 낮다 (ISM 매뉴얼은 표만 있는 쪽 32개가 골라졌음)
+#   => true 면 그림 쪽을 먼저 채우고, 쪽 상한이 남을 때만 표만 있는 쪽 (그림 쪽이 밀려나지 않음)
+figure_ocr_tables = false       # false = 그림(이미지)이 있는 쪽만(기본) | true = 표만 있는 쪽도
 
 [parser.chunk]                 # 설계서 4.1 SDP_OPEN.chunk — 파서에 그대로 넘기는 청킹 옵션
 tokenizer = "models/bge-m3-ko/tokenizer.json"   # 임베딩 모델의 토크나이저로 토큰 수를 잰다 (임베딩 입력 한계와 맞추려고)

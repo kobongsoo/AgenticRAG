@@ -3,6 +3,7 @@
 #   1) 쪽 고르기 : 파서 결과에서 쪽마다 표 블록 수 · 글자층 숫자 덩어리 수를 세고,
 #                  PDF 쪽 안의 그림(이미지 객체) 수를 pypdfium2 로 센다
 #                  => 그림 · 표가 있고 글자층 숫자가 적은 쪽만 OCR 대상
+#                  [bong][2026-12-18] 사용자 결정 — 표만 있는 쪽은 figure_ocr_tables 를 켰을 때만, 그림 쪽을 먼저 채움
 #   2) 쪽 그림 만들기 : pypdfium2 로 그 쪽을 PNG 로 렌더 (dpi 설정)
 #   3) OCR : 파서 DLL 의 parse(png) — 파서 OCR 은 CPU(onnxruntime CPUExecutionProvider) 에서 돈다
 #   4) 합칠지 판단 : OCR 숫자 덩어리 수 > 글자층 × 1.5 + 3 (보고서 11장 ourfill 규칙, 정답을 보지 않음)
@@ -72,6 +73,9 @@ class FigureOcrSettings:
     dpi:int = DEFAULT_DPI                                           # 렌더 해상도
     max_text_digits:int = DEFAULT_MAX_TEXT_DIGITS                   # 글자층 숫자가 이보다 많으면 고르지 않음
     min_figure_area:float = DEFAULT_MIN_FIGURE_AREA                 # 그림으로 셀 이미지의 최소 면적 비율
+    # [bong][2026-12-18] AR-017 사용자 결정 — 표만 있는 쪽도 고를지 (기본 False = 그림이 있는 쪽만)
+    #   => 표 글은 보통 글자층에 이미 있어 OCR 로 숫자가 늘 가능성이 낮다 (T001: ISM 매뉴얼 표만 있는 쪽 32개)
+    tables:bool = False
 
     #------------------------------------------------------------------
     # [parser] 설정 dict → 설정 객체 (끔이면 None)
@@ -95,6 +99,7 @@ class FigureOcrSettings:
             dpi=int(parser_config.get("figure_ocr_dpi", DEFAULT_DPI)),
             max_text_digits=int(parser_config.get("figure_ocr_max_text_digits", DEFAULT_MAX_TEXT_DIGITS)),
             min_figure_area=float(parser_config.get("figure_ocr_min_figure_area", DEFAULT_MIN_FIGURE_AREA)),
+            tables=bool(parser_config.get("figure_ocr_tables", False)),     # [bong][2026-12-18] 표만 있는 쪽 (기본 끔)
         )
         assert settings.max_pages > 0, f'figure_ocr_max_pages is wrong'
         assert settings.dpi >= 72, f'figure_ocr_dpi is wrong'
@@ -114,6 +119,7 @@ def figure_hash_options(settings:FigureOcrSettings)->dict:
         "dpi": settings.dpi,
         "max_text_digits": settings.max_text_digits,
         "min_figure_area": settings.min_figure_area,
+        "tables": settings.tables,                  # [bong][2026-12-18] 표만 있는 쪽 옵션 (그림 OCR 켬일 때만 지문에 들어감)
     }
 
 
@@ -210,53 +216,72 @@ def new_page_summary(page:int)->dict:
 
 #----------------------------------------------------------------------
 # OCR 할 쪽 고르기 (FR-002) => 모든 쪽에 이유를 달아 돌려준다 (status --ocr-pages 로 보이려고)
+#   [bong][2026-12-18] 사용자 결정 반영
+#   => include_tables=False(기본) : 그림(이미지 객체 · 그림 블록)이 있는 쪽만 고르고, 표만 있는 쪽은 table_only_skipped
+#   => include_tables=True : 그림 쪽을 먼저(쪽 번호 순서) 채우고, 상한이 남으면 표만 있는 쪽을 채운다
+#      (앞쪽 표 쪽이 뒤쪽 그림 쪽 자리를 빼앗지 않게 — 상한은 이 순서에 적용)
 # -in : summaries = page_summaries 결과
 # -in : figure_objects = {쪽 번호: 그림(이미지) 수} — count_figure_objects 결과 (없으면 {})
 # -in : max_text_digits = 10 (글자층 숫자 덩어리가 이보다 많으면 건너뜀)
-# -in : max_pages = 50 (문서당 상한, 쪽 번호 순서로 앞에서부터)
+# -in : max_pages = 50 (문서당 상한)
+# -option : include_tables = 표만 있는 쪽도 고를지 (default=False)
 # -out: picks:list = [{"page", "figure_blocks", "table_blocks", "figure_objects", "text_digits",
-#                      "reason", "picked"}, …] (쪽 번호 순서)
-#       reason = figure | table | figure+table (골라짐) | no_figure | enough_digits | already_ocr | page_limit
+#                      "reason", "picked"}, …] (늘 쪽 번호 순서)
+#       reason = figure | table | figure+table (골라짐) | no_figure | enough_digits | already_ocr
+#                | table_only_skipped | page_limit
 #----------------------------------------------------------------------
-def pick_pages(summaries:dict, figure_objects:dict, max_text_digits:int, max_pages:int)->list:
+def pick_pages(summaries:dict, figure_objects:dict, max_text_digits:int, max_pages:int,
+               include_tables:bool=False)->list:
     assert max_pages > 0, f'max_pages is wrong'
     picks:list = []
-    picked_count = 0
+    figure_candidates:list = []                     # 고를 수 있는 그림 쪽 (쪽 번호 순서)
+    table_candidates:list = []                      # 고를 수 있는 표만 있는 쪽
 
+    # 1) 쪽마다 기록 만들고, 먼저 걸러지는 이유 정하기
     for page in sorted(summaries.keys()):
         summary = summaries[page]
         object_count = int(figure_objects.get(page, 0))
         figure_count = summary["figure_blocks"] + object_count      # 그림 = 파서 그림 블록 + PDF 이미지 객체
         table_count = summary["table_blocks"]
-
-        # 1) 이유 정하기 (앞에서 걸리는 것 하나)
         has_figure = figure_count > 0
         has_table = table_count > 0
         has_few_digits = summary["text_digit_groups"] <= max_text_digits
-        reason = ""
+
+        pick = {"page": page, "figure_blocks": summary["figure_blocks"], "table_blocks": table_count,
+                "figure_objects": object_count, "text_digits": summary["text_digit_groups"],
+                "reason": "", "picked": False}
+        picks.append(pick)
+
         if summary["already_ocr"]:
-            reason = "already_ocr"                  # 파서가 이미 OCR 한 쪽 — 중복 OCR 금지
+            pick["reason"] = "already_ocr"          # 파서가 이미 OCR 한 쪽 — 중복 OCR 금지
         elif not has_figure and not has_table:
-            reason = "no_figure"                    # 그림도 표도 없는 쪽
+            pick["reason"] = "no_figure"            # 그림도 표도 없는 쪽
         elif not has_few_digits:
-            reason = "enough_digits"                # 글자층에 숫자가 이미 충분
-        elif picked_count >= max_pages:
-            reason = "page_limit"                   # 문서당 상한을 넘음
+            pick["reason"] = "enough_digits"        # 글자층에 숫자가 이미 충분
         elif has_figure and has_table:
-            reason = "figure+table"
+            pick["reason"] = "figure+table"
+            figure_candidates.append(pick)
         elif has_figure:
-            reason = "figure"
+            pick["reason"] = "figure"
+            figure_candidates.append(pick)
+        elif include_tables:
+            pick["reason"] = "table"
+            table_candidates.append(pick)
         else:
-            reason = "table"
+            pick["reason"] = "table_only_skipped"   # 표만 있는 쪽 — figure_ocr_tables 가 꺼져 있음
 
-        # 2) 골라졌는지
-        is_picked = reason in ["figure", "table", "figure+table"]
-        if is_picked:
-            picked_count += 1
+    # 2) 상한 적용 — 그림 쪽 먼저, 그다음 표만 있는 쪽
+    ordered_candidates:list = []
+    ordered_candidates.extend(figure_candidates)
+    ordered_candidates.extend(table_candidates)
+    picked_count = 0
+    for pick in ordered_candidates:
+        if picked_count >= max_pages:
+            pick["reason"] = "page_limit"           # 문서당 상한을 넘음
+            continue
+        pick["picked"] = True
+        picked_count += 1
 
-        picks.append({"page": page, "figure_blocks": summary["figure_blocks"], "table_blocks": table_count,
-                      "figure_objects": object_count, "text_digits": summary["text_digit_groups"],
-                      "reason": reason, "picked": is_picked})
     return picks
 
 
@@ -553,7 +578,8 @@ class FigureOcrFiller:
             report["error"] = f'figure_count: {e}'[:300]
             figure_objects = {}                     # 그림 수를 못 세면 표 블록만으로 고른다
         picks = pick_pages(summaries=summaries, figure_objects=figure_objects,
-                           max_text_digits=self.settings.max_text_digits, max_pages=self.settings.max_pages)
+                           max_text_digits=self.settings.max_text_digits, max_pages=self.settings.max_pages,
+                           include_tables=self.settings.tables)     # [bong][2026-12-18] 표만 있는 쪽 (기본 끔)
 
         # 3) 골라진 쪽마다 렌더 → OCR → 판단
         with tempfile.TemporaryDirectory(prefix="arag_figocr_") as temp_dir:
