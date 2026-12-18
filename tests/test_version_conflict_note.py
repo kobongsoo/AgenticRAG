@@ -201,3 +201,96 @@ def test_conflict_contract_backward_compatible():
     assert conflict.version_note == ""
     dumped = Conflict(topic="t", a="F1", b="F2", p=0.7, version_note="v").model_dump(by_alias=True)
     assert dumped["schema"] == "arag.conflict/0" and dumped["version_note"] == "v"
+
+
+#======================================================================
+# [bong][2026-12-18] AR-004 US2 T025 상충 안내에 새 판 개정 요지 한 줄 · US3 T027 개정 요지 근거
+#======================================================================
+from arag_app.version_policy import REVISION_TITLE, revision_evidence, revision_line   # noqa: E402
+
+CLUB_SUMMARY = {"prev_id": "d_club11", "prev_valid_from": "2011-06-01", "added": ["제7조의2(온라인 동호회)"],
+                "removed": [], "changed": ["제5조(지원금)"], "summary": "제5조 지원금 월 3만원 → 5만원",
+                "summary_source": "llm", "addendum_date": "2025-04-01", "addendum_source": "addendum",
+                "version": "rev/0"}
+
+
+# 고정 데이터에 동호회 2025 판 개정 요지를 더한 판 메타
+def version_docs_with_summary(case:dict, summary:dict|None=None)->dict:
+    version_docs:dict = {}
+    for doc_id, meta in case["version_docs"].items():
+        version_docs[doc_id] = dict(meta)
+    if summary is None:
+        summary = CLUB_SUMMARY
+    version_docs["d_club25"]["revision_summary"] = dict(summary)
+    return version_docs
+
+
+def test_conflict_note_with_revision_summary():
+    case = load_case()
+    version_docs = version_docs_with_summary(case)
+    conflict = make_conflict(case, "F1", "F2")
+    base_note = "2011-06-01 시행 · 대체된 이전 판(~2025-03-31) ↔ 2025-04-01 시행 · 현행"
+    note = conflict_version_note(conflict=conflict, facts=case["facts"], evidence=case["evidence"],
+                                 version_docs=version_docs, label_date=LABEL_DATE, with_summary=True)
+    assert note == f'{base_note} / 개정: 제5조 지원금 월 3만원 → 5만원'
+    # 끄면(summary_in_conflict=false) US1 과 같은 글
+    note_off = conflict_version_note(conflict=conflict, facts=case["facts"], evidence=case["evidence"],
+                                     version_docs=version_docs, label_date=LABEL_DATE, with_summary=False)
+    assert note_off == base_note
+    # 요지 없는 판 · 판 묶음이 다른 상충은 그대로
+    note_plain = conflict_version_note(conflict=conflict, facts=case["facts"], evidence=case["evidence"],
+                                       version_docs=case["version_docs"], label_date=LABEL_DATE, with_summary=True)
+    assert note_plain == base_note
+
+
+def test_revision_line_stale_or_no_change():
+    case = load_case()
+    # 앞 판이 지금 사슬과 다름 → 오래된 요지라 안 씀
+    stale_docs = version_docs_with_summary(case, dict(CLUB_SUMMARY, prev_id="d_bus25"))
+    assert revision_line("d_club25", stale_docs) == ""
+    # 본문 변경 없음 요지는 상충 설명이 못 됨
+    same_docs = version_docs_with_summary(case, dict(CLUB_SUMMARY, summary="본문 변경 없음(조문 차이 0)",
+                                                     summary_source="none"))
+    assert revision_line("d_club25", same_docs) == ""
+    assert revision_line(None, same_docs) == ""
+    assert revision_line("d_club25", version_docs_with_summary(case)) == "제5조 지원금 월 3만원 → 5만원"
+
+
+def test_revision_evidence_added_for_all_filter():
+    case = load_case()
+    version_docs = version_docs_with_summary(case)
+    decision = {"filter": "all", "label_date": LABEL_DATE, "source": "today"}
+    evidence = case["evidence"][:2]                                  # 동호회 2011 · 2025 판 근거
+    item = revision_evidence(evidence=evidence, version_docs=version_docs, decision=decision)
+    assert item is not None
+    assert item.eid == "E3" and item.doc_id == "d_club25"
+    assert item.doc_title == f'{REVISION_TITLE} 07.동호회규정_25.04.01'
+    assert item.text.startswith("[개정 요지] 2025-04-01 판(이전 2011-06-01 판 대비) 제5조 지원금 월 3만원 → 5만원")
+    assert "변경: 제5조(지원금)" in item.text and "신설: 제7조의2(온라인 동호회)" in item.text
+    assert "부칙 시행일 2025-04-01" in item.text
+    assert item.version == "2025-04-01 시행 · 현행"
+
+    # 이미 넣었으면 다시 넣지 않음 (Verify 뒤 다시 생성)
+    assert revision_evidence(evidence=evidence + [item], version_docs=version_docs, decision=decision) is None
+
+
+def test_revision_evidence_question_date_picks_then_current():
+    case = load_case()
+    # 2011 판에도 (가짜) 요지가 있다고 치고, 질문 기준일 2020 이면 그날 현행인 2011 판 요지 — 앞 판이 없어 None
+    version_docs = version_docs_with_summary(case)
+    decision = {"filter": "all", "label_date": "2020-01-01", "source": "question"}
+    assert revision_evidence(evidence=case["evidence"][:2], version_docs=version_docs, decision=decision) is None
+
+
+def test_revision_evidence_none_without_summary():
+    case = load_case()
+    decision = {"filter": "all", "label_date": LABEL_DATE, "source": "today"}
+    # 요지 없음 → 지금과 같은 경로 (오류 없음)
+    assert revision_evidence(evidence=case["evidence"][:2], version_docs=case["version_docs"], decision=decision) is None
+    # 판 묶음 근거 없음 (묶음 밖 · 그래프 근거만)
+    version_docs = version_docs_with_summary(case)
+    assert revision_evidence(evidence=[case["evidence"][3], case["evidence"][4]], version_docs=version_docs,
+                             decision=decision) is None
+    # 판 결정 · 판 메타 없음
+    assert revision_evidence(evidence=case["evidence"], version_docs=version_docs, decision=None) is None
+    assert revision_evidence(evidence=case["evidence"], version_docs={}, decision=decision) is None

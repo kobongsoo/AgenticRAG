@@ -24,6 +24,7 @@ from pymongo import AsyncMongoClient, ASCENDING   # pip install pymongo
 from pymongo.operations import SearchIndexModel
 
 from arag_core.errors import PortError
+from arag_core.textutil import strip_prefix_line   # [bong][2026-12-18] AR-004 청크 접두 줄 '[문서 > 절]' 떼기
 
 
 __all__ = ["MongoIndexStore"]   # from arag_adapters import * 로 내보낼 이름
@@ -352,6 +353,7 @@ class MongoIndexStore:
     #------------------------------------------------------------------
     async def list_version_docs(self)->list:
         projection:dict = {"title": 1, "path": 1, "status": 1, "counts": 1}
+        projection["revision_summary"] = 1          # [bong][2026-12-18] AR-004 개정 요지 (없으면 키 없음)
         for field_name in VERSION_META_FIELDS:
             projection[field_name] = 1
         cursor = self.db.documents.find({}, projection)
@@ -433,6 +435,37 @@ class MongoIndexStore:
             await self.db.chunks.update_many({"doc_id": doc_id}, {"$set": fields})
             changed.append(doc_id)
         return changed
+
+    #==================================================================
+    # [bong][2026-12-18] AR-004 US2 개정 요지 — 문서 본문 읽기 · 요지 저장
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # 문서 본문 => 청크를 no 순서로 이어 붙임 (청크마다 붙은 접두 줄 '[문서 > 절]' 은 뗀다)
+    #   => 조문 나누기(split_articles)가 줄 맨 앞의 '제n조' 를 보므로 접두 줄이 끼면 안 된다
+    # -in : doc_id = 'd_3f2a…'
+    # -out: text:str = 문서 본문 (청크가 없으면 '')
+    #------------------------------------------------------------------
+    async def document_text(self, doc_id:str)->str:
+        assert doc_id, f'doc_id is empty'
+        cursor = self.db.chunks.find({"doc_id": doc_id}, {"no": 1, "text": 1}).sort("no", ASCENDING)
+        chunk_rows = await cursor.to_list()
+        text_parts:list = []
+        for chunk_row in chunk_rows:
+            text_parts.append(strip_prefix_line(chunk_row.get("text") or ""))
+        return "\n".join(text_parts)
+
+    #------------------------------------------------------------------
+    # 개정 요지 저장 => documents 한 행의 revision_summary 만 바꾼다 (청크 · 검색 인덱스는 그대로 — 다시 색인 불필요)
+    # -in : doc_id = 새 판 문서 id
+    # -in : summary = arag_extract.revisions.build_revision_summary 의 record
+    # -out: changed:bool = 문서가 있어 썼는지
+    #------------------------------------------------------------------
+    async def set_revision_summary(self, doc_id:str, summary:dict)->bool:
+        assert doc_id, f'doc_id is empty'
+        assert summary, f'summary is empty'
+        result = await self.db.documents.update_one({"_id": doc_id}, {"$set": {"revision_summary": summary}})
+        return result.matched_count > 0
 
     #------------------------------------------------------------------
     # 개수 세기 (확인용)

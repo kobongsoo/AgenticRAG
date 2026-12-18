@@ -15,8 +15,8 @@
 
 - [x] T004 `Conflict.version_note: str = ""` 선택 필드 추가(schema arag.conflict/0 유지) — packages/arag_core/arag_core/contracts.py
 - [x] T005 [P] 계약 직렬화 회귀 시험(필드 없는 옛 obs 기록도 읽힘) — tests/test_blocks.py — **[2026-12-17] tests/test_version_conflict_note.py 에 넣음 (test_blocks.py 는 사용자 수정 중이라 안 건드림)**
-- [ ] T006 `previous_version_map(meta_by_doc)`(superseded_by 역방향 → 앞 판 id) 추가, `__all__` 갱신 — packages/arag_extract/arag_extract/versions.py — **[2026-12-17] US2 에서 필요 — 이번엔 안 함**
-- [ ] T007 [P] previous_version_map 단위 시험(2판·3판 사슬, unknown 판 제외) — tests/test_version_filter.py — **[2026-12-17] T006 과 함께 — 이번엔 안 함**
+- [x] T006 `previous_version_map(meta_by_doc)`(superseded_by 역방향 → 앞 판 id) 추가, `__all__` 갱신 — packages/arag_extract/arag_extract/versions.py — **[2026-12-18] 지운 문서 · 묶음이 바뀐 옛 superseded_by 값도 거름**
+- [x] T007 [P] previous_version_map 단위 시험(2판·3판 사슬, unknown 판 제외) — tests/test_version_filter.py
 
 **Checkpoint**: 기존 `pytest tests/` 전부 통과, 동작 변화 없음
 
@@ -41,39 +41,42 @@
 
 > **[2026-12-17] 진행 상황**: US1(T001~T005 · T008~T016)만 구현. T006 · T007 · US2(T017~T026) · US3(T027~T029) · Polish(T030~T033)는 **안 함**. 사용설명서 `report/판상충_시점안내_사용설명서_20261217.md`.
 
+> **[2026-12-18] 진행 상황**: T006 · T007 · T017~T023 · T025 · T027 · T028 · T033 끝 (GPU 불필요 부분 — LLM 은 가짜로만 시험).
+> 남은 것: T024 · T029 · T032 + config.toml summary_* 키 = AR-015 커밋 대기(같은 작업 폴더), T026 · T031 = GPU 사용 가능해지면, T030 = Clarification 3 사용자 결정 대기, T034 = 연결 뒤 다시.
+
 ## Phase 4: User Story 2 — 판마다 '개정 요지' 만들고 보기 (P2)
 
 ### 테스트 (먼저)
 
-- [ ] T017 [P] [US2] `split_articles` — '제5조(지원금)', '제7조의2', '부 칙' 경계, 조문 0개 문서 — tests/test_revision_summary.py
-- [ ] T018 [P] [US2] `diff_articles` — 추가 · 삭제 · 변경 조, 공백만 다른 조는 변경 아님 — tests/test_revision_summary.py
-- [ ] T019 [P] [US2] 요지 캐시: 본문 해시 같으면 LLM 호출 0, `--force` 면 다시, 요약 숫자가 본문에 없으면 조 목록만 저장 — tests/test_revision_summary.py
-- [ ] T020 [P] [US2] 부칙 시행일 추출('이 규정은 2025년 4월 1일부터 시행한다') · 없으면 valid_from — tests/test_revision_summary.py
+- [x] T017 [P] [US2] `split_articles` — '제5조(지원금)', '제7조의2', '부 칙' 경계, 조문 0개 문서 — tests/test_revision_summary.py
+- [x] T018 [P] [US2] `diff_articles` — 추가 · 삭제 · 변경 조, 공백만 다른 조는 변경 아님 — tests/test_revision_summary.py
+- [x] T019 [P] [US2] 요지 캐시: 본문 해시 같으면 LLM 호출 0, `--force` 면 다시, 요약 숫자가 본문에 없으면 조 목록만 저장 — tests/test_revision_summary.py — **[2026-12-18] 가짜 LLM · 가짜 저장소로 versions --summarize 흐름(보기 · --apply · 재실행 0회 · --force), 실제 MongoDB 시험 DB(agentic_rag_revision_test)로 document_text · set_revision_summary**
+- [x] T020 [P] [US2] 부칙 시행일 추출('이 규정은 2025년 4월 1일부터 시행한다') · 없으면 valid_from — tests/test_revision_summary.py
 
 ### 구현
 
-- [ ] T021 [US2] `split_articles` · `diff_articles` · `addendum_date` · `summarize_revision(llm, diff)` · `REVISION_VERSION = "rev/0"` — packages/arag_extract/arag_extract/revisions.py
-- [ ] T022 [P] [US2] `document_text(doc_id)`(청크 순서대로 이어 붙이기), `set_revision_summary(doc_id, summary)`, `list_version_docs` projection 에 revision_summary — packages/arag_adapters/arag_adapters/mongo_store.py
-- [ ] T023 [US2] `--summarize`(보기) · `--apply`(저장) · `--force`, 판 묶음 출력에 요지 한 줄, 첫 판 · 시행일 미상 이유 출력 — packages/arag_app/arag_app/versions_cmd.py
-- [ ] T024 [P] [US2] versions_parser 에 `--summarize`, `--force` 인자 — packages/arag_app/arag_app/cli.py
-- [ ] T025 [US2] `summary_in_conflict=true` 면 T012 안내 끝에 '개정: …' 한 줄 — packages/arag_app/arag_app/version_policy.py
-- [ ] T026 [US2] 회사규정개정변경 판 묶음 전체에 `--summarize --apply` 실행, 표본 검토(SC-004) 결과 기록 — report/
+- [x] T021 [US2] `split_articles` · `diff_articles` · `addendum_date` · `summarize_revision(llm, diff)` · `REVISION_VERSION = "rev/0"` — packages/arag_extract/arag_extract/revisions.py — **[2026-12-18] + build_revision_summary · revision_is_fresh · text_sha256. 부칙 안 '제1조(시행일)' 은 본칙과 안 섞음, 목차 줄 중복은 본문 긴 쪽, 바뀐 조 > summary_max_articles 면 LLM 없이 '전면 개정'**
+- [x] T022 [P] [US2] `document_text(doc_id)`(청크 순서대로 이어 붙이기), `set_revision_summary(doc_id, summary)`, `list_version_docs` projection 에 revision_summary — packages/arag_adapters/arag_adapters/mongo_store.py — **[2026-12-18] 청크 접두 줄 '[문서 > 절]' 은 뗌. ⚠ Pipeline._load_versions 가 revision_summary 를 version_docs 에 옮기는 줄은 T029 와 함께(pipeline.py — AR-015 커밋 대기)**
+- [x] T023 [US2] `--summarize`(보기) · `--apply`(저장) · `--force`, 판 묶음 출력에 요지 한 줄, 첫 판 · 시행일 미상 이유 출력 — packages/arag_app/arag_app/versions_cmd.py — **[2026-12-18] run_versions(store=, llm=) 주입 가능, LLM 은 처음 필요할 때 [versions].summary_llm 로 만듦(kgbuild.make_llm). 명령줄 인자는 T024 대기**
+- [ ] T024 [P] [US2] versions_parser 에 `--summarize`, `--force` 인자 — packages/arag_app/arag_app/cli.py — **[2026-12-18] AR-015 커밋 대기 (같은 작업 폴더에서 cli · pipeline · config 동시 수정 금지)**
+- [x] T025 [US2] `summary_in_conflict=true` 면 T012 안내 끝에 '개정: …' 한 줄 — packages/arag_app/arag_app/version_policy.py — **[2026-12-18] conflict_version_note(with_summary=) · revision_line, 앞 판이 지금 사슬과 다르면(오래됨) · '본문 변경 없음' 이면 안 붙임. ⚠ pipeline 에서 [versions].summary_in_conflict 를 넘기는 줄은 T029 와 함께(AR-015 대기)**
+- [ ] T026 [US2] 회사규정개정변경 판 묶음 전체에 `--summarize --apply` 실행, 표본 검토(SC-004) 결과 기록 — report/ — **[2026-12-18] GPU 사용 가능해지면 (요지 LLM = Mac 8085, Cartridge 학습 중)**
 
 **Checkpoint**: 요지 저장 · 재실행 LLM 0회(SC-005), US1 안내에 요지 한 줄
 
 ## Phase 5: User Story 3 — 판 비교 질문에 개정 요지를 근거로 (P3)
 
-- [ ] T027 [P] [US3] 시험: 판 필터 all + 요지 있음 → '[개정 요지]' 근거 1개 추가 · 판 표시 / 요지 없음 → 변화 없음 — tests/test_version_conflict_note.py
-- [ ] T028 [US3] `revision_evidence(evidence, version_docs, decision)` — 근거 문서들의 판 묶음에서 현행(기준일) 판 요지를 Evidence 1개로 — packages/arag_app/arag_app/version_policy.py
-- [ ] T029 [US3] `decision["filter"] == "all"` 이고 `summary_evidence=true` 일 때만 근거 추가, obs `revision_evidence` — packages/arag_app/arag_app/pipeline.py
+- [x] T027 [P] [US3] 시험: 판 필터 all + 요지 있음 → '[개정 요지]' 근거 1개 추가 · 판 표시 / 요지 없음 → 변화 없음 — tests/test_version_conflict_note.py
+- [x] T028 [US3] `revision_evidence(evidence, version_docs, decision)` — 근거 문서들의 판 묶음에서 현행(기준일) 판 요지를 Evidence 1개로 — packages/arag_app/arag_app/version_policy.py — **[2026-12-18] 근거 순서상 첫 판 묶음, 이미 넣었으면 다시 안 넣음(Verify 뒤 다시 생성)**
+- [ ] T029 [US3] `decision["filter"] == "all"` 이고 `summary_evidence=true` 일 때만 근거 추가, obs `revision_evidence` — packages/arag_app/arag_app/pipeline.py — **[2026-12-18] AR-015 커밋 대기. 할 일: _load_versions 에 revision_summary 옮기기 · _attach_version_notes 에 with_summary=summary_in_conflict · _generate 에서 revision_evidence · run/결과에 revision_evidence:bool, config.toml [versions] 에 summary_* 키(모두 기본 false)**
 
 ## Phase 6: Polish & 평가
 
-- [ ] T030 [P] 판 간 상충 문항 10+개 작성(Clarification 3 확인 후) — eval/version_conflict.jsonl
-- [ ] T031 v2 · gov 전체 끔/켬 평가(`eval run` · `score` · `report`), 판 상충 셋 비교, 가능하면 AR-014 compare 로 쌍대 판단(SC-001~003·SC-006) — eval/runs/, report/개정요지_판상충안내_평가보고서_2026MMDD.md
-- [ ] T032 [P] 설정 설명 · 사용법(versions --summarize) 추가 — README.md
-- [ ] T033 [P] 설계서 판 관리 절에 AR-004 확장 내용 반영 — Plan/ (해당 설계서)
-- [ ] T034 전체 회귀 `pytest tests/ -q` — **[2026-12-17] US1 기준 362 통과 (US2 · US3 구현 뒤 다시)**
+- [ ] T030 [P] 판 간 상충 문항 10+개 작성(Clarification 3 확인 후) — eval/version_conflict.jsonl — **[2026-12-18] 사용자 결정 대기 (spec Clarification 3 미답)**
+- [ ] T031 v2 · gov 전체 끔/켬 평가(`eval run` · `score` · `report`), 판 상충 셋 비교, 가능하면 AR-014 compare 로 쌍대 판단(SC-001~003·SC-006) — eval/runs/, report/개정요지_판상충안내_평가보고서_2026MMDD.md — **[2026-12-18] GPU 사용 가능해지면**
+- [ ] T032 [P] 설정 설명 · 사용법(versions --summarize) 추가 — README.md — **[2026-12-18] AR-015 커밋 대기 (README.md 수정 중)**
+- [x] T033 [P] 설계서 판 관리 절에 AR-004 확장 내용 반영 — Plan/ (해당 설계서) — **[2026-12-18] Plan/AgenticRAG_설계서_20261130.md 4.3.2 documents · 6.2 판 필터 절**
+- [ ] T034 전체 회귀 `pytest tests/ -q` — **[2026-12-17] US1 기준 362 통과 · [2026-12-18] US2 · US3 모듈까지 566 통과 · 7 건너뜀 (AR-015 작업 중 변경 포함). pipeline 연결(T029) 뒤 다시**
 
 ## 의존 관계
 

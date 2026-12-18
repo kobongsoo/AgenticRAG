@@ -483,3 +483,32 @@ def test_mongo_version_filter_end_to_end():
     assert results["as_of"] == {"d_club11:0", "d_family:0"}                         # 2024년엔 옛 판이 유효
     assert results["all"] == {"d_club11:0", "d_club25:0", "d_family:0"}
     assert results["ready_after"] == (True, "")
+
+
+#======================================================================
+# [bong][2026-12-18] AR-004 T007 앞 판 지도 (previous_version_map) — 2판 · 3판 사슬, unknown 판 제외
+#======================================================================
+def test_previous_version_map_chains():
+    from arag_extract.versions import previous_version_map
+    docs = [{"_id": "d_club11", "title": "07.동호회규정_11.06.01"},
+            {"_id": "d_club25", "title": "07.동호회규정_25.04.01"},
+            {"_id": "d_bus22", "title": "27.프로젝트 교통비 지원_22.01.25"},
+            {"_id": "d_bus24", "title": "27.프로젝트 교통비 지원_24.03.01"},
+            {"_id": "d_bus25", "title": "27.프로젝트 교통비 지원_25.07.01"},
+            {"_id": "d_bus_x", "title": "27.프로젝트 교통비 지원"},          # 시행일 미상 → 사슬 밖
+            {"_id": "d_single", "title": "03.경조사지원규정_12.01.01"}]     # 판 하나뿐 → 묶음 밖
+    previous_by_doc = previous_version_map(compute_document_versions(docs))
+    assert previous_by_doc == {"d_club25": "d_club11", "d_bus24": "d_bus22", "d_bus25": "d_bus24"}
+
+
+def test_previous_version_map_skips_unknown_and_broken_links():
+    from arag_extract.versions import previous_version_map
+    meta_by_doc = {
+        "d_1": {"version_group": "g", "valid_from": "2020-01-01", "valid_to": "2021-12-31", "superseded_by": "d_2"},
+        "d_2": {"version_group": "g", "valid_from": "2022-01-01", "valid_to": None, "superseded_by": None},
+        "d_u": {"version_group": "g", "valid_from": None, "valid_to": None, "superseded_by": "d_2"},     # 미상 판 (옛 값)
+        "d_3": {"version_group": "g", "valid_from": "2019-01-01", "valid_to": None, "superseded_by": "d_gone"},  # 지운 문서
+        "d_4": {"version_group": "h", "valid_from": "2019-01-01", "valid_to": None, "superseded_by": "d_2"},     # 묶음 다름
+        "d_m": {"version_group": None, "valid_from": None, "valid_to": None, "superseded_by": None}}
+    assert previous_version_map(meta_by_doc) == {"d_2": "d_1"}
+    assert previous_version_map({}) == {}

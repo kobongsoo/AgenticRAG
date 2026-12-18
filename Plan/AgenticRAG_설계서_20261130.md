@@ -343,7 +343,12 @@ with DocParser(LIB_PATH, SDP_OPEN) as p:
   // [2026-12-16 AR-003] 판 메타 — 제목(규정 이름 · 시행일)으로 같은 규정의 판을 묶어 색인 끝에 계산
   // 판이 2개 이상인 규정만 값이 있고, 나머지는 모두 null (필드는 늘 있어야 한다 — 없으면 판 필터에서 빠짐)
   version_group: "동호회규정" | null, valid_from: "2011-06-01" | null,
-  valid_to: "2025-03-31" | null /* 다음 판 시행일 전날 */, superseded_by: "d_…" | null }
+  valid_to: "2025-03-31" | null /* 다음 판 시행일 전날 */, superseded_by: "d_…" | null,
+  // [2026-12-18 AR-004] 개정 요지 — 판 2개 이상 묶음의 두 번째 판부터, `versions --summarize --apply` 가 쓸 때만 (없으면 필드 없음)
+  revision_summary: { prev_id: "d_…", prev_valid_from: "2011-06-01", added: ["제7조의2(…)"], removed: [], changed: ["제5조(지원금)"],
+                      summary: "제5조 지원금 월 3만원 → 5만원", summary_source: "llm" | "articles" | "bulk" | "none",
+                      addendum_date: "2025-04-01", addendum_source: "addendum" | "valid_from" | "none",
+                      text_sha256: { prev: "…", cur: "…" }, model: "…", made_at: "…", version: "rev/0" } }
 
 // chunks — 검색 단위(자식)
 { _id: "d_3f2a…:12", doc_id: "d_3f2a…", no: 12, section_id: 9,
@@ -712,6 +717,11 @@ class AgentState:
   - 평가는 `[eval.version_today]`(onto = 2026-12-01)로 기준일을 고정해 실행 날짜와 상관없이 같은 판이 걸러진다.
   - 판 규칙(묶기 · 잇기 · 상태)은 `arag_extract/versions.py` 하나 — 그래프 구축(kgbuild)과 일반 색인이 같이 쓴다.
   - 백로그 AR-004 "규정 개정 타임라인" 은 이 기능에 합쳤다 (근거 판 표시가 "어느 것이 언제부터 유효한지" 를 보여 줌). OKF 부분 재빌드 · 문서중앙화 판 이벤트는 범위 밖.
+- **[2026-12-17 · 18 AR-004] 개정 요지 · 판 간 상충 시점 안내** (`[versions]` 절 — `conflict_note` 는 운영 설정에서 켬, 절이 없으면 끔. 개정 요지 쓰기 `summary_in_conflict` · `summary_evidence` 는 **기본 끔**). 새 `timeline` 컬렉션 없이 위 판 사슬을 넓힌다 (spec `specs/AR-004-revision-summary/`).
+  - 판 간 상충(US1): Aggregate 가 낸 상충(J5) 두 사실의 근거가 같은 판 묶음의 다른 판이면 `Conflict.version_note` 에 두 판의 시행일 · 상태("2011-06-01 시행 · 대체된 이전 판(~2025-03-31) ↔ 2025-04-01 시행 · 현행")를 붙이고, Generate `[상충]` 줄에 넣는다. `conflict_policy = "current_first"` 면 "현행 판 값으로 답하고 다른 판 값은 '이전 기준' 으로" 지시 한 줄. 조립기 규칙(`version_policy.conflict_version_note`) — Aggregate 블록은 판을 모른다.
+  - 개정 요지(US2): `versions --summarize [--apply] [--force]` 가 판 사슬의 바로 앞 판(`previous_version_map` = `superseded_by` 역방향)과 조문 단위로 비교한다. 조문 나누기 · 추가/삭제/변경 조 · 부칙 시행일은 규칙(`arag_extract/revisions.py`), 바뀐 조 본문 쌍만 LLM 으로 한 줄 요약하고 요약 속 숫자가 본문에 없으면 조 목록만 저장. 두 판 본문 해시 · 앞 판 id 가 같으면 재실행 LLM 0회. `summary_in_conflict` 면 상충 안내 끝에 "/ 개정: …" 한 줄.
+  - 판 비교 근거(US3): 판 필터가 `all` 로 정해진 질문에서 `summary_evidence = true` 면 근거 판 묶음의 현행(기준일) 판 요지를 `[개정 요지]` 근거 1개로 더한다(`version_policy.revision_evidence`).
+  - 질의 시점에는 메모리(판 메타 + 요지)만 본다 — LLM · DB 추가 호출 없음.
 
 ### 6.3 Analyze (검색 결과 분석)
 1. 새 청크마다 **J2**(관련성). `p < 0.2` 는 버린다. — 해설의 "문서 D(서버 백업)는 관련이 적다"를 확률로 가린다.

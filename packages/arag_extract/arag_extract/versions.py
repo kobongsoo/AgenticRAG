@@ -26,7 +26,8 @@ from datetime import date, timedelta
 from .normalize import norm_name, parse_title_meta
 
 __all__ = ["VERSION_FIELDS", "EMPTY_VERSION_META", "is_iso_date", "day_before", "chain_versions",
-           "document_version_key", "compute_document_versions", "version_status"]
+           "document_version_key", "compute_document_versions", "version_status",
+           "previous_version_map"]   # [bong][2026-12-18] AR-004 US2 앞 판 id (개정 요지용)
 
 #----------------------------------------------------------------------
 # 전역 변수들 선언
@@ -161,3 +162,38 @@ def version_status(valid_from, valid_to, as_of:str)->str:
     if valid_to and as_of > valid_to:
         return "superseded"                    # 기준일엔 이미 다음 판으로 바뀜
     return "current"
+
+
+#==============================================================
+# [bong][2026-12-18] AR-004 US2 앞 판 지도 — 개정 요지를 '바로 앞 판 대비' 로 만들 때 쓴다
+#==============================================================
+#----------------------------------------------------------------------
+# 판마다 바로 앞 판 id => superseded_by(앞 판 → 새 판)를 거꾸로 뒤집은 것
+#   => 사슬은 compute_document_versions · chain_versions 가 이미 만들었으므로 새 규칙 없이 뒤집기만 한다
+# -in : meta_by_doc = {doc_id: {"version_group", "valid_from", "valid_to", "superseded_by"}} (compute_document_versions 결과 · DB 저장값)
+# -out: previous_by_doc:dict = {새 판 id: 바로 앞 판 id} — 첫 판 · 판 묶음 밖 · 시행일 미상 판은 넣지 않는다
+#       예) 2판 사슬 d_1 → d_2  => {"d_2": "d_1"}
+#           3판 사슬 d_1 → d_2 → d_3  => {"d_2": "d_1", "d_3": "d_2"}
+#----------------------------------------------------------------------
+def previous_version_map(meta_by_doc:dict)->dict:
+    previous_by_doc:dict = {}
+    for old_id, meta in meta_by_doc.items():
+        if not meta or not meta.get("version_group"):
+            continue                                        # 판 묶음 밖 문서
+        if not is_iso_date(meta.get("valid_from")):
+            continue                                        # 시행일 미상 판은 사슬에 없음 (잇지 않는다)
+        new_id = meta.get("superseded_by")
+        if not new_id:
+            continue                                        # 맨 뒤(현행 · 마지막) 판 — 뒤 판이 없음
+
+        # 새 판도 같은 묶음 · 시행일 있는 판일 때만 (지운 문서 · 묶음이 바뀐 옛 값 방어)
+        new_meta = meta_by_doc.get(new_id)
+        if not new_meta:
+            continue
+        is_same_group = new_meta.get("version_group") == meta.get("version_group")
+        has_new_date = is_iso_date(new_meta.get("valid_from"))
+        if not (is_same_group and has_new_date):
+            continue
+        previous_by_doc[new_id] = old_id
+    return previous_by_doc
+#==============================================================

@@ -21,12 +21,14 @@
 #--------------------------------------------------------------------------------
 from datetime import date
 
+from arag_core import Evidence                 # [bong][2026-12-18] AR-004 US3 개정 요지 근거
 from arag_extract.versions import is_iso_date, version_status
 from arag_graph import resolve_as_of
 from arag_graph.block import STATUS_LABEL      # 판 상태 글 (현행 · 대체된 이전 판 …) — 그래프 근거와 같은 표시
 
 __all__ = ["VERSION_FILTERS", "resolve_base_date", "decide_version", "version_label", "fixed_date_warning",
-           "CONFLICT_POLICIES", "conflict_version_note"]   # [bong][2026-12-17] AR-004 판 간 상충 시점 안내
+           "CONFLICT_POLICIES", "conflict_version_note",   # [bong][2026-12-17] AR-004 판 간 상충 시점 안내
+           "revision_line", "revision_evidence", "REVISION_TITLE"]   # [bong][2026-12-18] AR-004 US2 · US3 개정 요지
 
 VERSION_FILTERS = ["current", "all"]     # [retrieve].version_filter 에 쓸 수 있는 값 (as_of 는 질문마다 정해짐)
 # 날짜가 있는 질문에서만 판 비교로 보는 낱말 — "2023년에 받을 때도 30만원 한도가 있었어?" 처럼 그때와 지금을 견주는 말
@@ -242,11 +244,14 @@ def _version_side_text(meta:dict, label_date:str, from_question:bool=False)->str
 # -in : version_docs = {doc_id: 판 메타} (Pipeline.version_docs)
 # -in : label_date = 판 상태를 볼 날짜 (decide_version 의 label_date — 질문 기준일 > version_today > graph.today > 오늘)
 # -option : from_question = 질문에 기준일이 있었는지 (decision["source"] == 'question') (default=False)
+# -option : with_summary = [bong][2026-12-18] AR-004 US2 새 판(시행일이 늦은 쪽)의 개정 요지 한 줄도 붙임
+#           ([versions].summary_in_conflict, 요지가 있을 때만) (default=False → US1 과 같은 글)
 # -out: note:str = '2011-06-01 시행 · 대체된 이전 판(~2025-03-31) ↔ 2025-04-01 시행 · 현행'
+#                  (with_summary 면 끝에 ' / 개정: 제5조 지원금 월 3만원 → 5만원')
 #       => 판 묶음이 다르거나 · 판 묶음 밖이거나 · 판 메타가 없거나 · 같은 판이면 '' (기존 동작 그대로)
 #----------------------------------------------------------------------
 def conflict_version_note(conflict, facts:list, evidence:list, version_docs:dict, label_date:str,
-                          from_question:bool=False)->str:
+                          from_question:bool=False, with_summary:bool=False)->str:
     assert label_date, f'label_date is empty'
     if not version_docs:
         return ""                                      # 판 메타가 없는 DB → 안내 없음
@@ -280,5 +285,184 @@ def conflict_version_note(conflict, facts:list, evidence:list, version_docs:dict
     # 4) 두 판 글 이어 붙이기 (상충 글 'a ↔ b' 와 같은 순서)
     side_a = _version_side_text(meta=meta_a, label_date=label_date, from_question=from_question)
     side_b = _version_side_text(meta=meta_b, label_date=label_date, from_question=from_question)
-    return f'{side_a} ↔ {side_b}'
+    note = f'{side_a} ↔ {side_b}'
+
+    # 5) [bong][2026-12-18] AR-004 US2 새 판의 개정 요지 한 줄 (FR-008)
+    if with_summary:
+        newer_doc_id = _newer_doc(doc_a=doc_a, meta_a=meta_a, doc_b=doc_b, meta_b=meta_b)
+        summary_text = revision_line(doc_id=newer_doc_id, version_docs=version_docs)
+        if summary_text:
+            note = f'{note} / 개정: {summary_text}'
+    return note
 #==============================================================
+
+
+#==============================================================
+# [bong][2026-12-18] AR-004 US2 · US3 개정 요지 쓰기 (요지는 versions --summarize --apply 가 documents 에 저장)
+# - 질의 시점에는 메모리(version_docs)만 본다 — LLM · DB 호출 없음 (SC-006)
+#==============================================================
+REVISION_TITLE = "[개정 요지]"      # 개정 요지 근거의 문서 제목 머리 (Generate 근거 줄 · 다시 생성 때 중복 막기)
+MAX_REVISION_LINE_CHARS = 160       # 상충 안내에 붙일 요지 한 줄 최대 글자 수
+
+
+#----------------------------------------------------------------------
+# 두 판 중 새 판(시행일이 늦은 쪽) id => 시행일 미상 판은 새 판으로 보지 않는다
+#----------------------------------------------------------------------
+def _newer_doc(doc_a:str, meta_a:dict, doc_b:str, meta_b:dict)->str|None:
+    date_a = meta_a.get("valid_from")
+    date_b = meta_b.get("valid_from")
+    has_a = is_iso_date(date_a)
+    has_b = is_iso_date(date_b)
+    #-------------------------------------------------------------------
+    if has_a and has_b:
+        if date_a >= date_b:
+            return doc_a
+        return doc_b
+    #-------------------------------------------------------------------
+    elif has_a:
+        return doc_a
+    #-------------------------------------------------------------------
+    elif has_b:
+        return doc_b
+    #-------------------------------------------------------------------
+    else:
+        return None
+
+
+#----------------------------------------------------------------------
+# 판 하나의 저장된 개정 요지가 지금 사슬과 맞는지 => 요지의 앞 판(prev_id)이 지금도 이 판의 바로 앞 판이어야 한다
+#   => 새 판이 끼어들거나 앞 판이 지워진 뒤 versions --summarize 를 안 돌렸으면 '오래됨' → 쓰지 않음 (spec Edge Case)
+# -in : doc_id = 새 판 id, version_docs = {doc_id: 판 메타 (+ revision_summary)}
+# -out: summary:dict|None = 쓸 수 있는 요지 (없거나 오래되면 None)
+#----------------------------------------------------------------------
+def _fresh_revision(doc_id:str|None, version_docs:dict)->dict|None:
+    if not doc_id:
+        return None
+    meta = version_docs.get(doc_id) or {}
+    summary = meta.get("revision_summary")
+    if not summary or not summary.get("summary"):
+        return None
+    prev_meta = version_docs.get(summary.get("prev_id")) or {}
+    is_linked = prev_meta.get("superseded_by") == doc_id         # 앞 판이 지금도 이 판으로 대체되는지
+    if not is_linked:
+        return None
+    return summary
+
+
+#----------------------------------------------------------------------
+# 상충 안내에 붙일 요지 한 줄 => '제5조 지원금 월 3만원 → 5만원' (길면 자름)
+# -in : doc_id = 새 판 id, version_docs = 판 메타
+# -out: text:str = 요지 한 줄 ('' = 요지 없음 · 오래됨 · 본문 변경 없음)
+#----------------------------------------------------------------------
+def revision_line(doc_id:str|None, version_docs:dict)->str:
+    summary = _fresh_revision(doc_id=doc_id, version_docs=version_docs)
+    if summary is None:
+        return ""
+    if summary.get("summary_source") == "none":
+        return ""                                    # '본문 변경 없음' 은 상충 설명이 되지 못함
+    text = str(summary["summary"]).strip()
+    if len(text) > MAX_REVISION_LINE_CHARS:
+        text = text[:MAX_REVISION_LINE_CHARS].rstrip() + "…"
+    return text
+
+
+#----------------------------------------------------------------------
+# 개정 요지 근거 글 => '[개정 요지] 2025-04-01 판(이전 2011-06-01 판 대비) 제5조 … · 변경: 제5조(지원금) · 부칙 시행일 2025-04-01'
+#----------------------------------------------------------------------
+def _revision_text(meta:dict, summary:dict)->str:
+    valid_from = meta.get("valid_from") or "?"
+    prev_valid_from = summary.get("prev_valid_from") or "?"
+    parts:list = [f'{REVISION_TITLE} {valid_from} 판(이전 {prev_valid_from} 판 대비) {summary["summary"]}']
+    if summary.get("summary_source") == "llm":
+        # LLM 요약이면 조 목록을 따로 덧붙임 (조 목록 요지면 요약 글이 곧 조 목록이라 겹침)
+        if summary.get("changed"):
+            parts.append("변경: " + ", ".join(summary["changed"]))
+        if summary.get("added"):
+            parts.append("신설: " + ", ".join(summary["added"]))
+        if summary.get("removed"):
+            parts.append("삭제: " + ", ".join(summary["removed"]))
+    if summary.get("addendum_date") and summary.get("addendum_source") == "addendum":
+        parts.append(f'부칙 시행일 {summary["addendum_date"]}')
+    return " · ".join(parts)
+
+
+#----------------------------------------------------------------------
+# 다음 근거 번호 => 'E1' … 'E7' 이 있으면 'E8'
+#----------------------------------------------------------------------
+def _next_eid(evidence:list)->str:
+    max_no = 0
+    for item in evidence:
+        eid_text = str(item.eid)
+        if eid_text.startswith("E") and eid_text[1:].isdigit():
+            max_no = max(max_no, int(eid_text[1:]))
+    return f'E{max_no + 1}'
+
+
+#----------------------------------------------------------------------
+# 판 비교 질문의 개정 요지 근거 1개 (spec US3 · FR-009)
+#   1) 근거 순서대로 훑어 처음 만나는 판 묶음 (가장 관련 높은 규정)
+#   2) 그 묶음에서 기준일(label_date)에 현행인 판 — 없으면 시행일이 가장 늦은 판
+#   3) 그 판에 쓸 수 있는 요지가 있으면 Evidence 1개 (판 표시 포함), 없으면 None (지금과 같은 경로, 오류 없음)
+# -in : evidence = 이번 답의 근거 목록
+# -in : version_docs = {doc_id: 판 메타 (+ revision_summary)}
+# -in : decision = 이 질문의 판 결정 (label_date 를 씀)
+# -option : doc_titles = {doc_id: 문서 제목} (근거에 없는 판의 제목) (default=None)
+# -out: item:Evidence|None
+#----------------------------------------------------------------------
+def revision_evidence(evidence:list, version_docs:dict, decision:dict|None,
+                      doc_titles:dict|None=None)->Evidence|None:
+    if decision is None or not decision.get("label_date") or not version_docs:
+        return None
+    label_date = decision["label_date"]
+    if doc_titles is None:
+        doc_titles = {}
+
+    # 0) 이미 넣었으면 다시 넣지 않음 (Verify 뒤 다시 생성)
+    title_by_doc:dict = dict(doc_titles)
+    for item in evidence:
+        if str(item.doc_title).startswith(REVISION_TITLE):
+            return None
+        title_by_doc.setdefault(item.doc_id, item.doc_title)
+
+    # 1) 근거 순서대로 처음 만나는 판 묶음
+    group_key = None
+    for item in evidence:
+        meta = version_docs.get(item.doc_id) or {}
+        if meta.get("version_group"):
+            group_key = meta["version_group"]
+            break
+    if group_key is None:
+        return None
+
+    # 2) 그 묶음에서 기준일 현행 판 (없으면 가장 늦은 시행 판)
+    current_doc_id = None
+    latest_doc_id = None
+    latest_date = ""
+    for doc_id in sorted(version_docs):
+        meta = version_docs[doc_id] or {}
+        if meta.get("version_group") != group_key:
+            continue
+        valid_from = meta.get("valid_from")
+        if not is_iso_date(valid_from):
+            continue
+        if version_status(valid_from, meta.get("valid_to"), label_date) == "current":
+            current_doc_id = doc_id
+        if valid_from > latest_date:
+            latest_date = valid_from
+            latest_doc_id = doc_id
+    target_doc_id = current_doc_id
+    if target_doc_id is None:
+        target_doc_id = latest_doc_id
+
+    # 3) 요지 → 근거
+    summary = _fresh_revision(doc_id=target_doc_id, version_docs=version_docs)
+    if summary is None:
+        return None
+    meta = version_docs[target_doc_id]
+    text = _revision_text(meta=meta, summary=summary)
+    doc_title = f'{REVISION_TITLE} {title_by_doc.get(target_doc_id) or group_key}'
+    return Evidence(eid=_next_eid(evidence), doc_id=target_doc_id, doc_title=doc_title, text=text,
+                    text_format="text", tokens=max(1, len(text) // 2),     # 토큰 수는 대략 (한국어 글자 2개 ≈ 1토큰)
+                    version=version_label(meta=meta, label_date=label_date))
+#==============================================================
+
