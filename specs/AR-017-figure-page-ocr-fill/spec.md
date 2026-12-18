@@ -85,4 +85,4 @@
 ## 불명확한 점
 
 - [NEEDS CLARIFICATION: 이 규칙을 AgenticRAG 쪽(쪽 그림을 만들어 파서 OCR 호출)에 둘지, struct-docparse 에 새 `force_when` 값(예: "figure_digits")으로 넣을지? 이 설계는 AgenticRAG 쪽 1단계를 기준으로 썼고, 파서 쪽으로 옮기면 Phase 2 가 바뀝니다.]
-- [NEEDS CLARIFICATION: 색인 시간 증가 허용 범위 — 문서당 몇 초 / 전체 색인 몇 % 까지?]
+- ~~[NEEDS CLARIFICATION: 색인 시간 증가 허용 범위 — 문서당 몇 초 / 전체 색인 몇 % 까지?]~~ → **해결(2026-12-18 사용자 결정)**: 쪽 상한 50 그대로, 상한에 걸리는 문서(청탁금지법 Q&A)의 문서당 약 50초를 받아들임.

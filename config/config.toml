@@ -28,6 +28,7 @@ ocr_force_mode = "fill"        # fill = 빠진 숫자 틈만 채움(구조 유�
 #      같은 쪽 청크(source="ocr_fill")를 더함. 원문 청크는 그대로. 켜면 청크 지문이 바뀌어 모든 문서가 다시 색인됨
 #   => 선택 설치 필요: uv pip install -e "packages/arag_parse[figure_ocr]" (pypdfium2). 효과 측정 전이라 기본 끔
 figure_ocr = ""                 # "" = 끔(기본) | "missing_numbers" = 그림 있고 글자층 숫자 적은 쪽 (표만 있는 쪽은 아래 figure_ocr_tables)
+# [bong][2026-12-18] AR-017 사용자 결정 — 쪽 상한 50 그대로. 청탁금지법 Q&A 처럼 상한에 걸려 문서당 약 50초 드는 것을 받아들임
 figure_ocr_max_pages = 50       # 문서당 OCR 쪽 상한 (쪽당 약 1초, CPU 4스레드)
 figure_ocr_min_gain = [1.5, 3]  # OCR 숫자 덩어리 > 글자층 × 1.5 + 3 이면 합침 (보고서 11장 ourfill 규칙)
 figure_ocr_dpi = 170            # 쪽 그림 해상도 (150~200)
