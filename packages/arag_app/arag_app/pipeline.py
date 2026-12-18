@@ -49,14 +49,16 @@ from arag_adapters.jev import load_calibration_table
 from .jev_judges import calibration_settings, judge_questions
 # [bong][2026-12-16] AR-010 답변 스트리밍 — 사건 받는 곳 (on_event 를 줄 때만 쓰임)
 from arag_core.contracts import EVENT_SINK, EventSink, current_sink, emit_reset, emit_stage
+# [bong][2026-12-18] AR-012 conformal 선택적 답변 — 적용 여부 판단 · 문장 거르기
+from .conformal_apply import CONFORMAL_ACTION, UNVERIFIED_NOTE, conformal_settings, filter_answer
 
 __all__ = ["Pipeline", "make_query_text", "MODES", "attach_otel"]   # [bong][2026-12-16] AR-005 attach_otel 추가
 
 APP_VERSION = "0.4.0"
 MODES = ["simple", "complex", "auto"]      # [bong][2026-12-01] auto = 4단계 Adaptive (J0 · J1 · J4)
 J4_QUESTION = "남은 근거를 그대로 주면 짧게 정확히 답할 수 있는가?"
-VERIFY_ACTIONS = ["mark", "regenerate", "delete"]
-UNVERIFIED_NOTE = "일부 내용은 문서에서 확인되지 않았습니다."
+VERIFY_ACTIONS = ["mark", "regenerate", "delete", "conformal"]   # [bong][2026-12-18] AR-012 conformal 추가
+# [bong][2026-12-18] AR-012 UNVERIFIED_NOTE 는 conformal_apply 로 옮김 (같은 글, delete · conformal 이 함께 씀)
 # [bong][2026-12-16] AR-003 지금 질문의 판 결정 (ask 가 정하고 _retrieve · _generate 가 읽음)
 VERSION_DECISION = contextvars.ContextVar("arag_version_decision", default=None)
 
@@ -257,6 +259,8 @@ class Pipeline:
         self.graph_config = dict(config.get("graph", {}))
         self.routing_config = dict(config.get("routing", {}))
         self.verify_config = dict(config.get("verify", {}))
+        # [bong][2026-12-18] AR-012 conformal 적용 설정 — 기본은 끔(보정 적용 여부를 모르므로), from_config 가 다시 정함
+        self.conformal_settings = conformal_settings(verify_section=self.verify_config, calibration_active=False)
         self.chunks = chunks
         self.closers = closers
         self.config = config
@@ -498,10 +502,23 @@ class Pipeline:
         # [bong][2026-12-17] AR-011 [verify].polarity · contradict_threshold 전달 (없으면 끔 — 예전과 같음)
         #==============================================================
         verify_section = sections["verify"]
+        #==============================================================
+        # [bong][2026-12-18] AR-012 conformal 거르기 — action="conformal" · basis="cal" · threshold>0 · 보정표 적용 중일 때만
+        #   => 하나라도 어긋나면 경고만 남기고 문턱을 안 넘김 (Verify 결과 · 답이 예전과 똑같음, spec FR-007 · FR-008)
+        #==============================================================
+        calibration_active = calibration_table is not None
+        conformal = conformal_settings(verify_section=verify_section, calibration_active=calibration_active)
+        if conformal["warning"]:
+            print(f'[warn]conformal 거르기 안 씀:{conformal["warning"]}')
+        elif conformal["active"]:
+            print(f'*conformal 거르기:α={conformal["alpha"]} 문턱={conformal["threshold"]} ({conformal["basis"]})'
+                  f' 빈 답 거절={conformal["refuse_when_empty"]}')
+        #==============================================================
         blocks["verify"] = Verify(decider=jev, recorder=recorder,
                                   cfg=VerifyConfig(fail_threshold=config["jev"]["thresholds"]["verify"],
                                                    polarity=bool(verify_section.get("polarity", False)),
-                                                   contradict_threshold=float(verify_section.get("contradict_threshold", 0.5))))
+                                                   contradict_threshold=float(verify_section.get("contradict_threshold", 0.5)),
+                                                   conformal_threshold=conformal["threshold"]))   # [bong][2026-12-18] AR-012 끔이면 None
         #==============================================================
 
         closers = [embedder, search, reranker, chunks, jev, qwen_large, qwen_small]
@@ -561,6 +578,7 @@ class Pipeline:
         pipeline.agent_config = sections["agent"]
         pipeline.routing_config = sections["routing"]
         pipeline.verify_config = sections["verify"]
+        pipeline.conformal_settings = conformal          # [bong][2026-12-18] AR-012 보정 적용 여부를 반영한 값
         return pipeline
 
     #------------------------------------------------------------------
@@ -1569,6 +1587,8 @@ class Pipeline:
     #   mark       : 기록만 (답은 그대로) — 4단계 기본, J9 가 맞는 문장도 8% 걸러 내서 (doc/adaptive_4단계 측정)
     #   regenerate : 걸린 문장을 빼라고 하고 1회 다시 생성 → 다시 검증
     #   delete     : regenerate 뒤에도 걸리면 그 문장을 지우고 안내 문장을 붙임 (6.8 원래 설계)
+    #   conformal  : [bong][2026-12-18] AR-012 conformal 문턱 미만 문장을 다시 생성 없이 바로 지우고 안내 문장을 붙임
+    #                (전부 걸러지고 refuse_when_empty 면 거절 문구 + 근거 유지) — _apply_conformal
     # -out: result (answer · verify 갱신)
     #------------------------------------------------------------------
     async def _apply_verify(self, result:dict, question:str, history:list, evidence:list, extra_input:dict|None,
@@ -1591,6 +1611,13 @@ class Pipeline:
             result["verify"]["contradicted"] = verify_output.contradicted
             if len(verify_output.degraded) > 0:
                 result["verify"]["degraded"] = verify_output.degraded
+
+        #==============================================================
+        # [bong][2026-12-18] AR-012 conformal — 재생성 없이 지우기 (regenerate · delete 와 배타: action 하나만 고름)
+        #==============================================================
+        if action == CONFORMAL_ACTION:
+            await self._apply_conformal(result=result, verify_output=verify_output)
+        #==============================================================
 
         should_regenerate = verify_output.verdict == "fail" and action in ["regenerate", "delete"]
         if should_regenerate:
@@ -1631,6 +1658,53 @@ class Pipeline:
                                                             "failed": len(verify_output.failed)})   # [bong][2026-12-16] AR-010
         result["timings_ms"]["total"] = round(result["timings_ms"].get("total", 0) + result["timings_ms"]["verify"], 1)
         return result
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-18] AR-012 conformal 문턱으로 답 문장 거르기 (action="conformal" 일 때 _apply_verify 가 부름)
+    #   1) 적용 안 됨(보정 끔 · threshold 0 등) → 답 그대로, 기록에 applied=False · 사유
+    #   2) 문턱 미만 문장을 답에서 지우고 UNVERIFIED_NOTE (delete 경로와 같은 방식, 다시 생성 안 함)
+    #   3) 전부 걸러짐 + refuse_when_empty → REFUSAL_TEXT · refused=True (citations · 근거는 그대로 둠)
+    #   4) 답이 바뀌었으면 AR-010 스트리밍 화면을 다시 (reset("verify") + 고친 답 통째로)
+    # -in : result = _apply_verify 가 채우던 결과 (answer · refused · verify 를 고침)
+    # -in : verify_output = Verify 결과 (sentences 에 conformal_ok)
+    #------------------------------------------------------------------
+    async def _apply_conformal(self, result:dict, verify_output):
+        settings = self.conformal_settings
+
+        # 1) 적용 안 됨 — 사유만 기록
+        if not settings["active"]:
+            result["verify"]["conformal"] = {"applied": False, "reason": settings["warning"]}
+            return
+
+        # 2) 검사한 문장 · 남는 문장 수 (평가 보고서의 문장 유지율용)
+        checked_count = len(verify_output.sentences)
+        kept_count = 0
+        for sentence_row in verify_output.sentences:
+            if sentence_row.get("conformal_ok", True):
+                kept_count += 1
+        removed_texts = list(verify_output.conformal_failed)
+
+        # 3) 문장 지우기 · 빈 답 처리
+        new_answer, is_empty = filter_answer(answer=result["answer"], sentences=verify_output.sentences)
+        refuse_empty = is_empty and settings["refuse_when_empty"]
+        if refuse_empty:
+            new_answer = REFUSAL_TEXT              # 틀릴 수 있는 답 대신 "찾을 수 없습니다" (근거 목록은 그대로)
+            result["refused"] = True
+
+        result["verify"]["conformal"] = {"applied": True, "alpha": settings["alpha"], "threshold": settings["threshold"],
+                                         "basis": settings["basis"], "removed": removed_texts,
+                                         "checked": checked_count, "kept": kept_count,
+                                         "empty": is_empty, "refused_empty": refuse_empty}
+
+        # 4) 답이 바뀌었을 때만 화면 다시 (지운 문장이 없으면 reset 없음)
+        answer_changed = new_answer != result["answer"]
+        if not answer_changed:
+            return
+        result["answer"] = new_answer
+        conformal_sink = current_sink()
+        if conformal_sink is not None:
+            await conformal_sink.reset("verify")
+            await conformal_sink.token(new_answer)
 
     #------------------------------------------------------------------
     # 시간 dict 소수점 정리

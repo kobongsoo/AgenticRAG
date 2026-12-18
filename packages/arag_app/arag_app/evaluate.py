@@ -882,6 +882,33 @@ def report(config:dict, name:str)->dict:
         summary["verify_contradict_ratio"] = (contradict_count / failed_count) if failed_count > 0 else 0.0
         summary["verify_contradict_items"] = sum(1 for verify in polarity_rows if len(verify.get("contradicted") or []) > 0)
     #==============================================================
+    #==============================================================
+    # [bong][2026-12-18] AR-012 conformal 거르기를 실제로 적용한 run 에만 — 문장 유지율 · 빈 응답률 (spec FR-011)
+    #   => 문장 유지율 = 남은 문장 수 합 / 검사한 문장 수 합, 빈 응답률 = 전부 걸러진 문항 / 적용 문항
+    #   => 적용 안 됨(보정 끔 등, applied=False) 문항은 세지 않음 — 그런 run 은 키를 아예 안 넣음
+    #==============================================================
+    conformal_records:list = []
+    for verify in verify_rows:
+        conformal_record = verify.get("conformal") or {}
+        if conformal_record.get("applied"):
+            conformal_records.append(conformal_record)
+    if len(conformal_records) > 0:
+        checked_total = 0
+        kept_total = 0
+        empty_count = 0
+        refused_count = 0
+        for conformal_record in conformal_records:
+            checked_total += conformal_record.get("checked", 0)
+            kept_total += conformal_record.get("kept", 0)
+            if conformal_record.get("empty"):
+                empty_count += 1
+            if conformal_record.get("refused_empty"):
+                refused_count += 1
+        summary["conformal_applied"] = len(conformal_records)
+        summary["conformal_keep_rate"] = (kept_total / checked_total) if checked_total > 0 else 0.0
+        summary["conformal_empty_rate"] = empty_count / len(conformal_records)
+        summary["conformal_refused"] = refused_count
+    #==============================================================
     summary["evidence_tokens_mean"] = mean([row["counts"]["evidence_tokens"] for row in rows])
     summary["tokens_in_mean"] = mean([row["counts"]["tokens_in_large"] for row in rows
                                       if row["counts"]["qwen_large"] > 0])

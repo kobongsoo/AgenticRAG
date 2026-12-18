@@ -7,6 +7,8 @@
 # - 필요한 포트 : Decider (없으면 검증 생략, degraded)
 # - [bong][2026-12-17] AR-011 polarity=True 면 J9 에 걸린 문장에만 J9C "이 문장은 근거와 모순되는가?" 를 더 물어
 #   걸린 문장을 contradict(근거와 반대) / unsupported(근거에 없음) 로 나눠 기록한다 — 표시만, 처리(action)는 그대로
+# - [bong][2026-12-18] AR-012 conformal_threshold 를 주면 문장마다 conformal_ok(p ≥ 문턱)와 conformal_failed 를 더 낸다
+#   => 지울지는 조립기(pipeline._apply_verify, action="conformal")가 정한다. None(기본)이면 결과 모양이 예전과 똑같다
 #----------------------------------------------------------------------
 
 #--------------------------------------------------------------------------------
@@ -109,6 +111,8 @@ class VerifyConfig:
     # [bong][2026-12-17] AR-011 모순 판정 ([verify].polarity · contradict_threshold)
     polarity:bool = False               # True 면 J9 에 걸린 문장에만 J9C 를 더 물음 (기본 끔 → 예전과 똑같이 동작)
     contradict_threshold:float = 0.5    # J9C 이 이상이면 contradict, 미만이면 unsupported (보정 전 초기값)
+    # [bong][2026-12-18] AR-012 conformal 문턱 ([verify.conformal].threshold — 조립기가 보정 켬 등을 확인한 뒤에만 넣음)
+    conformal_threshold:float|None = None   # None 이면 conformal 판단 안 함 (기본 → 예전과 똑같이 동작)
 
 
 #######################################################################################################
@@ -127,6 +131,7 @@ class VerifyOutput(Contract):
     sentences: list[dict] = []              # [{"text","cited","p","ok"}] (+ AR-011 polarity 켬: "polarity","p_contradict")
     failed: list[str] = []                  # 뒷받침 안 되는 문장 글
     contradicted: list[str] = []            # [bong][2026-12-17] AR-011 걸린 문장 중 근거와 모순으로 본 문장 글 (polarity 꺼짐이면 늘 빈 목록)
+    conformal_failed: list[str] = []        # [bong][2026-12-18] AR-012 p < conformal 문턱인 문장 글 (문턱 없으면 늘 빈 목록)
     verdict: Literal["pass", "fail", "skipped"] = "skipped"
     jev_calls: int = 0
 
@@ -205,13 +210,26 @@ class Verify:
             output.verdict = "pass" if len(output.failed) == 0 else "fail"
 
             #==============================================================
+            # [bong][2026-12-18] AR-012 3-1) conformal 문턱 판단 — 문턱을 받았을 때만 (끔이면 문장 dict 에 키도 안 넣음)
+            #   => verdict · failed 는 J9 문턱(fail_threshold) 기준 그대로 두고, conformal 결과는 따로 남김
+            #==============================================================
+            conformal_threshold = self.cfg.conformal_threshold
+            if conformal_threshold is not None:
+                self._mark_conformal(output=output, threshold=conformal_threshold)
+            #==============================================================
+
+            #==============================================================
             # [bong][2026-12-17] AR-011 4) 모순 판정 — 걸린 문장에만 J9C (켰을 때만)
             #==============================================================
             if self.cfg.polarity:
                 await self._judge_polarity(output=output, items=items)
             #==============================================================
 
-            span.set(output={"sentences": output.sentences, "verdict": output.verdict}, jev_calls=output.jev_calls)
+            # [bong][2026-12-18] AR-012 conformal 을 판단했을 때만 span output 에 문턱 · 걸린 수 (끔이면 예전 모양 그대로)
+            span_output = {"sentences": output.sentences, "verdict": output.verdict}
+            if conformal_threshold is not None:
+                span_output["conformal"] = {"threshold": conformal_threshold, "failed": len(output.conformal_failed)}
+            span.set(output=span_output, jev_calls=output.jev_calls)
         return output
 
     #------------------------------------------------------------------
@@ -262,6 +280,22 @@ class Verify:
                 output.contradicted.append(sentence_row["text"])
             else:
                 sentence_row["polarity"] = "unsupported"
+
+    #------------------------------------------------------------------
+    # [bong][2026-12-18] AR-012 문장마다 conformal 문턱 통과 여부 => sentences[i]["conformal_ok"], conformal_failed
+    #   => p 는 Decider 가 준 확률 그대로 — 보정표를 켰으면 보정 확률 (문턱도 보정 확률 기준이어야 해서
+    #      조립기가 보정 켬일 때만 문턱을 넣는다)
+    #   => max_sentences 를 넘어 검사 안 한 문장은 sentences 에 없으므로 conformal 판단 대상도 아님
+    # -in : output = 3) 까지 채운 VerifyOutput (sentences 를 고치고 conformal_failed 를 채움)
+    # -in : threshold = 0.55
+    #------------------------------------------------------------------
+    @staticmethod
+    def _mark_conformal(output:VerifyOutput, threshold:float):
+        for sentence_row in output.sentences:
+            is_conformal_ok = sentence_row["p"] >= threshold      # 문턱 이상이면 남김
+            sentence_row["conformal_ok"] = is_conformal_ok
+            if not is_conformal_ok:
+                output.conformal_failed.append(sentence_row["text"])
 
     #------------------------------------------------------------------
     # asyncio 를 안 쓰는 쪽을 위해

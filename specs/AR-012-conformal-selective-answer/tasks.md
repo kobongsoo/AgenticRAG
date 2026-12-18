@@ -28,21 +28,22 @@
   - US2 · US3 · Polish(T013~T023)는 **안 함**(미완료). T023 의 전체 pytest 는 US1 범위로만 돌림(378 통과), ruff 는 환경에 없음
 
 ## Phase 4: User Story 2 — verify에서 문장 거르기 (P2)
-- [ ] T013 [P] [US2] 테스트: 끔=기존과 동일, 보정 끔=경고 후 미적용, threshold 0=미적용, 켬=문턱 미만 문장 삭제 + `UNVERIFIED_NOTE` — `tests/test_verify_conformal.py`
-- [ ] T014 [P] [US2] `VerifyConfig.conformal_threshold:float|None` · 문장 dict `conformal_ok` · span output — `packages/arag_verify/arag_verify/block.py`
-- [ ] T015 [US2] `[verify.conformal]` 섹션(기본 alpha 0.10 · threshold 0.0 · basis "cal") — `config/config.toml`
-- [ ] T016 [US2] Verify 생성 시 문턱 전달 · 시작 시 보정 켬 여부 검사 — `packages/arag_app/arag_app/pipeline.py`(blocks["verify"] 생성부)
-- [ ] T017 [US2] `_apply_verify` `action == "conformal"` 분기: 재생성 없이 문장 삭제, AR-010 스트리밍 reset + 고친 답 흘리기(기존 delete 경로 재사용) — `pipeline.py`
+- [x] T013 [P] [US2] 테스트: 끔=기존과 동일, 보정 끔=경고 후 미적용, threshold 0=미적용, 켬=문턱 미만 문장 삭제 + `UNVERIFIED_NOTE` — `tests/test_verify_conformal.py`
+- [x] T014 [P] [US2] `VerifyConfig.conformal_threshold:float|None` · 문장 dict `conformal_ok` · span output — `packages/arag_verify/arag_verify/block.py`
+- [x] T015 [US2] `[verify.conformal]` 섹션(기본 alpha 0.10 · threshold 0.0 · basis "cal") — `config/config.toml`
+- [x] T016 [US2] Verify 생성 시 문턱 전달 · 시작 시 보정 켬 여부 검사 — `packages/arag_app/arag_app/pipeline.py`(blocks["verify"] 생성부)
+- [x] T017 [US2] `_apply_verify` `action == "conformal"` 분기: 재생성 없이 문장 삭제, AR-010 스트리밍 reset + 고친 답 흘리기(기존 delete 경로 재사용) — `pipeline.py`
 - [ ] T018 [US2] v2 확인용 70% · gov 재평가(보정 켬 + conformal) → AC · 유지율 · 빈 응답률 · 미지지 비율 보고(SC-003 · SC-004) — `eval/runs/`, 보고서
+  - [bong][2026-12-18] **미완료 — GPU 사용 가능해지면** (답 생성 LLM 8085 필요, 맥 GPU 가 Cartridge 학습 중). 잴 것 · 명령은 `report/conformal선택답변_사용설명서_20261218.md` 6장
 
 ## Phase 5: User Story 3 — 전부 걸러질 때 거절 (P3)
-- [ ] T019 [US3] 테스트: 모든 문장 탈락 + `refuse_when_empty=true` → `REFUSAL_TEXT` · 근거 유지 · `refused=true` — `tests/test_verify_conformal.py`
-- [ ] T020 [US3] `_apply_verify` conformal 분기에 빈 답 처리 — `pipeline.py`
-- [ ] T021 [US3] evaluate 보고서에 빈 응답률 · 문장 유지율 칸 추가 — `packages/arag_app/arag_app/evaluate.py`(`report`)
+- [x] T019 [US3] 테스트: 모든 문장 탈락 + `refuse_when_empty=true` → `REFUSAL_TEXT` · 근거 유지 · `refused=true` — `tests/test_verify_conformal.py`
+- [x] T020 [US3] `_apply_verify` conformal 분기에 빈 답 처리 — `pipeline.py`
+- [x] T021 [US3] evaluate 보고서에 빈 응답률 · 문장 유지율 칸 추가 — `packages/arag_app/arag_app/evaluate.py`(`report`)
 
 ## Phase 6: Polish
-- [ ] T022 [P] README 평가 절 · config 주석 정리(기본 끔, 켜는 순서: 보정 켬 → 문턱 재확정 → conformal) — `README.md`, `config/config.toml`
-- [ ] T023 [P] 전체 pytest · ruff — `tests/`
+- [x] T022 [P] README 평가 절 · config 주석 정리(기본 끔, 켜는 순서: 보정 켬 → 문턱 재확정 → conformal) — `README.md`, `config/config.toml`
+- [x] T023 [P] 전체 pytest · ruff — `tests/`
 
 ## 의존 관계
 - T003 → T004 → T005~T011 → T012 (US1)
@@ -50,5 +51,12 @@
 - US3(T019~T021)는 US2 이후
 - [P] 표시 작업은 서로 다른 파일이라 동시 진행 가능
 
+- [bong][2026-12-18] US2 · US3 · Polish 구현 메모 (브랜치 `ar012-us2-us3`)
+  - 적용 판단 · 문장 지우기는 새 모듈 `arag_app/conformal_apply.py` — 조건: action="conformal" · basis="cal" · threshold>0 · 보정표 실제 적용 중. 하나라도 어긋나면 시작 때 경고, Verify 에 문턱을 안 넘겨 예전과 똑같음
+  - `--override verify.conformal.threshold=…` 는 점 붙은 키로 들어와 conformal_settings 가 받음. `[jev.calibration]` 은 --override 로 못 켬(설정 파일로)
+  - 빈 답 = 지운 뒤 split_sentences 기준 남은 문장 0 (max_sentences 넘어 검사 안 한 문장이 있으면 빈 답 아님). verdict · failed 는 J9 문턱 기준 그대로
+  - T023: 전체 pytest 498 통과 · 9 건너뜀(새 18), ruff 는 uvx 로 — 새 파일 0, 수정 파일은 master 와 같은 40건
+  - Clarification 2(부분 근거 범위)는 "근거 목록(citations)만 유지" 로 구현, 걸러진 문장을 "확인 안 됨" 으로 보여 주는 것은 안 함
+
 ## 작업 수
-총 23개 — Setup 2 · Foundational 2 · US1 8 · US2 6 · US3 3 · Polish 2 (2026-12-17 완료 12: T001~T012)
+총 23개 — Setup 2 · Foundational 2 · US1 8 · US2 6 · US3 3 · Polish 2 (2026-12-17 완료 12: T001~T012 · 2026-12-18 완료 10: T013~T017 · T019~T023, 남음: T018)

@@ -516,10 +516,24 @@ drop_history_on_new_topic = false
 [verify]                       # 6.8 — 답 문장마다 J9 로 근거에 뒷받침되는지 확인
 enabled = true                 # false 면 검증을 건너뜀 (J9 호출 없음)
 action = "mark"                # mark(기록만) | regenerate(걸린 문장 빼고 1회 다시) | delete(그래도 걸리면 지움)
+                               # [bong][2026-12-18] AR-012 | conformal(아래 [verify.conformal] 문턱 미만 문장을 바로 지움)
                                # => J9 가 맞는 답의 문장도 8% 를 걸러 내서 기본은 mark (5단계에서 보정)
 # [bong][2026-12-17] AR-011 걸린 문장의 극성 — 근거와 모순(contradict)인지 근거에 없음(unsupported)인지 (표시만, action 은 그대로)
 polarity = false               # true 면 J9 에 걸린 문장에만 J9C "이 문장은 근거와 모순되는가?" 를 더 물음 (기본 끔 = 예전과 같음)
 contradict_threshold = 0.5     # J9C 이 이상이면 모순 (보정 전 초기값 — report/모순판정_J9C_평가보고서 참고)
+
+# [bong][2026-12-18] AR-012 conformal 선택적 답변 — [verify].action = "conformal" 일 때만 씀 (기본 끔: action = "mark")
+#   => J9 (보정) 확률이 threshold 미만인 답 문장을 다시 생성 없이 지우고 "일부 내용은 문서에서 확인되지 않았습니다." 를 붙임
+#   => 켜는 순서 (하나라도 빠지면 시작할 때 경고만 남기고 예전과 똑같이 동작)
+#      1) [jev.calibration].enabled = true (보정표 모델 = [jev].model)
+#      2) 보정 확률 기준으로 [jev.thresholds] 재확정 (AR-008 SC-003)
+#      3) eval jev-calib --conformal 로 낸 α 행의 "cal" 문턱을 threshold 에 넣고 action = "conformal"
+#   => 2026-12-17 표(ar008_v4)에서는 유지율 ≥ 70% · 빈 응답 ≤ 10% 인 α 가 없어 켜지 않음 (report/Conformal선택적답변_평가보고서_20261217.md)
+[verify.conformal]
+alpha = 0.10                   # 목표 미지지 비율 — 기록용 (threshold 를 낸 표의 α 행과 맞춰 적음)
+threshold = 0.0                # eval jev-calib --conformal 이 낸 보정 확률 기준 문턱 (0 이면 적용 안 함 + 경고)
+basis = "cal"                  # 보정 확률 기준만 적용 ("raw" 면 적용 안 함 + 경고)
+refuse_when_empty = false      # 3단계 — 답 문장이 전부 걸러지면 "찾을 수 없습니다" 거절 문구 + 근거 목록 유지 (false 면 안내 문구만)
 
 #======================================================================
 # [bong][2026-12-02] 온톨로지 그래프 (Plan/AgenticRAG_온톨로지통합_설계서_20261201.md 6.6)

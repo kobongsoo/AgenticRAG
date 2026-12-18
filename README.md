@@ -272,6 +272,9 @@ uv pip install -e "packages/arag_app[calib]"
 <!-- [bong][2026-12-17] AR-011 모순 판정 -->
 **답 문장 모순 판정 (AR-011, 기본 끔)** — `[verify] polarity = true` 면 J9 에 걸린 문장에만 J9C "이 문장은 근거와 모순되는가?" 를 더 물어 `contradict`(근거와 반대) / `unsupported`(근거에 없음)로 나눠 기록 · 표시만 합니다(`[verify].action` 은 그대로). 라벨로 품질 재기: `eval jev-calib --name ar011_pol --polarity-labels eval/polarity/labels.jsonl --fit`. 자세한 것은 [report/모순판정_J9C_사용설명서_20261217.md](report/모순판정_J9C_사용설명서_20261217.md).
 
+<!-- [bong][2026-12-18] AR-012 conformal 선택적 답변 -->
+**Conformal 선택적 답변 (AR-012, 기본 끔)** — `eval jev-calib --conformal` 이 α별 J9 문턱과 거래표(미지지 비율 · 문장 유지율 · 빈 응답률)를 내고, `[verify].action = "conformal"` 이면 보정 J9 확률이 `[verify.conformal].threshold` 미만인 문장을 다시 생성 없이 지웁니다(`refuse_when_empty = true` 면 전부 걸러질 때 거절 문구 + 근거 유지). 켜는 순서: ① `[jev.calibration].enabled = true` → ② 보정 확률 기준으로 `[jev.thresholds]` 재확정 → ③ 표의 `cal` 문턱을 넣고 `action = "conformal"`. 보정이 꺼져 있거나 문턱이 0 이면 경고만 남기고 예전과 똑같이 동작합니다. `eval report` 에 `conformal_keep_rate`(문장 유지율) · `conformal_empty_rate`(빈 응답률)가 나옵니다. 자세한 것은 [report/conformal선택답변_사용설명서_20261218.md](report/conformal선택답변_사용설명서_20261218.md).
+
 <!-- [bong][2026-12-18] AR-006 운영 콘솔 1단계 -->
 ### 4.9 운영 콘솔 — 실행 기록 보기 화면 (선택)
 
