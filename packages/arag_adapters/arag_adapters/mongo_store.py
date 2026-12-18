@@ -448,11 +448,23 @@ class MongoIndexStore:
     #------------------------------------------------------------------
     async def document_text(self, doc_id:str)->str:
         assert doc_id, f'doc_id is empty'
-        cursor = self.db.chunks.find({"doc_id": doc_id}, {"no": 1, "text": 1}).sort("no", ASCENDING)
+        cursor = self.db.chunks.find({"doc_id": doc_id}, {"no": 1, "text": 1, "doc_title": 1}).sort("no", ASCENDING)
         chunk_rows = await cursor.to_list()
         text_parts:list = []
         for chunk_row in chunk_rows:
-            text_parts.append(strip_prefix_line(chunk_row.get("text") or ""))
+            chunk_text = strip_prefix_line(chunk_row.get("text") or "")
+            # [bong][2026-12-18] 청크 하나에 절이 여럿이면 중간에도 '[07.동호회규정_11.06.01 > 2. 적용범위]' 줄이 있다
+            #   => 문서 제목(판 날짜 포함)이 들어 있어 두 판 비교 때 모든 절이 '변경' 이 되므로 그 문서 제목으로 시작하는 접두 줄은 모두 뗀다
+            doc_title = str(chunk_row.get("doc_title") or "")
+            kept_lines:list = []
+            for line in chunk_text.splitlines():
+                stripped = line.strip()
+                is_prefix_line = (doc_title != "" and stripped.startswith(f'[{doc_title}')
+                                  and stripped.endswith("]"))
+                if is_prefix_line:
+                    continue
+                kept_lines.append(line)
+            text_parts.append("\n".join(kept_lines))
         return "\n".join(text_parts)
 
     #------------------------------------------------------------------

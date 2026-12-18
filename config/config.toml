@@ -387,6 +387,9 @@ evalset_shift = "dataset/eval/evalset_shift_v1.jsonl"   # [bong][2026-12-17] 멀
 # [bong][2026-12-18] AR-015 사례 모양 평가셋 (같은 문서 주변 답 없는 질문 1~2턴 거절 뒤 다른 문서 질문, 일상어 1/3 이상)
 #   => tools/ar015/make_shift_v2.py 가 후보 60개(evalset_shift_v2_cand.jsonl)를 만들고, 지금 판으로 돌려 거절 문항 우선 30개를 골라 이 파일로 둔다
 evalset_shift2 = "dataset/eval/evalset_shift_v2.jsonl"
+# [bong][2026-12-18] AR-004 판 간 상충 12문항 (동호회 · 교통비 · 취업규칙 옛 판 ↔ 새 판, Claude 작성) — --db agentic_rag_onto 에서,
+#   판 비교 질문이 아닌 문항도 두 판이 함께 들어오게 --override retrieve.version_filter=all 로 돌린다 (사용설명서 report/개정요지_사용설명서_20261218.md)
+evalset_vconf = "dataset/eval/evalset_vconflict_v1.jsonl"
 # [bong][2026-12-18] AR-016 gov 확장셋(문서군별 층화 100+, group 필드) · conformal 보정용 질문(30+, 평가셋과 겹침 0)
 #   => 둘 다 검수자가 만드는 파일(git 제외) — 파일이 없으면 eval split-check 가 "없음" 만 알리고 다른 명령은 안 읽음 (기존 동작 그대로)
 evalset_gov_v2 = "dataset/eval/evalset_gov_v2.jsonl"
@@ -451,6 +454,7 @@ out_dir = "eval/compare"       # 결과 폴더 (git 제외)
 
 [eval.version_today]
 onto = "2026-12-01"            # 온톨로지 평가셋 기준일 (문항 as_of 대부분이 이 날 — 동호회 · 교통비 2025판이 현행)
+vconf = "2026-12-01"           # [bong][2026-12-18] AR-004 판 간 상충 평가셋 기준일 (as_of 모두 이 날)
 
 #======================================================================
 # [bong][2026-12-01] 3단계 — complex 경로 (Summarize · Aggregate · Reason · 되돌이)

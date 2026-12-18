@@ -108,9 +108,68 @@ def test_split_articles_markdown_heading():
 
 
 def test_split_articles_no_articles():
+    # [bong][2026-12-18] 구분 없는 짧은 문서는 본문 통째로 한 단위, 비었거나 너무 길면 실패
     parts = split_articles("복리후생 안내\n동호회 지원금은 월 4만원입니다.")
-    assert parts == {"articles": [], "addenda": []}
-    assert split_articles("") == {"articles": [], "addenda": []}
+    assert parts["mode"] == "whole" and [article["key"] for article in parts["articles"]] == ["본문"]
+    assert split_articles("") == {"articles": [], "addenda": [], "mode": "none"}
+    assert split_articles(LONG_PLAIN)["mode"] == "none"
+
+
+# [bong][2026-12-18] 실제 동호회규정 형식 — MD 번호 제목, 시행일 줄은 부칙 제목 없이 본문 끝에
+CLUB_HEADINGS_2011 = """동 호 회 운 영 규 정
+# 1. 목적
+이 규정은 임직원 상호간의 친목도모 향상을 목적으로 한다.
+# 13. 동호회 지원금 지급
+13.1 각 동호회 지원금은 매월 급여일에 신고된 동호회 계좌로 입금한다.
+13.2 각 동호회의 지원금은 최종 신고된 보유 회원수 * 1인당 지원금(10,000원/월)으로 한다.
+# 15. 기타
+- 이 규정은 2011년 6월 1일부터 시행한다.
+"""
+CLUB_HEADINGS_2025 = CLUB_HEADINGS_2011.replace("10,000원/월", "20,000원/월") + "- 이 규정은 2025년 4월 1일부터 개정 시행한다.\n"
+
+# [bong][2026-12-18] 실제 교통비 규정 형식 — 제목 없이 글머리만, 끝에 적용일 · 개정 시행일
+BUS_2022 = """프로젝트 교통비 지원 규정
+- 목적
+본 규정은 프로젝트로 파견되어 업무를 수행하는 경우 교통비를 지원하는 것을 목적으로 한다.
+- 지원비 내역
+  - 자차를 이용할 경우, 사전에 본부장 전결로 승인을 득하여야 한다.
+- 본 규정은 2016년 4월 1일부터 적용한다.
+본 규정은 2022년 2월 1일부터 개정시행한다.
+"""
+BUS_2025 = BUS_2022.replace("본 규정은 2022년 2월 1일부터 개정시행한다.\n",
+                            "- 한도 금액은 최대 30만원까지로 한다.\n본 규정은 2025년 7월 1일부터 개정시행한다.\n")
+LONG_PLAIN = "교통비 안내문 조문 없음 긴 글. " * 600          # 8,000자 넘는 구분 없는 글 → 조문 구분 실패
+
+
+def test_split_headings_moves_date_lines():
+    prev = split_articles(CLUB_HEADINGS_2011)
+    cur = split_articles(CLUB_HEADINGS_2025)
+    assert cur["mode"] == "headings"
+    assert [article["title"] for article in cur["articles"]] == ["1. 목적", "13. 동호회 지원금 지급", "15. 기타"]
+    diff = diff_articles(prev["articles"], cur["articles"])
+    assert diff["changed"] == ["13. 동호회 지원금 지급"]                # 시행일 줄은 비교에서 빠짐 (15. 기타 는 그대로)
+    assert addendum_date(cur["addenda"], fallback="2025-04-01") == ("2025-04-01", "addendum")
+
+
+def test_split_whole_document_and_last_date():
+    prev = split_articles(BUS_2022)
+    cur = split_articles(BUS_2025)
+    assert prev["mode"] == "whole" and cur["mode"] == "whole"
+    assert "개정시행" not in cur["articles"][0]["body"]
+    diff = diff_articles(prev["articles"], cur["articles"])
+    assert diff["changed"] == ["본문(조문 구분 없음)"]
+    # 적용일(2016) · 개정 시행일(2022) 이 한 글에 있으면 뒤의 것
+    assert addendum_date(prev["addenda"], fallback="2022-01-25") == ("2022-02-01", "addendum")
+    assert addendum_date(cur["addenda"], fallback="2025-07-01") == ("2025-07-01", "addendum")
+    # 같은 본문 (시행일 줄만 다름) → 변경 없음
+    same = split_articles(BUS_2022.replace("2022년 2월 1일", "2023년 3월 1일"))
+    assert diff_articles(prev["articles"], same["articles"])["changed"] == []
+
+
+def test_addendum_date_older_than_version_is_enactment():
+    # 취업규칙 2020 판 부칙엔 최초 시행일(2007)만 → 판 시행일로
+    assert addendum_date(["부 칙\n제3조(시행일) 본 규칙은 2007 년 9월 14일부터 시행한다."], fallback="2020-09-10") == \
+        ("2020-09-10", "valid_from")
 
 
 #======================================================================
@@ -184,6 +243,7 @@ def test_summarize_revision_llm_and_number_check():
     result = asyncio.run(summarize_revision(llm=bulk_llm, diff=diff, max_articles=2))
     assert result["source"] == "bulk" and bulk_llm.calls == []
     assert result["summary"].startswith("전면 개정")
+    assert result["summary"].endswith("(신설: 제7조의2(온라인 동호회))")          # 신설 조 제목
 
 
 def test_summarize_revision_no_change_no_llm():
@@ -210,6 +270,7 @@ def test_build_revision_summary_record_and_freshness():
     assert record["changed"] == ["제5조(지원금)"] and record["added"] == ["제7조의2(온라인 동호회)"]
     assert record["addendum_date"] == "2025-04-01" and record["addendum_source"] == "addendum"
     assert record["summary_source"] == "llm" and record["model"] == "fake-llm"
+    assert record["split_mode"] == "articles"                       # [bong][2026-12-18] 나눈 방식 기록
     assert record["version"] == REVISION_VERSION
 
     # 캐시 판단 — 같으면 fresh, 앞 판 · 본문 · 형식 판이 바뀌면 다시
@@ -224,7 +285,7 @@ def test_build_revision_summary_record_and_freshness():
 def test_build_revision_summary_without_articles():
     llm = FakeLLM()
     record, info = asyncio.run(build_revision_summary(llm=llm, prev_id="d_a", prev_valid_from="2020-01-01",
-                                                      prev_text="안내문", cur_text=CLUB_2025,
+                                                      prev_text=LONG_PLAIN, cur_text=CLUB_2025,
                                                       cur_valid_from="2025-04-01"))
     assert record is None and info == {"llm_calls": 0, "reason": "조문 구분 실패"}
     assert llm.calls == []
@@ -271,7 +332,7 @@ def make_store()->FakeRevisionStore:
             {"_id": "d_bus25", "title": "27.프로젝트 교통비 지원_25.07.01"},
             {"_id": "d_misc", "title": "복리후생 안내"}]
     texts = {"d_club11": CLUB_2011, "d_club25": CLUB_2025, "d_club_x": "", "d_misc": "",
-             "d_bus22": "교통비 안내문 (조문 없음)", "d_bus25": "교통비 안내문 (조문 없음, 개정)"}
+             "d_bus22": LONG_PLAIN, "d_bus25": LONG_PLAIN + "개정"}     # 구분 없는 긴 글 → 조문 구분 실패
     return FakeRevisionStore(docs=docs, texts=texts)
 
 
@@ -346,7 +407,8 @@ def test_mongo_document_text_and_revision_summary():
     db.documents.insert_one({"_id": "d_club25", "title": "07.동호회규정_25.04.01", "status": "ok"})
     # 청크 순서를 섞어 넣음 — no 순서로 이어 붙여야 하고 접두 줄 '[문서 > 절]' 은 떼야 한다
     db.chunks.insert_many([
-        {"_id": "d_club25:1", "doc_id": "d_club25", "no": 1, "text": "[07.동호회규정 > 제5조]\n제5조(지원금) 월 5만원."},
+        {"_id": "d_club25:1", "doc_id": "d_club25", "no": 1, "doc_title": "07.동호회규정_25.04.01",
+         "text": "[07.동호회규정_25.04.01 > 제5조]\n제5조(지원금) 월 5만원.\n\n[07.동호회규정_25.04.01 > 제6조]"},   # 중간 접두 줄도 뗌
         {"_id": "d_club25:0", "doc_id": "d_club25", "no": 0, "text": "[07.동호회규정 > 제1조]\n제1조(목적) 동호회."},
         {"_id": "d_other:0", "doc_id": "d_other", "no": 0, "text": "다른 문서"}])
 
@@ -367,7 +429,21 @@ def test_mongo_document_text_and_revision_summary():
         client.drop_database(TEST_DB)
         client.close()
 
-    assert text == "제1조(목적) 동호회.\n제5조(지원금) 월 5만원."
+    assert text == "제1조(목적) 동호회.\n제5조(지원금) 월 5만원.\n"
     assert [article["key"] for article in split_articles(text)["articles"]] == ["제1조", "제5조"]
     assert saved is True and missing is False
     assert rows[0]["revision_summary"]["summary"] == "제5조 지원금 변경"
+
+
+#======================================================================
+# [bong][2026-12-18] 새 조가 끼어들어 뒤 조 번호가 밀려도 같은 조끼리 짝 (취업규칙 2020 판 제19조 신설)
+#======================================================================
+def test_diff_articles_renumbered_by_name():
+    prev = split_articles("## 제18조 (육아휴직)\n육아휴직 1년.\n## 제19조 (복직)\n휴직 끝나면 복직한다.\n"
+                          "## 제20조 (근무형태)\n주 5일.")["articles"]
+    cur = split_articles("## 제18조 (육아휴직)\n육아휴직 1년.\n## 제19조 (가족돌봄휴직)\n연간 90일.\n"
+                         "## 제20조 (복직)\n휴직 끝나면 복직한다.\n## 제21조 (근무형태)\n주 5일 · 시차출근.")["articles"]
+    diff = diff_articles(prev, cur)
+    assert diff["added"] == ["제19조(가족돌봄휴직)"]
+    assert diff["changed"] == ["제21조(근무형태)"]             # 번호만 밀린 제20조(복직)는 변경 아님
+    assert diff["removed"] == []

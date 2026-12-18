@@ -111,4 +111,4 @@
 
 - [NEEDS CLARIFICATION: 개정 요지를 문서(documents)에만 저장하면 충분한가, 아니면 OKF 개념(번들)에도 '개정 이력' 절로 넣어야 하는가? (OKF 반영은 OKF-WikiBuilder 규칙 변경이 필요해 범위가 커짐)]
 - [NEEDS CLARIFICATION: 판 간 상충일 때 답을 "현행 판으로 단정" 할지, 지금처럼 "확인 필요" 문구를 남기되 시점만 덧붙일지 — 국방·공공 고객 응답 정책에 맞는 쪽은?]
-- [NEEDS CLARIFICATION: SC-001·SC-002 측정용 판 간 상충 문항 10개를 새로 만들어 평가셋(v2 확장)에 넣어도 되는가?]
+- ~~[NEEDS CLARIFICATION: SC-001·SC-002 측정용 판 간 상충 문항 10개를 새로 만들어 평가셋(v2 확장)에 넣어도 되는가?]~~ → **[2026-12-18] 사용자 결정: 넣어도 됨.** v2 를 바꾸지 않고 별도 셋 `dataset/eval/evalset_vconflict_v1.jsonl`(12문항, `eval run --set vconf`, 옛 판 · 새 판이 함께 색인된 `agentic_rag_onto` 에서)으로 둠.

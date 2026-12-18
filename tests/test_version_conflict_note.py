@@ -375,3 +375,36 @@ def test_cli_versions_summarize_arguments():
     assert args.summarize is True and args.apply is True and args.force is True
     args = build_arg_parser().parse_args(["versions"])
     assert args.summarize is False and args.force is False
+
+
+#======================================================================
+# [bong][2026-12-18] AR-004 T030 판 간 상충 평가셋 (vconf) — 읽기 · 판정 묶음에 유형 칸
+#   => 평가셋 파일은 dataset/(저장소 밖 링크)에 있어 없으면 건너뜀
+#======================================================================
+import pytest   # noqa: E402
+
+VCONF_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "dataset", "eval", "evalset_vconflict_v1.jsonl")
+
+
+@pytest.mark.skipif(not os.path.exists(VCONF_PATH), reason="판 간 상충 평가셋 파일 없음")
+def test_vconf_evalset_loads_and_packets_typed():
+    from arag_app.evaluate import SET_NAMES, eval_version_overrides, load_items, make_packet
+    assert "vconf" in SET_NAMES
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    config = {"_root": root, "eval": {}}                          # 설정 키가 없으면 기본 경로
+    items = load_items(config=config, set_name="vconf")
+    assert len(items) >= 10                                         # spec SC-001 · T030 — 10개 이상
+    ids = [item["id"] for item in items]
+    assert len(set(ids)) == len(ids)
+    groups:set = set()
+    for item in items:
+        assert item["type"] == "version" and item["as_of"] == "2026-12-01" and item["answerable"] is True
+        assert len(item["doc_paths"]) >= 2                          # 옛 판 · 새 판이 모두 근거
+        for path in item["doc_paths"]:
+            groups.add(path.split("/")[-1].split("_")[0])
+    assert {"07.동호회규정", "27.프로젝트 교통비 지원", "38"} <= groups      # 판 묶음 셋 모두
+    packet = make_packet(name="run", row={"id": items[0]["id"], "set": "vconf", "answer": "a"}, item=items[0])
+    assert packet["type"] == "version" and packet["note"]
+    # 판 기준일 고정 — onto 와 같은 날
+    assert eval_version_overrides(config={"eval": {}}, set_name="vconf", overrides={})["retrieve"]["version_today"] == "2026-12-01"

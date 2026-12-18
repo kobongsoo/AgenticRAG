@@ -63,11 +63,15 @@ SET_NAMES = ["v2", "mismatch", "onto", "gov", "multi", "spacing"]     # [bong][2
 SET_NAMES.append(KOPUB_SET)    # [bong][2026-12-17] AR-013 kopub = KoPub-VDR 공공문서 600문항 (페이지 Recall, 전용 DB 에서만)
 SET_NAMES.append("shift")      # [bong][2026-12-17] shift = 멀티턴 주제 바뀜 30문항 (앞 대화 뒤 다른 문서 질문)
 SET_NAMES.append("shift2")     # [bong][2026-12-18] AR-015 shift2 = 사례 모양 (같은 문서 주변 거절 1~2턴 뒤 다른 문서 질문, 일상어 1/3 이상)
+SET_NAMES.append("vconf")      # [bong][2026-12-18] AR-004 vconf = 판 간 상충 12문항 (동호회 · 교통비 · 취업규칙 옛 판 ↔ 새 판, onto DB 에서)
 DEFAULT_EVALSET_MULTI = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 설정에 [eval].evalset_multi 가 없을 때 (실험 설정 파일들)
 DEFAULT_EVALSET_SPACING = "dataset/eval/evalset_spacing_v1.jsonl"
 # [bong][2026-12-17] 멀티턴 주제 바뀜 평가셋 — 앞 대화(다른 문서 질문 · 답, 또는 거절 2턴) 뒤 새 주제 질문 (v2 문항 근거 재사용, Claude 작성)
 DEFAULT_EVALSET_SHIFT = "dataset/eval/evalset_shift_v1.jsonl"   # [bong][2026-12-16] AR-009 설정에 [eval].evalset_spacing 이 없을 때
 DEFAULT_EVALSET_SHIFT2 = "dataset/eval/evalset_shift_v2.jsonl"  # [bong][2026-12-18] AR-015 설정에 [eval].evalset_shift2 가 없을 때
+DEFAULT_EVALSET_VCONF = "dataset/eval/evalset_vconflict_v1.jsonl"   # [bong][2026-12-18] AR-004 설정에 [eval].evalset_vconf 가 없을 때
+# [bong][2026-12-18] AR-004 유형별 판정 지침(eval/ac_judge_guide_onto.md)을 쓰는 평가셋 — 판정 묶음에 type · note 를 넣는다
+TYPED_JUDGE_SETS = ["onto", "vconf"]
 W_FACT = 0.75           # Answer Correctness 사실 F1 비중 (RAGAS, DecideRAG 와 같음)
 W_SIM = 0.25            # 코사인 비중
 
@@ -169,6 +173,12 @@ def load_items(config:dict, set_name:str)->list:
         if not os.path.isabs(shift2_path):
             shift2_path = os.path.join(config["_root"], shift2_path)     # 프로젝트 폴더 기준
         return read_jsonl(shift2_path)
+    # [bong][2026-12-18] AR-004 판 간 상충 평가셋 — 옛 판 · 새 판이 함께 색인된 온톨로지 DB(agentic_rag_onto)에서
+    if set_name == "vconf":
+        vconf_path = config["eval"].get("evalset_vconf", DEFAULT_EVALSET_VCONF)
+        if not os.path.isabs(vconf_path):
+            vconf_path = os.path.join(config["_root"], vconf_path)       # 프로젝트 폴더 기준
+        return read_jsonl(vconf_path)
     #==============================================================
     # [bong][2026-12-17] AR-013 KoPub-VDR 평가셋 (eval kopub-import 가 만듦) — 전용 DB(agentic_rag_kopub)에서만
     #==============================================================
@@ -549,7 +559,7 @@ async def run_eval(config:dict, set_name:str, name:str, limit:int=0, generate:bo
 #----------------------------------------------------------------------
 # 설정에 [eval.version_today] 가 없을 때 쓰는 기본 기준일 — 평가셋을 만든 날 (onto 는 2026-12-01 에 만듦)
 #   => 설정 파일 없이도 평가 결과가 실행 날짜에 따라 바뀌지 않게 함
-DEFAULT_EVAL_VERSION_TODAY = {"onto": "2026-12-01"}
+DEFAULT_EVAL_VERSION_TODAY = {"onto": "2026-12-01", "vconf": "2026-12-01"}   # [bong][2026-12-18] AR-004 vconf 도 onto 와 같은 날
 
 
 def eval_version_overrides(config:dict, set_name:str, overrides:dict|None)->dict:
@@ -1189,7 +1199,7 @@ def candidate_dump_row(set_name:str, item:dict, query_text:str, output, path_by_
 def make_packet(name:str, row:dict, item:dict, judge_input:str=DEFAULT_JUDGE_INPUT)->dict:
     packet = {"pid": f'{name}-{row["id"]}', "question": judge_question(item),
               "answer": row["answer"], "reference": item["reference"]}
-    if judge_set_of(row.get("set", "v2")) == "onto":
+    if judge_set_of(row.get("set", "v2")) in TYPED_JUDGE_SETS:     # [bong][2026-12-18] AR-004 vconf 도 유형별 지침
         packet["type"] = item.get("type", "")
         packet["note"] = item.get("note", "")
     #==============================================================

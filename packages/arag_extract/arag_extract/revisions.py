@@ -52,6 +52,7 @@ WHITESPACE_PATTERN = re.compile(r"\s+")           # 공백만 다른 조는 변�
 
 DEFAULT_MAX_ARTICLES = 12           # 바뀐 조(추가+삭제+변경)가 이보다 많으면 LLM 없이 '전면 개정' 으로 요약 ([versions].summary_max_articles)
 MAX_BODY_CHARS = 600                # LLM 입력에 넣을 조 본문 한 쪽 최대 글자 수 (긴 조는 바뀐 줄 위주로 자름)
+BULK_SHOWN_TITLES = 5               # [bong][2026-12-18] '전면 개정' 요지에 보일 신설 조 제목 수
 MAX_SUMMARY_CHARS = 200             # 요약 한 줄 최대 글자 수 (넘으면 자름)
 SUMMARY_MAX_TOKENS = 300            # 요약 LLM 출력 토큰 상한
 NO_CHANGE_SUMMARY = "본문 변경 없음(조문 차이 0)"   # 앞 판과 조문이 같을 때 (LLM 호출 없음 — spec Edge Case)
@@ -98,26 +99,80 @@ def _article_title(key:str, rest:str)->str:
     return f'{key}({title_match.group(1).strip()})'
 
 
+#==============================================================
+# [bong][2026-12-18] AR-004 실제 회사 규정 형식 3가지 (T030 문항을 만들며 원문을 보니 '제n조' 는 취업규칙뿐)
+#   1) 조문     : '## 제19조 (육아휴직)'                        — 취업규칙
+#   2) 번호 제목 : '# 13. 동호회 지원금 지급' (MD 제목 + 번호)     — 동호회규정 등
+#   3) 구분 없음 : '- 목적' 글머리만 있는 짧은 문서                — 프로젝트 교통비 지원 등 → 본문 통째로 한 단위
+#   => 1) 이 있으면 1), 없으면 2), 그것도 없으면 짧은 문서만 3). 긴 문서인데 구분이 없으면 '조문 구분 실패'
+#==============================================================
+# 번호 제목 줄 — MD 제목 기호(#) 뒤 '13. 동호회 지원금 지급' · '3 용어의 정의' ('13.2 …' 같은 본문 줄은 # 가 없어 제외)
+HEADING_PATTERN = re.compile(r"^\s*#{1,6}\s*(\d+)\s*\.?\s+(\S.*)$")
+WHOLE_TEXT_MAX_CHARS = 8000         # 구분 없는 문서를 본문 통째로 비교할 최대 글자 수 (넘으면 조문 구분 실패)
+WHOLE_KEY = "본문"                  # 구분 없는 문서의 단위 이름
+SPLIT_MODES = ["articles", "headings", "whole", "none"]   # 나눈 방식 (기록 · 출력용)
+
+
 #----------------------------------------------------------------------
-# 본문을 조문 · 부칙으로 나누기 (plan R4)
+# 시행일 줄인지 => '이 규정은 2025년 4월 1일부터 개정 시행한다' · '본 규정은 2016년 4월 1일부터 적용한다'
+#   => 번호 제목 · 구분 없는 문서에서는 부칙 제목이 없어 시행일 줄이 본문에 섞인다 → 비교에서 빼고 부칙으로 모은다
+#      (판마다 시행일 줄은 늘 달라서, 빼지 않으면 내용이 같아도 '변경' 이 된다)
+#----------------------------------------------------------------------
+def _is_effective_date_line(line:str)->bool:
+    has_word = "시행" in line or "적용" in line
+    if not has_word:
+        return False
+    for pattern in ADDENDUM_DATE_PATTERNS:
+        if pattern.search(line):
+            return True
+    return False
+
+
+#----------------------------------------------------------------------
+# 제목 줄 → (순서 열쇠, 단위 이름, 제목) — 나누기 방식마다
+# -in : mode = 'articles' | 'headings', line = 한 줄
+# -out: (order:tuple, key:str, title:str) | None (제목 줄이 아님)
+#----------------------------------------------------------------------
+def _match_unit_heading(mode:str, line:str):
+    #-------------------------------------------------------------------
+    if mode == "articles":
+        article_match = ARTICLE_PATTERN.match(line)
+        if article_match is None:
+            return None
+        order = _article_order(main_no=article_match.group(1), sub_no=article_match.group(2))
+        key = _article_key(order)
+        return order, key, _article_title(key=key, rest=article_match.group(3))
+    #-------------------------------------------------------------------
+    else:
+        heading_match = HEADING_PATTERN.match(line)
+        if heading_match is None:
+            return None
+        number = int(heading_match.group(1))
+        heading_text = heading_match.group(2).strip().strip("*").strip()
+        key = f'{number}.'
+        return (number, 0), key, f'{key} {heading_text}'
+
+
+#----------------------------------------------------------------------
+# 한 방식으로 나누기 (안쪽 함수 split_articles 가 부름)
 #   1) 줄마다 부칙 제목인지 → 부칙 모드 (이후 '제1조(시행일)' 같은 줄도 부칙 안에 둔다 — 본칙 제1조와 섞이지 않게)
-#   2) 본칙에서 조문 제목 줄이면 새 조 시작
-#   3) 첫 조 앞의 글(제목 · 목적 설명 · 목차)은 버린다 (비교 대상 아님)
-#   4) 같은 조 번호가 또 나오면(목차 줄 + 본문) 본문이 긴 쪽을 남긴다
-# -in : text = 문서 본문 (청크를 이어 붙인 글)
-# -out: parts:dict = {"articles": [{"key": "제5조", "title": "제5조(지원금)", "body": "…", "order": (5, 0)}, …] (조 번호 순),
-#                     "addenda": ["부칙 글", …] (나온 순서 — 마지막이 가장 최근 개정의 부칙)}
-#       조문이 0개면 articles = [] (조문 구분 실패 — 요지를 만들지 않는다, plan 위험 대책)
+#   2) 본칙에서 단위 제목 줄이면 새 단위 시작
+#   3) 첫 단위 앞의 글(제목 · 목적 설명 · 목차)은 버린다 (비교 대상 아님)
+#   4) 같은 번호가 또 나오면(목차 줄 + 본문) 본문이 긴 쪽을 남긴다
+#   5) move_date_lines 면 본칙의 시행일 줄을 부칙(addenda)으로 옮긴다
+# -in : text, mode = 'articles' | 'headings', move_date_lines = 시행일 줄 옮기기
+# -out: (articles:list (번호 순), addenda:list)
 #----------------------------------------------------------------------
-def split_articles(text:str)->dict:
-    articles_by_order:dict = {}         # (5, 0) → 조 dict
+def _split_units(text:str, mode:str, move_date_lines:bool)->tuple:
+    articles_by_order:dict = {}         # (5, 0) → 단위 dict
     addenda:list = []                   # 부칙 글 목록
-    current_article = None              # 지금 모으는 조 (본칙)
-    current_lines:list = []             # 지금 모으는 조 · 부칙의 줄
+    date_lines:list = []                # 본칙에서 옮긴 시행일 줄
+    current_article = None              # 지금 모으는 단위 (본칙)
+    current_lines:list = []             # 지금 모으는 단위 · 부칙의 줄
     in_addendum = False                 # 부칙 안인지
 
     #----------------------------------------------------------------------
-    # 모으던 조 · 부칙 하나를 마감 (안쪽 함수 — 위 변수들을 같이 쓴다)
+    # 모으던 단위 · 부칙 하나를 마감 (안쪽 함수 — 위 변수들을 같이 쓴다)
     #----------------------------------------------------------------------
     def close_current():
         body = "\n".join(current_lines).strip()
@@ -129,7 +184,7 @@ def split_articles(text:str)->dict:
             current_article["body"] = body
             order = current_article["order"]
             stored = articles_by_order.get(order)
-            # 같은 조 번호가 또 나옴(목차 줄 · 본문) → 본문이 긴 쪽만 남긴다
+            # 같은 번호가 또 나옴(목차 줄 · 본문) → 본문이 긴 쪽만 남긴다
             if stored is None or len(body) > len(stored["body"]):
                 articles_by_order[order] = current_article
 
@@ -142,30 +197,90 @@ def split_articles(text:str)->dict:
             current_lines = [line.strip()]
             continue
 
-        # 2) 본칙의 조문 제목 줄 → 새 조
-        article_match = None
+        # 2) 본칙의 단위 제목 줄 → 새 단위
+        heading = None
         if not in_addendum:
-            article_match = ARTICLE_PATTERN.match(line)
-        if article_match is not None:
+            heading = _match_unit_heading(mode=mode, line=line)
+        if heading is not None:
             close_current()
-            order = _article_order(main_no=article_match.group(1), sub_no=article_match.group(2))
-            key = _article_key(order)
-            current_article = {"key": key, "title": _article_title(key=key, rest=article_match.group(3)),
-                               "body": "", "order": order}
+            order, key, title = heading
+            current_article = {"key": key, "title": title, "body": "", "order": order}
             current_lines = [line.strip()]
             continue
 
-        # 3) 그 밖의 줄 → 지금 모으는 조 · 부칙에 (첫 조 앞의 글은 버림)
+        # 3) 본칙의 시행일 줄 → 부칙으로 (번호 제목 방식만)
+        if move_date_lines and not in_addendum and _is_effective_date_line(line):
+            date_lines.append(line.strip())
+            continue
+
+        # 4) 그 밖의 줄 → 지금 모으는 단위 · 부칙에 (첫 단위 앞의 글은 버림)
         if in_addendum or current_article is not None:
             current_lines.append(line)
 
-    close_current()                     # 마지막 조 · 부칙 마감
+    close_current()                     # 마지막 단위 · 부칙 마감
+    if len(date_lines) > 0:
+        addenda.append("\n".join(date_lines))                 # 본칙에서 모은 시행일 줄 (가장 뒤 — 문서 끝의 개정 시행일이 마지막)
 
-    sorted_orders = sorted(articles_by_order)                  # 조 번호 순
+    sorted_orders = sorted(articles_by_order)                  # 번호 순
     articles:list = []
     for order in sorted_orders:
         articles.append(articles_by_order[order])
-    return {"articles": articles, "addenda": addenda}
+    return articles, addenda
+
+
+#----------------------------------------------------------------------
+# 구분 없는 짧은 문서 → 본문 통째로 한 단위 (시행일 줄은 부칙으로)
+# -out: (articles:list, addenda:list) — 너무 길거나 비었으면 ([], 시행일 줄)
+#----------------------------------------------------------------------
+def _whole_unit(text:str)->tuple:
+    body_lines:list = []
+    date_lines:list = []
+    for line in (text or "").splitlines():
+        if _is_effective_date_line(line):
+            date_lines.append(line.strip())
+        else:
+            body_lines.append(line)
+    body = "\n".join(body_lines).strip()
+    addenda:list = []
+    if len(date_lines) > 0:
+        addenda.append("\n".join(date_lines))
+    is_usable = 0 < len(body) <= WHOLE_TEXT_MAX_CHARS
+    if not is_usable:
+        return [], addenda
+    unit = {"key": WHOLE_KEY, "title": f'{WHOLE_KEY}(조문 구분 없음)', "body": body, "order": (0, 0)}
+    return [unit], addenda
+
+
+#----------------------------------------------------------------------
+# 본문을 조문(단위) · 부칙으로 나누기 (plan R4 + [bong][2026-12-18] 번호 제목 · 구분 없는 문서)
+#   1) '제n조' 조문으로 → 있으면 끝 (mode='articles')
+#   2) 없으면 MD 번호 제목('# 13. …')으로 (mode='headings', 시행일 줄은 부칙으로)
+#   3) 그것도 없으면 짧은 문서(8,000자 이하)는 본문 통째로 (mode='whole')
+#   4) 아니면 조문 구분 실패 (mode='none', articles=[] — 요지를 만들지 않는다, plan 위험 대책)
+# -in : text = 문서 본문 (청크를 이어 붙인 글)
+# -out: parts:dict = {"articles": [{"key": "제5조", "title": "제5조(지원금)", "body": "…", "order": (5, 0)}, …] (번호 순),
+#                     "addenda": ["부칙 글", …] (나온 순서 — 마지막이 가장 최근 개정의 부칙),
+#                     "mode": 'articles' | 'headings' | 'whole' | 'none'}
+#----------------------------------------------------------------------
+def split_articles(text:str)->dict:
+    # 1) 조문
+    articles, addenda = _split_units(text=text, mode="articles", move_date_lines=False)
+    if len(articles) > 0:
+        return {"articles": articles, "addenda": addenda, "mode": "articles"}
+
+    # 2) 번호 제목
+    articles, addenda = _split_units(text=text, mode="headings", move_date_lines=True)
+    if len(articles) > 0:
+        return {"articles": articles, "addenda": addenda, "mode": "headings"}
+
+    # 3) 구분 없는 짧은 문서
+    articles, addenda = _whole_unit(text=text)
+    if len(articles) > 0:
+        return {"articles": articles, "addenda": addenda, "mode": "whole"}
+
+    # 4) 실패
+    return {"articles": [], "addenda": addenda, "mode": "none"}
+#==============================================================
 
 
 #----------------------------------------------------------------------
@@ -201,51 +316,110 @@ def _shorten_pair(prev_body:str, cur_body:str)->tuple:
 
 
 #----------------------------------------------------------------------
+# [bong][2026-12-18] 조 이름 => 제목에서 번호를 뺀 것 ('제20조(복직)' → '복직', '13. 동호회 지원금 지급' → '동호회지원금지급')
+#   => 새 조가 끼어들어 뒤 조 번호가 밀려도(취업규칙 2020 판 제19조 신설) 같은 조끼리 짝짓기 위해 (공백은 지움, 없으면 '')
+#----------------------------------------------------------------------
+def _article_name(article:dict)->str:
+    title = article.get("title") or ""
+    key = article.get("key") or ""
+    name = title[len(key):] if title.startswith(key) else title
+    name = name.strip().strip("()（）").strip()
+    return _compare_text(name)
+
+
+# 첫 줄 맨 앞의 조 · 절 번호 ('## 제20조' · '제 7 조의 2' · '# 13.') — 비교 때 지운다
+UNIT_NUMBER_PREFIX = re.compile(r"^[\s#*>\-]*(?:제\s*\d+\s*조(?:\s*의\s*\d+)?|\d+\s*\.)")
+
+
+#----------------------------------------------------------------------
+# [bong][2026-12-18] 비교용 조 본문 => 첫 줄 맨 앞의 조 번호를 지우고 공백 제거 — 번호만 밀린 조는 같은 조
+#   ('## 제20조 (복직)' 과 '## 제19조 (복직)' 은 같음, '제1조(목적) 이 규정은 …' 처럼 한 줄짜리 조도 본문은 남음)
+#----------------------------------------------------------------------
+def _compare_body(body:str)->str:
+    first_line, separator, rest = (body or "").partition("\n")
+    first_line = UNIT_NUMBER_PREFIX.sub("", first_line, count=1)
+    return _compare_text(first_line + separator + rest)
+
+
+#----------------------------------------------------------------------
 # 두 판 조문 차이 (결정적 — LLM 없음)
+#   1) 조 이름이 두 판에서 하나씩만 있으면 이름으로 짝 (번호가 밀려도 같은 조)  [bong][2026-12-18]
+#   2) 남은 조는 번호로 짝
+#   3) 짝 없는 새 판 조 = 신설, 짝 없는 앞 판 조 = 삭제, 짝인데 본문(제목 줄 뺀, 공백 무시)이 다르면 변경
 # -in : prev_articles = 앞 판 split_articles(...)["articles"]
 # -in : cur_articles = 새 판 split_articles(...)["articles"]
 # -out: diff:dict = {
-#         "added": ["제7조의2(온라인 동호회)"],          새 판에만 있는 조 (조 번호 순)
+#         "added": ["제7조의2(온라인 동호회)"],          새 판에만 있는 조 (새 판 순서)
 #         "removed": ["제9조(폐지된 조)"],               앞 판에만 있는 조
-#         "changed": ["제5조(지원금)"],                  둘 다 있고 공백을 뺀 본문이 다른 조
+#         "changed": ["제5조(지원금)"],                  둘 다 있고 본문이 다른 조 (새 판 제목)
 #         "pairs": [{"key","title","kind": added|removed|changed, "prev": 앞 판 본문, "cur": 새 판 본문}, …] }
 #----------------------------------------------------------------------
 def diff_articles(prev_articles:list, cur_articles:list)->dict:
-    # 1) 조 번호 → 조
-    prev_by_order:dict = {}
+    # 1) 이름 세기 — 한 판 안에서 이름이 겹치면 이름 짝짓기를 안 씀
+    prev_name_count:dict = {}
     for article in prev_articles:
-        prev_by_order[article["order"]] = article
-    cur_by_order:dict = {}
+        name = _article_name(article)
+        prev_name_count[name] = prev_name_count.get(name, 0) + 1
+    cur_name_count:dict = {}
     for article in cur_articles:
-        cur_by_order[article["order"]] = article
+        name = _article_name(article)
+        cur_name_count[name] = cur_name_count.get(name, 0) + 1
 
-    # 2) 두 판의 모든 조 번호를 순서대로 훑기
-    all_orders = sorted(set(prev_by_order) | set(cur_by_order))
+    # 2) 이름으로 짝
+    prev_by_name:dict = {}
+    for index, article in enumerate(prev_articles):
+        name = _article_name(article)
+        if name and prev_name_count[name] == 1:
+            prev_by_name[name] = index
+    match_by_cur:dict = {}             # 새 판 위치 → 앞 판 위치
+    used_prev:set = set()
+    for cur_index, article in enumerate(cur_articles):
+        name = _article_name(article)
+        is_unique = bool(name) and cur_name_count.get(name) == 1
+        if is_unique and name in prev_by_name:
+            match_by_cur[cur_index] = prev_by_name[name]
+            used_prev.add(prev_by_name[name])
+
+    # 3) 남은 것은 번호로 짝
+    prev_index_by_order:dict = {}
+    for prev_index, article in enumerate(prev_articles):
+        if prev_index not in used_prev:
+            prev_index_by_order[article["order"]] = prev_index
+    for cur_index, article in enumerate(cur_articles):
+        if cur_index in match_by_cur:
+            continue
+        prev_index = prev_index_by_order.get(article["order"])
+        if prev_index is not None and prev_index not in used_prev:
+            match_by_cur[cur_index] = prev_index
+            used_prev.add(prev_index)
+
+    # 4) 새 판 순서로 신설 · 변경, 그다음 앞 판 순서로 삭제
     added:list = []
     removed:list = []
     changed:list = []
     pairs:list = []
-    for order in all_orders:
-        prev_article = prev_by_order.get(order)
-        cur_article = cur_by_order.get(order)
+    for cur_index, cur_article in enumerate(cur_articles):
+        prev_index = match_by_cur.get(cur_index)
         #-------------------------------------------------------------------
-        if prev_article is None:                                    # 새로 생긴 조
+        if prev_index is None:                                      # 새로 생긴 조
             added.append(cur_article["title"])
             pairs.append({"key": cur_article["key"], "title": cur_article["title"], "kind": "added",
                           "prev": "", "cur": cur_article["body"]})
         #-------------------------------------------------------------------
-        elif cur_article is None:                                   # 없어진 조
-            removed.append(prev_article["title"])
-            pairs.append({"key": prev_article["key"], "title": prev_article["title"], "kind": "removed",
-                          "prev": prev_article["body"], "cur": ""})
-        #-------------------------------------------------------------------
-        else:                                                       # 둘 다 있음 → 공백 빼고 비교
-            is_same = _compare_text(prev_article["body"]) == _compare_text(cur_article["body"])
+        else:                                                       # 짝 있음 → 제목 줄 빼고 공백 무시 비교
+            prev_article = prev_articles[prev_index]
+            is_same = _compare_body(prev_article["body"]) == _compare_body(cur_article["body"])
             if is_same:
                 continue
             changed.append(cur_article["title"])
             pairs.append({"key": cur_article["key"], "title": cur_article["title"], "kind": "changed",
                           "prev": prev_article["body"], "cur": cur_article["body"]})
+    for prev_index, prev_article in enumerate(prev_articles):
+        if prev_index in used_prev:
+            continue
+        removed.append(prev_article["title"])                       # 없어진 조
+        pairs.append({"key": prev_article["key"], "title": prev_article["title"], "kind": "removed",
+                      "prev": prev_article["body"], "cur": ""})
     return {"added": added, "removed": removed, "changed": changed, "pairs": pairs}
 
 
@@ -255,21 +429,30 @@ def diff_articles(prev_articles:list, cur_articles:list)->dict:
 # -option : fallback = 부칙에서 못 찾을 때 쓸 날짜 (판 valid_from) (default=None)
 # -out: (date_text:str|None, source:str) = ('2025-04-01', 'addendum') | ('2025-04-01', 'valid_from') | (None, 'none')
 #       => '공포한 날부터 시행' 처럼 날짜가 없으면 fallback
+#       => [bong][2026-12-18] 가장 뒤 부칙의 날짜가 fallback(판 시행일)보다 이르면(최초 제정일) fallback
 #----------------------------------------------------------------------
 def addendum_date(addenda:list, fallback:str|None=None)->tuple:
     for addendum_text in reversed(addenda or []):
+        # [bong][2026-12-18] 글 하나에 날짜가 여럿이면('2016년 4월 1일부터 적용' … '2022년 2월 1일부터 개정시행') 글에서 가장 뒤의 것
+        found_dates:list = []           # (글 안 위치, 날짜)
         for pattern in ADDENDUM_DATE_PATTERNS:
-            date_match = pattern.search(addendum_text)
-            if date_match is None:
-                continue
-            year = int(date_match.group(1))
-            month = int(date_match.group(2))
-            day = int(date_match.group(3))
-            try:
-                date_text = datetime(year, month, day).date().isoformat()     # 없는 날짜(2월 30일)면 ValueError
-            except ValueError:
-                continue
-            return date_text, "addendum"
+            for date_match in pattern.finditer(addendum_text):
+                year = int(date_match.group(1))
+                month = int(date_match.group(2))
+                day = int(date_match.group(3))
+                try:
+                    date_text = datetime(year, month, day).date().isoformat()     # 없는 날짜(2월 30일)면 ValueError
+                except ValueError:
+                    continue
+                found_dates.append((date_match.start(), date_text))
+        if len(found_dates) > 0:
+            last_position, last_date = max(found_dates)
+            # [bong][2026-12-18] 부칙 날짜가 이 판 시행일보다 이르면 최초 제정일이다 (취업규칙 2020 판 부칙엔 '2007년 9월 14일부터 시행' 만 있음)
+            #   => 개정 시행일로 쓰지 않고 판 시행일로 (아래 fallback)
+            is_older_than_version = bool(fallback) and last_date < str(fallback)
+            if is_older_than_version:
+                break
+            return last_date, "addendum"
     if fallback:
         return fallback, "valid_from"
     return None, "none"
@@ -361,6 +544,13 @@ async def summarize_revision(llm, diff:dict, max_articles:int=DEFAULT_MAX_ARTICL
     if changed_count > max_articles:
         summary = (f'전면 개정 — 변경 {len(diff["changed"])}개 · 신설 {len(diff["added"])}개 · '
                    f'삭제 {len(diff["removed"])}개 조')
+        # [bong][2026-12-18] 신설 조 제목 몇 개 (개수만으로는 상충 안내 · 근거로 쓸모가 없어서 — 취업규칙 2020 판)
+        if len(diff["added"]) > 0:
+            shown_titles = diff["added"][:BULK_SHOWN_TITLES]
+            summary += " (신설: " + ", ".join(shown_titles)
+            if len(diff["added"]) > BULK_SHOWN_TITLES:
+                summary += " 등"
+            summary += ")"
         return {"summary": summary, "source": "bulk", "llm_calls": 0, "note": ""}
 
     # 3) LLM 이 없으면 조 목록만
@@ -432,6 +622,7 @@ async def build_revision_summary(llm, prev_id:str, prev_valid_from:str|None, pre
     record = {"prev_id": prev_id,
               "prev_valid_from": prev_valid_from,
               "added": diff["added"], "removed": diff["removed"], "changed": diff["changed"],
+              "split_mode": cur_parts["mode"],                       # [bong][2026-12-18] articles | headings | whole
               "summary": summary_result["summary"],
               "summary_source": summary_result["source"],          # none | bulk | llm | articles
               "addendum_date": date_text,
