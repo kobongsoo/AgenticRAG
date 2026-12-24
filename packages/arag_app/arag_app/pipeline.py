@@ -64,6 +64,16 @@ VERIFY_ACTIONS = ["mark", "regenerate", "delete", "conformal"]   # [bong][2026-1
 # [bong][2026-12-18] AR-012 UNVERIFIED_NOTE 는 conformal_apply 로 옮김 (같은 글, delete · conformal 이 함께 씀)
 # [bong][2026-12-16] AR-003 지금 질문의 판 결정 (ask 가 정하고 _retrieve · _generate 가 읽음)
 VERSION_DECISION = contextvars.ContextVar("arag_version_decision", default=None)
+#==============================================================
+# [bong][2026-12-24] 검색 실패를 '문서에 없음' 거절과 구분하기
+#   => 검색 DB 가 멈추면 근거 0개 → 거절 답이 되어, 사용자는 문서에 없다고 오해하고 평가 점수도 조용히 틀어졌다
+#==============================================================
+# 이 질문에서 난 검색 오류 글 목록 (_ask_core 가 빈 목록을 걸고 _retrieve 가 더함) — 동시 질문끼리 안 섞이게 contextvar
+SEARCH_ERRORS = contextvars.ContextVar("arag_search_errors", default=None)
+SEARCH_ERROR_NAME = "retrieve"             # 결과 degraded 에 넣는 이름 (생성 실패가 'generate' 인 것과 같은 방식)
+# 사용자에게 보이는 답 — 거절 판정(REFUSAL_MARK '찾을 수 없')에 걸리는 말을 쓰지 않는다
+SEARCH_ERROR_TEXT = "문서 검색 서버에 오류가 나서 답하지 못했습니다. 문서에 내용이 없다는 뜻이 아니니 잠시 뒤 다시 질문해 주세요."
+#==============================================================
 
 
 #======================================================================
@@ -702,6 +712,8 @@ class Pipeline:
         #==============================================================
         version_decision = await self._decide_version(question=question)
         version_token = VERSION_DECISION.set(version_decision)
+        search_errors:list = []                                # [bong][2026-12-24] 이 질문의 검색 오류 (_retrieve 가 더함)
+        search_token = SEARCH_ERRORS.set(search_errors)
         try:
             #-------------------------------------------------------------------
             if mode == "auto":
@@ -715,6 +727,8 @@ class Pipeline:
                                                 generate=generate)
         finally:
             VERSION_DECISION.reset(version_token)
+            SEARCH_ERRORS.reset(search_token)
+        await self._mark_search_errors(result=result, search_errors=search_errors)   # [bong][2026-12-24] 오류를 결과에 남김
         result["version"] = version_decision           # [bong][2026-12-16] 쓴 기준일 · 출처 · 걸러진 문서 (평가 행에도 남김)
         # [bong][2026-12-17] AR-004 판 시점 안내가 붙은 상충 수 (평가에서 켬/끔 비교, FR-010)
         version_notes = 0
@@ -850,11 +864,98 @@ class Pipeline:
         # [bong][2026-12-16] AR-010 진행 표시 — 검색 시작 · 끝(후보 수). 사건 받는 곳이 없으면 예전 그대로
         sink = current_sink()
         if sink is None:
-            return await self.retrieve.run(inp)
+            retrieve_output = await self.retrieve.run(inp)
+            self._note_search_error(retrieve_output)           # [bong][2026-12-24]
+            return retrieve_output
         await sink.stage(name="retrieve", status="start", info={"queries": len(inp.queries)})
         retrieve_output = await self.retrieve.run(inp)
+        self._note_search_error(retrieve_output)               # [bong][2026-12-24]
         await sink.stage(name="retrieve", status="end", info={"hits": len(retrieve_output.hits)})
         return retrieve_output
+
+    #==================================================================
+    # [bong][2026-12-24] 검색 실패 처리 — 검색 서버 오류를 '문서에 없음' 거절로 보이지 않게
+    #   1) 첫 검색 실패              → 근거 고르기 · 생성 없이 바로 오류 답 (_search_error_result)
+    #   2) 뒤 검색(재검색 · 재시도) 실패 → 더 검색하지 않음 (실패할 때마다 30초씩 기다리므로)
+    #        마지막 답이 거절이면 오류 답으로 바꾸고, 앞 근거로 답했으면 답은 두고 degraded 에만 남김
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # 검색이 실패했는지
+    # -in : retrieve_output = RetrieveOutput (status 가 없는 시험용 가짜는 성공으로 봄)
+    # -out: is_failed:bool
+    #------------------------------------------------------------------
+    @staticmethod
+    def _is_search_failed(retrieve_output)->bool:
+        return getattr(retrieve_output, "status", "ok") == "error"
+
+    #------------------------------------------------------------------
+    # 검색이 실패했으면 이 질문의 오류 목록에 더함
+    # -in : retrieve_output = RetrieveOutput
+    #------------------------------------------------------------------
+    def _note_search_error(self, retrieve_output):
+        if not self._is_search_failed(retrieve_output):
+            return
+        error_text = retrieve_output.error
+        if not error_text:
+            error_text = "검색 실패 (이유 없음)"
+        print(f'[error]Pipeline._retrieve=>검색 실패:{error_text}')
+        search_errors = SEARCH_ERRORS.get()
+        if search_errors is not None:                          # _ask_core 밖에서 부르면(시험) 목록이 없음
+            search_errors.append(error_text)
+
+    #------------------------------------------------------------------
+    # 이 질문에서 검색이 한 번이라도 실패했는지 => True 면 거절 재시도 같은 추가 검색을 하지 않음
+    # -out: bool
+    #------------------------------------------------------------------
+    @staticmethod
+    def _has_search_error()->bool:
+        search_errors = SEARCH_ERRORS.get()
+        return search_errors is not None and len(search_errors) > 0
+
+    #------------------------------------------------------------------
+    # 첫 검색이 실패했을 때의 결과 => 근거 · 생성 없이 오류 답 (키 모양은 다른 경로의 공통 부분과 같음)
+    # -in : query_text, error = 'mongo: 검색 실패(hybrid): …', timings = 단계별 ms, degraded, counts
+    # -out: result:dict (refused = False — 거절이 아니라 오류, error = 오류 글)
+    #------------------------------------------------------------------
+    def _search_error_result(self, query_text:str, error:str|None, timings:dict, degraded:list, counts:dict)->dict:
+        result = self._base_result(query_text=query_text, hits=[], evidence=[], judged=[], generate_output=None,
+                                   timings=self._round_timings(timings), degraded=degraded + [SEARCH_ERROR_NAME],
+                                   counts=counts)
+        result["answer"] = SEARCH_ERROR_TEXT
+        result["refused"] = False
+        result["error"] = error or "검색 실패 (이유 없음)"
+        return result
+
+    #------------------------------------------------------------------
+    # 검색 오류를 최종 결과에 남기기 (모든 경로 공통, 오류가 없으면 아무것도 안 함)
+    #   => 거절로 끝났으면 '문서에 없다' 고 말할 수 없으므로 오류 답으로 바꿈 (평가에서는 오류 줄 → 다시 잼)
+    # -in : result = 경로가 만든 결과 (고침), search_errors = 이 질문의 검색 오류 글 목록
+    #------------------------------------------------------------------
+    async def _mark_search_errors(self, result:dict, search_errors:list):
+        if len(search_errors) == 0:
+            return
+
+        # 1) 빠진 기능 표시
+        if SEARCH_ERROR_NAME not in result["degraded"]:
+            result["degraded"].append(SEARCH_ERROR_NAME)
+
+        # 2) 거절이면 오류 답으로 바꿈 (근거 · 재시도 기록은 원인을 볼 수 있게 그대로 둠)
+        if result.get("refused"):
+            result["answer"] = SEARCH_ERROR_TEXT
+            result["refused"] = False
+            result["citations"] = []
+            result["generation"] = None                        # 이 글은 모델이 쓴 답이 아님
+            if not result.get("error"):
+                result["error"] = search_errors[0]
+
+        # 3) 스트리밍이면 화면에도 — 이미 흘린 거절 답이 있으면 지우고 오류 답을 보냄
+        sink = current_sink()
+        is_error_answer = result["answer"] == SEARCH_ERROR_TEXT
+        if sink is not None and is_error_answer:
+            if sink.tokens_in_attempt > 0:
+                await sink.reset("search_error")
+            await sink.token(SEARCH_ERROR_TEXT)
 
     #==================================================================
     # [bong][2026-12-17] AR-004 US1 판끼리 상충할 때 시점으로 설명하기
@@ -985,6 +1086,18 @@ class Pipeline:
         retrieve_output = await self._retrieve(RetrieveInput(queries=queries, groups=groups))
         timings["retrieve"] = round(sum(retrieve_output.timings_ms.values()), 1)
         degraded.extend(retrieve_output.degraded)
+        # [bong][2026-12-24] 검색 실패면 여기서 끝 — 근거 0개로 이어 가면 '문서에 없음' 거절이 됨
+        if self._is_search_failed(retrieve_output):
+            elapsed_ms = (time.perf_counter() - start_time) * 1000
+            timings["retrieve"] = elapsed_ms                   # 실패하면 블록이 검색 시간을 안 주므로 직접 잰 값
+            timings["total"] = elapsed_ms
+            result = self._search_error_result(query_text=query_text, error=retrieve_output.error, timings=timings,
+                                               degraded=degraded, counts=self._empty_counts())
+            result["stage_timings_ms"] = {"retrieve": retrieve_output.timings_ms, "analyze": {}}
+            if not generate:                                   # 검색만 비교할 때는 답 글이 없음 (정상일 때와 같게)
+                result["answer"] = ""
+                result["refused"] = None
+            return result
 
         # 2) Analyze — 판단 기준 질문은 검색 질의와 같게 (멀티턴 생략 질문을 이전 질문으로 보충)
         start_stage = time.perf_counter()
@@ -1009,7 +1122,6 @@ class Pipeline:
                                    degraded=degraded, counts=counts)
         result["stage_timings_ms"] = {"retrieve": retrieve_output.timings_ms, "analyze": analyze_output.timings_ms}
         result["counts"]["evidence_tokens"] = analyze_output.evidence_tokens
-        result["error"] = result["error"] or retrieve_output.error
         return result
 
     #==================================================================
@@ -1079,6 +1191,21 @@ class Pipeline:
                                                                         top_k=top_k))
                 timings["retrieve"] += (time.perf_counter() - stage_start) * 1000
                 degraded.extend(retrieve_output.degraded)
+                #==============================================================
+                # [bong][2026-12-24] 검색 실패 — 첫 라운드면 오류 답으로 끝, 재검색이면 앞 근거로 답함
+                #==============================================================
+                if self._is_search_failed(retrieve_output):
+                    round_trace["stopped"] = "search_error"
+                    rounds_trace.append(round_trace)
+                    if round_no > 0:
+                        break
+                    timings["total"] = (time.perf_counter() - start_time) * 1000
+                    result = self._search_error_result(query_text=query_text, error=retrieve_output.error,
+                                                       timings=timings, degraded=degraded, counts=counts)
+                    result.update({"rounds": rounds_done, "rounds_trace": rounds_trace, "sufficient": None,
+                                   "p_sufficient": None})
+                    return result
+                #==============================================================
             if round_no == 0:
                 first_hits = list(retrieve_output.hits)
             for hit in retrieve_output.hits:
@@ -1295,6 +1422,13 @@ class Pipeline:
         retrieve_output = await self._retrieve(RetrieveInput(queries=first_queries, groups=groups))
         timings["retrieve"] = (time.perf_counter() - stage_start) * 1000
         degraded.extend(retrieve_output.degraded)
+        # [bong][2026-12-24] 첫 검색 실패면 오류 답으로 끝 — 경로 판정 · 거절 재시도로 또 기다리지 않음
+        if self._is_search_failed(retrieve_output):
+            timings["total"] = (time.perf_counter() - start_time) * 1000
+            result = self._search_error_result(query_text=query_text, error=retrieve_output.error, timings=timings,
+                                               degraded=degraded, counts=counts)
+            result.update(route_info)
+            return result                                      # route 는 _ask_core 가 'auto' 로 채움 (아직 안 정해짐)
         stage_start = time.perf_counter()
         analyze_output = await self.analyze.run(AnalyzeInput(question=query_text, hits=retrieve_output.hits,
                                                              max_evidence=agent["complex_max_evidence"],
@@ -1529,6 +1663,9 @@ class Pipeline:
         routing = self.routing_config
         if not result.get("refused") or not routing.get("refusal_retry", False):
             return result, evidence
+        # [bong][2026-12-24] 이 질문에서 검색이 이미 실패했으면 다시 찾지 않음 (실패할 검색을 30초 또 기다리므로)
+        if self._has_search_error():
+            return result, evidence
 
         stage_start = time.perf_counter()
         trace:dict = {"answered": False}
@@ -1544,6 +1681,14 @@ class Pipeline:
         # 2) 검색 · 3) 낮은 문턱으로 근거 고르기
         retrieve_output = await self._retrieve(RetrieveInput(queries=queries, groups=groups,
                                                                 top_k=routing.get("retry_top", 15)))
+        # [bong][2026-12-24] 재시도 검색 실패 — 기록만 하고 끝 (_mark_search_errors 가 거절을 오류 답으로 바꿈)
+        if self._is_search_failed(retrieve_output):
+            trace.update({"evidence": 0, "p_sufficient": None, "error": retrieve_output.error})
+            retry_ms = (time.perf_counter() - stage_start) * 1000
+            result["timings_ms"]["refusal_retry"] = round(retry_ms, 1)
+            result["timings_ms"]["total"] = round(result["timings_ms"].get("total", 0) + retry_ms, 1)
+            result["refusal_retry"] = trace
+            return result, evidence
         analyze_output = await self.analyze.run(AnalyzeInput(
             question=query_text, hits=retrieve_output.hits, drop_threshold=routing.get("retry_drop", 0.05),
             order=routing.get("retry_order", "rel"),            # [bong][2026-12-01] 재시도 근거 순서 (C003)
@@ -1706,6 +1851,8 @@ class Pipeline:
         is_refused = bool(result.get("refused"))
         if not (is_enabled and has_history and is_refused):
             return result, evidence
+        if self._has_search_error():                           # [bong][2026-12-24] 검색이 이미 실패했으면 또 기다리지 않음
+            return result, evidence
 
         stage_start = time.perf_counter()
         trace:dict = {"tried": True, "answered": False, "evidence": 0, "ms": 0.0}
@@ -1714,6 +1861,8 @@ class Pipeline:
         # 1) 검색 — 이번 질문만 (+ 사전 추가 질의)
         queries = self._queries_with_terms(query_text=question, question=question)
         retrieve_output = await self._retrieve(RetrieveInput(queries=queries, groups=groups))
+        if self._is_search_failed(retrieve_output):
+            trace["error"] = retrieve_output.error             # [bong][2026-12-24] 근거 0개로 이어 가 아래에서 원래 결과를 돌려줌
 
         # 2) 근거 고르기 — 평소 문턱, 상한은 complex 와 같게
         analyze_output = await self.analyze.run(AnalyzeInput(

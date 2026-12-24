@@ -575,6 +575,10 @@ class McpApp:
         response["run_id"] = result.get("run_id", "")
         response["timings_ms"] = {"total": round((time.perf_counter() - start_time) * 1000, 1),
                                   "pipeline": result.get("timings_ms", {}).get("total")}
+        # [bong][2026-12-24] 결과에 오류(검색 · 생성 실패)가 있으면 state 도 'error' — 예전에는 오류 글이 있어도 'ok' 였음
+        #   => 예산을 넘겨 simple 로 바꾼 뒤 실패해도 'error' (바꾼 사실은 status.fallback 에 남음)
+        if result.get("error"):
+            state = "error"
         status = self.make_status(state=state, error=result.get("error"))
         status["mode"] = mode                                   # 요청한 경로
         status["route"] = result.get("route")                   # 실제로 간 경로 (auto 가 고른 것)

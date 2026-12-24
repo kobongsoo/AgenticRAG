@@ -802,12 +802,22 @@ async def evaluate_item_nav(navigator, item:dict, set_name:str, config:dict)->di
 # -out: summary:dict
 #----------------------------------------------------------------------
 def report(config:dict, name:str)->dict:
-    rows = [row for row in read_jsonl(os.path.join(config["eval"]["runs_dir"], f'{name}.jsonl'))
-            if "error" not in row]
+    #==============================================================
+    # [bong][2026-12-24] 오류 줄은 지표에서 빼되 몇 개인지 요약에 남김 (예전에는 늘 0 이라 빠진 문항이 안 보였음)
+    #   => errors 가 0 이 아니면 같은 이름으로 eval run 을 다시 돌려 그 문항만 다시 잰다
+    #==============================================================
+    rows:list = []                  # 성공한 줄 (지표를 내는 문항)
+    error_count:int = 0             # 오류 줄 수 (검색 · 생성 실패, 예외)
+    for row in read_jsonl(os.path.join(config["eval"]["runs_dir"], f'{name}.jsonl')):
+        if "error" in row:
+            error_count += 1
+        else:
+            rows.append(row)
+    #==============================================================
     answerable = [row for row in rows if row["answerable"]]          # 답이 있는 문항
     unanswerable = [row for row in rows if not row["answerable"]]    # 문서에 없는 문항
 
-    summary = {"name": name, "count": len(rows), "errors": 0}
+    summary = {"name": name, "count": len(rows), "errors": error_count}
     summary["doc_hit@10"] = mean([row.get("doc_hit") for row in answerable])
     summary["mrr"] = mean([row.get("rr") for row in answerable])
     summary["evidence@10"] = mean([row.get("evidence_hits") for row in answerable])

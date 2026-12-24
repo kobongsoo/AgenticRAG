@@ -296,6 +296,24 @@ def test_ask_hides_answer_when_evidence_out_of_scope():
     assert result["status"]["blocked_chunks"] == ["d_exec:0"]
 
 
+@pytest.mark.parametrize("delays, fallback", [({}, None), ({"auto": 2.0}, "simple")])
+def test_ask_result_error_becomes_error_state(delays, fallback):
+    # [bong][2026-12-24] 검색 서버 오류처럼 결과에 error 가 있으면 state 도 error (simple 로 바꾼 뒤 실패해도), 안내 글은 그대로 전달
+    class ErrorPipeline(FakePipeline):
+        async def ask(self, question:str, **kwargs)->dict:
+            result = await super().ask(question, **kwargs)
+            result.update({"answer": "문서 검색 서버에 오류가 나서 답하지 못했습니다.", "evidence": [], "citations": [],
+                           "error": "[mongo] 검색 실패", "degraded": ["retrieve"]})
+            return result
+
+    app = make_app(pipeline=ErrorPipeline(delays=delays),
+                   settings_override={"time_budget_sec": 1.0, "fallback_reserve_sec": 0.5})
+    result = asyncio.run(app.ask(question="질문", mode="auto"))
+    assert result["status"]["state"] == "error" and result["status"]["error"] == "[mongo] 검색 실패"
+    assert result["status"]["fallback"] == fallback and result["status"]["degraded"] == ["retrieve"]
+    assert "검색 서버에 오류" in result["answer"] and result["refused"] is False
+
+
 def test_ask_bad_mode_and_start_error():
     app = make_app()
     assert asyncio.run(app.ask(question="q", mode="fast"))["status"]["state"] == "error"
