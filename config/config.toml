@@ -563,6 +563,7 @@ action = "mark"                # mark(기록만) | regenerate(걸린 문장 빼�
                                # [bong][2026-12-18] AR-012 | conformal(아래 [verify.conformal] 문턱 미만 문장을 바로 지움)
                                # => J9 가 맞는 답의 문장도 8% 를 걸러 내서 기본은 mark (5단계에서 보정)
 # [bong][2026-12-17] AR-011 걸린 문장의 극성 — 근거와 모순(contradict)인지 근거에 없음(unsupported)인지 (표시만, action 은 그대로)
+# [bong][2026-12-18] AR-011 보류 — 실제 답 모순을 제로샷 Jev 로 못 잡아 켜지 않음 (specs/AR-011-verify-polarity/spec.md 보류 결정)
 polarity = false               # true 면 J9 에 걸린 문장에만 J9C "이 문장은 근거와 모순되는가?" 를 더 물음 (기본 끔 = 예전과 같음)
 contradict_threshold = 0.5     # J9C 이 이상이면 모순 (보정 전 초기값 — report/모순판정_J9C_평가보고서 참고)
 
