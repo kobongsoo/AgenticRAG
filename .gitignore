@@ -69,3 +69,7 @@ tools/qwen_bench/results/
 /dataset/eval/evalset_gov_v2.jsonl
 /dataset/eval/calibset_gov_v1.jsonl
 /eval/polarity/labels_review_*.jsonl
+
+# [bong][2026-12-24] 평가 측정 자료 폴더 (평가 질문 · 답 · 회사 문서 근거 글이 들어 있음) — 보고서(.md)만 추적
+#   예) report/AR018_US2_측정자료_20261224/
+/report/*측정자료*/
