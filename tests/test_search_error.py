@@ -6,6 +6,7 @@
 # - 사례 : 2026-12-24 agentic-mongo 가 다시 켜질 때 v2 B006~B008 이 61초(30초 대기 두 번) 뒤 거절로 저장됨
 #----------------------------------------------------------------------
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ from arag_core.contracts import ChunkRef, Evidence, Note, Reasoning
 from arag_core.errors import PortError
 from arag_generate import REFUSAL_TEXT, GenerateConfig
 from arag_generate.block import GenerateOutput, is_refusal_answer
+from arag_replan import NextQuestion
 from arag_retrieve import Retrieve, RetrieveConfig
 
 QUESTION = "출장 숙박비 상한은?"
@@ -112,6 +114,18 @@ class FakeGenerate:
         return GenerateOutput(answer=self.answer, refused=self.answer == REFUSAL_TEXT, llm_calls=1)
 
 
+class FakeNextLLM:
+    # 다음 질문 모델 — 늘 빠진 단계 하나를 물음
+    def __init__(self):
+        self.calls = 0
+
+    async def chat(self, messages, *, max_tokens, json_schema=None, thinking=False):
+        self.calls += 1
+        text = json.dumps({"steps": [{"need": "등급", "found": "없음"}], "next_question": "베트남은 어느 국가 등급인가?"},
+                          ensure_ascii=False)
+        return SimpleNamespace(text=text, tokens_in=1, tokens_out=1)
+
+
 class FakeChunks:
     async def doc_cards(self, doc_ids):
         return []
@@ -120,17 +134,18 @@ class FakeChunks:
 #----------------------------------------------------------------------
 # 조립
 # -in : outcomes = 검색 결과 차례 ['ok','fail'], answer = 근거가 있을 때의 답
-# -option : sufficient = J6 충분, history_free = 앞 대화 없이 재시도
+# -option : sufficient = J6 충분, next_question = 'off'|'always'|'needed', history_free = 앞 대화 없이 재시도
 #----------------------------------------------------------------------
-def make_pipeline(outcomes:list, answer:str="160달러 [E1].", sufficient:bool=True,
+def make_pipeline(outcomes:list, answer:str="160달러 [E1].", sufficient:bool=True, next_question:str="off",
                   history_free:bool=False)->Pipeline:
     search = FakeSearch(outcomes)
     retrieve = Retrieve(embedder=FakeEmbedder(), search=search, cfg=RetrieveConfig(use_rerank=False))
+    next_llm = FakeNextLLM()
     blocks = {"retrieve": retrieve, "analyze": FakeAnalyze(), "generate": FakeGenerate(answer),
               "summarize": FakeSummarize(), "aggregate": FakeAggregate(), "reason": FakeReason(sufficient),
-              "replan": FakeReplan(), "query": FakeQuery(), "verify": None}
+              "replan": FakeReplan(), "query": FakeQuery(), "verify": None, "next_question": NextQuestion(llm=next_llm)}
     agent = {"max_rounds": 3, "complex_max_evidence": 6, "complex_total_max_tokens": 3000, "time_budget_complex": 25,
-             "max_jev_calls": 60, "max_qwen_calls": 12, "research_new_max": 5}
+             "max_jev_calls": 60, "max_qwen_calls": 12, "research_new_max": 5, "next_question": next_question}
     routing = {"simple_types": ["single"], "reason_types": ["calc"], "simple_threshold": 0.3, "simple_max_evidence": 4,
                "simple_max_tokens": 3000, "refusal_retry_j6": 0.8, "refusal_retry": True, "retry_j6": 0.4,
                "history_free_retry": history_free}
@@ -139,6 +154,7 @@ def make_pipeline(outcomes:list, answer:str="160달러 [E1].", sufficient:bool=T
     pipeline = Pipeline(blocks=blocks, chunks=FakeChunks(), closers=[], config=config)
     pipeline.versions = dict                       # 실행 기록용 판 정보는 시험에서 비움
     pipeline.test_search = search
+    pipeline.test_next_llm = next_llm
     return pipeline
 
 
@@ -162,12 +178,13 @@ def test_error_text_is_not_refusal():
 
 
 @pytest.mark.parametrize("mode", ["simple", "complex", "auto"])
-def test_first_search_error(mode):
-    pipeline = make_pipeline(["fail"], history_free=True)
+@pytest.mark.parametrize("next_question", ["off", "always", "needed"])
+def test_first_search_error(mode, next_question):
+    pipeline = make_pipeline(["fail"], next_question=next_question, history_free=True)
     result = ask(pipeline, mode, history=HISTORY if mode == "auto" else None)
     assert_error_answer(result)
-    assert pipeline.test_search.calls == 1                       # 거절 재시도로 또 검색하지 않음
-    assert pipeline.analyze.calls == 0 and pipeline.generate.calls == 0
+    assert pipeline.test_search.calls == 1                       # 거절 재시도 · 다음 질문으로 또 검색하지 않음
+    assert pipeline.analyze.calls == 0 and pipeline.generate.calls == 0 and pipeline.test_next_llm.calls == 0
     assert "refusal_retry" not in result and result["hits"] == [] and result["timings_ms"]["total"] >= 0
 
 
@@ -189,18 +206,20 @@ def test_refusal_retry_search_error():
     assert result["refusal_retry"]["answered"] is False and "검색 실패" in result["refusal_retry"]["error"]
 
 
-def test_research_error_keeps_answer_from_first_evidence():
-    # 재검색(Replan)만 실패하고 앞 근거로 답함 → 답은 두고 degraded 에만
-    pipeline = make_pipeline(["ok", "fail"], sufficient=False)
+@pytest.mark.parametrize("next_question", ["off", "always", "needed"])
+def test_research_error_keeps_answer_from_first_evidence(next_question):
+    # 재검색(Replan · 다음 질문)만 실패하고 앞 근거로 답함 → 답은 두고 degraded 에만
+    pipeline = make_pipeline(["ok", "fail"], sufficient=False, next_question=next_question)
     result = ask(pipeline, "complex")
     assert result["answer"] == "160달러 [E1]." and result["refused"] is False
     assert result["error"] is None and result["degraded"] == ["retrieve"]
     assert pipeline.test_search.calls == 2
 
 
-def test_research_error_then_refusal():
+@pytest.mark.parametrize("next_question", ["off", "always", "needed"])
+def test_research_error_then_refusal(next_question):
     # 재검색이 실패했고 답도 거절 → 오류 답, 거절 재시도로 또 기다리지 않음
-    pipeline = make_pipeline(["ok", "fail"], answer=REFUSAL_TEXT, sufficient=False)
+    pipeline = make_pipeline(["ok", "fail"], answer=REFUSAL_TEXT, sufficient=False, next_question=next_question)
     result = ask(pipeline, "auto")
     assert_error_answer(result)
     assert pipeline.test_search.calls == 2 and "refusal_retry" not in result

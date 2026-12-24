@@ -91,6 +91,10 @@ def stage_message(event:dict)->str:
     elif name == "history_free_retry" and status == "start":
         return "앞 대화 없이 다시 찾는 중…"
     #-------------------------------------------------------------------
+    # [bong][2026-12-24] AR-018 답에 필요한데 근거에 없는 단계를 물어 다시 찾음
+    elif name == "next_question" and status == "start":
+        return f'빠진 내용 찾는 중: {info.get("question", "")}'
+    #-------------------------------------------------------------------
     elif name == "verify" and status == "start":
         return "근거 확인 중"
     #-------------------------------------------------------------------

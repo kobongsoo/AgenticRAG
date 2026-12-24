@@ -40,6 +40,7 @@ EVIDENCE_LINE_HEAD = "근거"     # 첫 줄이 이 말의 앞부분인 동안은
 # reset 사유별 화면 구분선 (spec US2) — refusal_retry 는 앞 답이 화면에 안 나갔으면 구분선 없이 (진행 줄만)
 RESET_DIVIDERS = {
     "cjk": "── 표기를 고친 답 ──",
+    "next_question": "── 빠진 내용을 더 찾아 다시 쓴 답 ──",   # [bong][2026-12-24] AR-018
     "search_error": "── 검색 서버 오류 ──",                    # [bong][2026-12-24] 거절 답 대신 검색 오류 안내
     "verify": "── 근거로 다시 쓴 답 ──",
     "fallback": "── 다시 받은 답 ──",

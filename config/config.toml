@@ -510,6 +510,17 @@ min_claim_overlap = 0.3        # [bong][2026-12-01] J5 상충 후보: 숫자 뺀
 use_summarize = true           # [bong][2026-12-01] 단계 제거 실험(11.3-2)용 — false 면 Summarize 없이 원문
 use_aggregate = true           # false 면 사실 합치기 · 주제 묶기 · 상충 판정 없이
 # [bong][2026-12-16] AR-001 클레임 단위 충분성 판정 · 표적 재검색 (specs/AR-001-claim-sufficiency-replan)
+#==============================================================
+# [bong][2026-12-24] AR-018 다음 질문 — 답에 필요한데 근거로 확인되지 않은 단계를 qwen4 가 물어 다시 찾기 (complex 경로만)
+#   off    = 끔 (예전 동작)
+#   always = 늘 확인 : 첫 근거를 고른 직후 빠진 단계가 있는지 물음 (모델 호출이 질문마다 1번 이상 늘어남)
+#   needed = 모자랄 때만 : J6 이 부족하다고 했거나 답이 거절일 때만 물음
+#   => 켜면 Replan(원래 질문 되풀이) 대신 이것으로 다시 찾음. 모델이 실패하면 Replan 으로 이어 감
+#==============================================================
+next_question = "off"
+next_question_max = 2           # 질문 하나에서 다음 질문을 만들어 찾는 횟수 상한
+next_question_evidence = 2      # 다음 질문 하나마다 더할 근거 수
+next_question_tokens = 1200     # 다음 질문 하나마다 더할 근거 토큰 상한 (합은 complex_total_max_tokens 를 지킴)
 claim_mode = "off"             # off(예전 J6 · J7 만) | facts(사실 클레임마다 J6C, 질문 열거 항목은 J7 → 부족한 것만 재검색)
 claim_threshold = 0.5          # 클레임 확률이 이 미만이면 부족 → missing (0~1, AR-008 보정 전 초기값)
 max_claims = 6                 # 한 번에 판정할 클레임 상한 (batch 1회 — 많을수록 Jev 호출 · 지연 증가). 중복 합치기는 min_claim_overlap 사용

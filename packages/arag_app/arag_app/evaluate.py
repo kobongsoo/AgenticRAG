@@ -64,12 +64,14 @@ SET_NAMES.append(KOPUB_SET)    # [bong][2026-12-17] AR-013 kopub = KoPub-VDR 공
 SET_NAMES.append("shift")      # [bong][2026-12-17] shift = 멀티턴 주제 바뀜 30문항 (앞 대화 뒤 다른 문서 질문)
 SET_NAMES.append("shift2")     # [bong][2026-12-18] AR-015 shift2 = 사례 모양 (같은 문서 주변 거절 1~2턴 뒤 다른 문서 질문, 일상어 1/3 이상)
 SET_NAMES.append("vconf")      # [bong][2026-12-18] AR-004 vconf = 판 간 상충 12문항 (동호회 · 교통비 · 취업규칙 옛 판 ↔ 새 판, onto DB 에서)
+SET_NAMES.append("mhop")       # [bong][2026-12-24] AR-018 mhop = 다중 홉 39문항 (첫 근거를 알아야 둘째 근거를 찾음, 회사 + 정부 DB 에서)
 DEFAULT_EVALSET_MULTI = "dataset/eval/evalset_multi_v1.jsonl"   # [bong][2026-12-16] 설정에 [eval].evalset_multi 가 없을 때 (실험 설정 파일들)
 DEFAULT_EVALSET_SPACING = "dataset/eval/evalset_spacing_v1.jsonl"
 # [bong][2026-12-17] 멀티턴 주제 바뀜 평가셋 — 앞 대화(다른 문서 질문 · 답, 또는 거절 2턴) 뒤 새 주제 질문 (v2 문항 근거 재사용, Claude 작성)
 DEFAULT_EVALSET_SHIFT = "dataset/eval/evalset_shift_v1.jsonl"   # [bong][2026-12-16] AR-009 설정에 [eval].evalset_spacing 이 없을 때
 DEFAULT_EVALSET_SHIFT2 = "dataset/eval/evalset_shift_v2.jsonl"  # [bong][2026-12-18] AR-015 설정에 [eval].evalset_shift2 가 없을 때
 DEFAULT_EVALSET_VCONF = "dataset/eval/evalset_vconflict_v1.jsonl"   # [bong][2026-12-18] AR-004 설정에 [eval].evalset_vconf 가 없을 때
+DEFAULT_EVALSET_MHOP = "dataset/eval/evalset_multihop_v1.jsonl"     # [bong][2026-12-24] AR-018 설정에 [eval].evalset_mhop 가 없을 때
 # [bong][2026-12-18] AR-004 유형별 판정 지침(eval/ac_judge_guide_onto.md)을 쓰는 평가셋 — 판정 묶음에 type · note 를 넣는다
 TYPED_JUDGE_SETS = ["onto", "vconf"]
 W_FACT = 0.75           # Answer Correctness 사실 F1 비중 (RAGAS, DecideRAG 와 같음)
@@ -179,6 +181,12 @@ def load_items(config:dict, set_name:str)->list:
         if not os.path.isabs(vconf_path):
             vconf_path = os.path.join(config["_root"], vconf_path)       # 프로젝트 폴더 기준
         return read_jsonl(vconf_path)
+    # [bong][2026-12-24] AR-018 다중 홉 평가셋 — 회사문서 · 정부문서가 함께 색인된 DB(agentic_rag_gov07)에서
+    if set_name == "mhop":
+        mhop_path = config["eval"].get("evalset_mhop", DEFAULT_EVALSET_MHOP)
+        if not os.path.isabs(mhop_path):
+            mhop_path = os.path.join(config["_root"], mhop_path)         # 프로젝트 폴더 기준
+        return read_jsonl(mhop_path)
     #==============================================================
     # [bong][2026-12-17] AR-013 KoPub-VDR 평가셋 (eval kopub-import 가 만듦) — 전용 DB(agentic_rag_kopub)에서만
     #==============================================================
@@ -641,6 +649,7 @@ async def evaluate_item(pipeline:Pipeline, item:dict, set_name:str, name:str, ge
         # [bong][2026-12-01] complex 경로 기록
         "mode": mode, "rounds": result.get("rounds", 1), "sufficient": result.get("sufficient"),
         "p_sufficient": result.get("p_sufficient"), "rounds_trace": result.get("rounds_trace"),
+        "next_question": result.get("next_question"),       # [bong][2026-12-24] AR-018 다음 질문 기록 (끔이면 None)
         "reasoning": result.get("reasoning"), "calc_warnings": result.get("calc_warnings", []),
         "conflicts": result.get("conflicts", []), "notes": result.get("notes"),
         # [bong][2026-12-01] auto 경로 기록

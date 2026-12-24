@@ -36,7 +36,7 @@ from arag_core.contracts import Evidence                                        
 from arag_graph import GraphExpand, GraphExpandConfig, GraphExpandInput, graph_gate   # [bong][2026-12-02] 온톨로지 2단계
 from arag_query import QueryAnalyze, QueryAnalyzeConfig, QueryAnalyzeInput     # [bong][2026-12-01] 4단계
 from arag_reason import Reason, ReasonConfig, ReasonInput
-from arag_replan import Replan, ReplanConfig, ReplanInput
+from arag_replan import NextQuestion, NextQuestionInput, Replan, ReplanConfig, ReplanInput   # [bong][2026-12-24] AR-018 NextQuestion
 from arag_retrieve import Retrieve, RetrieveConfig, RetrieveInput
 from arag_summarize import Summarize, SummarizeConfig, SummarizeInput
 from arag_verify import Verify, VerifyConfig, VerifyInput                      # [bong][2026-12-01] 4단계
@@ -117,6 +117,7 @@ def attach_otel(config:dict, recorder):
 DEFAULT_HISTORY_FREE_RETRY = False   # [bong][2026-12-18] AR-015 멀티턴 거절이면 앞 대화 없이 1회 더 — 검증 전이라 기본 끔
 DEFAULT_TERM_MAP_FILE = "config/term_map.yaml"   # [bong][2026-12-18] AR-015 [retrieve].term_map_file 이 없을 때
 DEFAULT_DROP_HISTORY_ON_NEW_TOPIC = False    # 새 주제면 답 생성 · 다시 쓰기에 앞 대화를 넣지 않음 — J_FOLLOW 가 불안정해 기본 끔
+NEXT_QUESTION_MODES = ["off", "always", "needed"]      # [bong][2026-12-24] AR-018 [agent].next_question 값
 DEFAULT_REWRITE_LLM = "small"                # 거절 재시도의 질의 다시 쓰기 모델 — small(요약 모델, 예전) | large(답 생성 모델)
 
 
@@ -268,6 +269,7 @@ class Pipeline:
         self.aggregate = blocks["aggregate"]
         self.reason = blocks["reason"]
         self.replan = blocks["replan"]
+        self.next_question = blocks.get("next_question")   # [bong][2026-12-24] AR-018 다음 질문 (시험용 조립에는 없을 수 있음 → 끔)
         self.query = blocks["query"]            # [bong][2026-12-01]
         self.verify = blocks["verify"]
         self.graph = blocks.get("graph")        # [bong][2026-12-02] GraphExpand — [graph] enabled 일 때만 (없으면 None)
@@ -506,6 +508,10 @@ class Pipeline:
                                                    claim_merge_overlap=sections["agent"].get("min_claim_overlap", 0.3)))
         blocks["replan"] = Replan(decider=jev, recorder=recorder,
                                   cfg=ReplanConfig(second_threshold=config["jev"]["thresholds"]["route_second"]))
+        # [bong][2026-12-24] AR-018 다음 질문 — 값이 틀리면 조용히 끄지 않고 멈춤
+        next_mode = sections["agent"].get("next_question", "off")
+        assert next_mode in NEXT_QUESTION_MODES, f'[agent].next_question is wrong:{next_mode}'
+        blocks["next_question"] = NextQuestion(llm=qwen_large, recorder=recorder)
 
         # [bong][2026-12-01] 4단계 블록
         blocks["query"] = QueryAnalyze(decider=jev, recorder=recorder,
@@ -1157,6 +1163,15 @@ class Pipeline:
         reason_output = None
         rounds_trace:list = []
         rounds_done = 0
+        #==============================================================
+        # [bong][2026-12-24] AR-018 다음 질문 상태
+        #   finished = 모델이 "더 없음" 이라 했거나 횟수를 다 씀 → Replan 으로 가지 않음 (모델 실패면 False → 예전 방식)
+        #   prefilled = needed 방식에서 이미 찾아 둔 새 근거 → 다음 라운드는 검색 없이 정리(3~5단계)만
+        #==============================================================
+        next_mode = self._next_question_mode()
+        next_state:dict = {"asked": [], "trace": [], "used": False, "finished": False}
+        prefilled:list|None = None
+        #==============================================================
 
         for round_no in range(agent["max_rounds"]):
             round_trace = {"round": round_no, "queries": list(queries), "doc_filter": doc_filter}
@@ -1168,72 +1183,93 @@ class Pipeline:
             remaining_tokens = agent["complex_total_max_tokens"] - self._tokens_of(evidence_all)
             over_budget = (elapsed_sec > agent["time_budget_complex"] or counts["jev"] >= agent["max_jev_calls"]
                            or used_qwen >= agent["max_qwen_calls"] or remaining_evidence <= 0 or remaining_tokens <= 0)
-            if round_no > 0 and over_budget:
+            if round_no > 0 and over_budget and prefilled is None:       # [bong][2026-12-24] AR-018 이미 찾아 둔 근거는 정리까지 함
                 round_trace["stopped"] = "budget"
                 rounds_trace.append(round_trace)
                 break
             rounds_done = round_no + 1
             await emit_stage(name="reason", status="start", info={"round": round_no + 1})   # [bong][2026-12-16] AR-010 라운드 진행 표시
 
-            # 1) Retrieve — 재검색은 새 청크만, 상한 research_new_max
-            #    [bong][2026-12-01] auto 가 넘긴 첫 라운드는 다시 하지 않는다
-            reuse_first = first_round is not None and round_no == 0
-            stage_start = time.perf_counter()
-            #-------------------------------------------------------------------
-            if reuse_first:
-                retrieve_output = first_round["retrieve_output"]
-            #-------------------------------------------------------------------
+            #==============================================================
+            # [bong][2026-12-24] AR-018 다음 질문으로 이미 찾아 둔 근거면 1) · 2) 를 건너뜀
+            #==============================================================
+            if prefilled is not None:
+                new_evidence = prefilled
+                prefilled = None
+                round_trace["new_evidence"] = [item.eid for item in new_evidence]
+            #==============================================================
             else:
-                top_k = self.retrieve_config["rerank_top"] if round_no == 0 else agent["research_new_max"]
-                retrieve_output = await self._retrieve(RetrieveInput(queries=queries, groups=groups,
-                                                                        doc_ids=doc_filter,
-                                                                        exclude_chunk_ids=sorted(seen_chunk_ids),
-                                                                        top_k=top_k))
-                timings["retrieve"] += (time.perf_counter() - stage_start) * 1000
-                degraded.extend(retrieve_output.degraded)
-                #==============================================================
-                # [bong][2026-12-24] 검색 실패 — 첫 라운드면 오류 답으로 끝, 재검색이면 앞 근거로 답함
-                #==============================================================
-                if self._is_search_failed(retrieve_output):
-                    round_trace["stopped"] = "search_error"
-                    rounds_trace.append(round_trace)
-                    if round_no > 0:
-                        break
-                    timings["total"] = (time.perf_counter() - start_time) * 1000
-                    result = self._search_error_result(query_text=query_text, error=retrieve_output.error,
-                                                       timings=timings, degraded=degraded, counts=counts)
-                    result.update({"rounds": rounds_done, "rounds_trace": rounds_trace, "sufficient": None,
-                                   "p_sufficient": None})
-                    return result
-                #==============================================================
-            if round_no == 0:
-                first_hits = list(retrieve_output.hits)
-            for hit in retrieve_output.hits:
-                seen_chunk_ids.add(hit.chunk_id)
-            round_trace["hits"] = len(retrieve_output.hits)
+                # 1) Retrieve — 재검색은 새 청크만, 상한 research_new_max
+                #    [bong][2026-12-01] auto 가 넘긴 첫 라운드는 다시 하지 않는다
+                reuse_first = first_round is not None and round_no == 0
+                stage_start = time.perf_counter()
+                #-------------------------------------------------------------------
+                if reuse_first:
+                    retrieve_output = first_round["retrieve_output"]
+                #-------------------------------------------------------------------
+                else:
+                    top_k = self.retrieve_config["rerank_top"] if round_no == 0 else agent["research_new_max"]
+                    retrieve_output = await self._retrieve(RetrieveInput(queries=queries, groups=groups,
+                                                                            doc_ids=doc_filter,
+                                                                            exclude_chunk_ids=sorted(seen_chunk_ids),
+                                                                            top_k=top_k))
+                    timings["retrieve"] += (time.perf_counter() - stage_start) * 1000
+                    degraded.extend(retrieve_output.degraded)
+                    #==============================================================
+                    # [bong][2026-12-24] 검색 실패 — 첫 라운드면 오류 답으로 끝, 재검색이면 앞 근거로 답함
+                    #==============================================================
+                    if self._is_search_failed(retrieve_output):
+                        round_trace["stopped"] = "search_error"
+                        rounds_trace.append(round_trace)
+                        if round_no > 0:
+                            break
+                        timings["total"] = (time.perf_counter() - start_time) * 1000
+                        result = self._search_error_result(query_text=query_text, error=retrieve_output.error,
+                                                           timings=timings, degraded=degraded, counts=counts)
+                        result.update({"rounds": rounds_done, "rounds_trace": rounds_trace, "sufficient": None,
+                                       "p_sufficient": None})
+                        return result
+                    #==============================================================
+                if round_no == 0:
+                    first_hits = list(retrieve_output.hits)
+                for hit in retrieve_output.hits:
+                    seen_chunk_ids.add(hit.chunk_id)
+                round_trace["hits"] = len(retrieve_output.hits)
 
-            # 2) Analyze — 새 근거만 (앞 라운드 근거 뒤 번호, 남은 근거 수 · 토큰)
-            stage_start = time.perf_counter()
-            used_chunk_ids:list = []
-            for item in evidence_all:
-                used_chunk_ids.extend(item.chunk_ids)
-            #-------------------------------------------------------------------
-            if reuse_first:
-                analyze_output = first_round["analyze_output"]       # 호출 수 · 시간은 이미 counts · timings 에
-            #-------------------------------------------------------------------
-            else:
-                analyze_output = await self.analyze.run(AnalyzeInput(
-                    question=query_text, hits=retrieve_output.hits, max_evidence=max(remaining_evidence, 1),
-                    total_max_tokens=max(remaining_tokens, 1), eid_start=len(evidence_all) + 1,
-                    used_chunk_ids=used_chunk_ids, round=round_no,
-                    pinned_chunk_ids=retrieve_output.pinned))           # [bong][2026-12-11] nav 예약
-                timings["analyze"] += (time.perf_counter() - stage_start) * 1000
-                counts["jev"] += analyze_output.jev_calls
-                degraded.extend(analyze_output.degraded)
-            judged_all.extend(analyze_output.judged)
-            new_evidence = list(analyze_output.evidence)
-            evidence_all.extend(new_evidence)
-            round_trace["new_evidence"] = [item.eid for item in new_evidence]
+                # 2) Analyze — 새 근거만 (앞 라운드 근거 뒤 번호, 남은 근거 수 · 토큰)
+                stage_start = time.perf_counter()
+                used_chunk_ids:list = []
+                for item in evidence_all:
+                    used_chunk_ids.extend(item.chunk_ids)
+                #-------------------------------------------------------------------
+                if reuse_first:
+                    analyze_output = first_round["analyze_output"]       # 호출 수 · 시간은 이미 counts · timings 에
+                #-------------------------------------------------------------------
+                else:
+                    analyze_output = await self.analyze.run(AnalyzeInput(
+                        question=query_text, hits=retrieve_output.hits, max_evidence=max(remaining_evidence, 1),
+                        total_max_tokens=max(remaining_tokens, 1), eid_start=len(evidence_all) + 1,
+                        used_chunk_ids=used_chunk_ids, round=round_no,
+                        pinned_chunk_ids=retrieve_output.pinned))           # [bong][2026-12-11] nav 예약
+                    timings["analyze"] += (time.perf_counter() - stage_start) * 1000
+                    counts["jev"] += analyze_output.jev_calls
+                    degraded.extend(analyze_output.degraded)
+                judged_all.extend(analyze_output.judged)
+                new_evidence = list(analyze_output.evidence)
+                evidence_all.extend(new_evidence)
+                round_trace["new_evidence"] = [item.eid for item in new_evidence]
+
+            #==============================================================
+            # [bong][2026-12-24] AR-018 always — 첫 근거를 고른 직후 빠진 단계를 물어 채움 (근거가 하나도 없어도 물음)
+            #   => 근거를 다시 담았으므로 이번 라운드의 '새 근거' 는 담은 근거 전부
+            #==============================================================
+            if next_mode == "always" and round_no == 0:
+                evidence_all, notes_all, _ = await self._fill_missing_steps(
+                    query_text=query_text, groups=groups, evidence=evidence_all, notes=notes_all, state=next_state,
+                    start_time=start_time, timings=timings, counts=counts, degraded=degraded)
+                new_evidence = list(evidence_all)
+                round_trace["new_evidence"] = [item.eid for item in new_evidence]
+            #==============================================================
 
             # 근거가 하나도 없으면 더 볼 것이 없다 (첫 라운드) → 거절로
             if len(evidence_all) == 0:
@@ -1302,6 +1338,25 @@ class Pipeline:
                 rounds_trace.append(round_trace)
                 break
 
+            #==============================================================
+            # [bong][2026-12-24] AR-018 근거가 부족할 때 — Replan(원래 질문 되풀이) 대신 빠진 단계를 물어 찾음
+            #   => always 는 첫 라운드에 이미 물었으므로 여기서 끝냄. needed 는 지금 묻고, 새 근거가 있으면 정리 라운드로
+            #==============================================================
+            if next_mode == "needed" and not next_state["used"]:
+                evidence_all, notes_all, added = await self._fill_missing_steps(
+                    query_text=query_text, groups=groups, evidence=evidence_all, notes=notes_all, state=next_state,
+                    start_time=start_time, timings=timings, counts=counts, degraded=degraded)
+                if len(added) > 0:
+                    prefilled = added
+                    round_trace["stopped"] = "next_question"
+                    rounds_trace.append(round_trace)
+                    continue
+            if next_state["finished"]:
+                round_trace["stopped"] = "next_question_done"
+                rounds_trace.append(round_trace)
+                break
+            #==============================================================
+
             # 7) Replan — 후보 문서 = 이번 검색 결과 · 근거에 나온 문서 (순서 유지, ≤ 8)
             stage_start = time.perf_counter()
             candidate_doc_ids:list = []
@@ -1331,6 +1386,28 @@ class Pipeline:
             generate_input.reasoning = reason_output.reasoning
         generate_output = await self._generate(generate_input)
         timings["generate"] = (time.perf_counter() - stage_start) * 1000
+
+        #==============================================================
+        # [bong][2026-12-24] AR-018 needed — J6 은 충분하다고 했지만 답이 거절이면 빠진 단계를 물어 1회 다시 답함
+        #   => 새 근거가 없으면 거절 그대로 (뒤의 거절 재시도 _retry_refusal 이 예전처럼 이어 감)
+        #==============================================================
+        can_ask_next = not next_state["used"] and not self._has_search_error()     # [bong][2026-12-24] 검색이 실패했으면 또 찾지 않음
+        if next_mode == "needed" and generate_output.refused and can_ask_next:
+            evidence_all, notes_all, added = await self._fill_missing_steps(
+                query_text=query_text, groups=groups, evidence=evidence_all, notes=notes_all, state=next_state,
+                start_time=start_time, timings=timings, counts=counts, degraded=degraded)
+            if len(added) > 0:
+                counts["qwen_large"] += generate_output.llm_calls       # 버린 거절 답의 호출도 셈
+                counts["tokens_in_large"] += generate_output.tokens_in
+                counts["tokens_out_large"] += generate_output.tokens_out
+                await emit_reset("next_question")                        # 화면에 흘린 거절 답을 지움
+                stage_start = time.perf_counter()
+                # 앞에서 정리한 사실 · 추론은 새 근거를 못 본 것이라 빼고, 원문 근거만으로 답함
+                generate_input = GenerateInput(question=question, history=history, evidence=evidence_all,
+                                               prompt=generate_prompt)
+                generate_output = await self._generate(generate_input)
+                timings["generate"] += (time.perf_counter() - stage_start) * 1000
+        #==============================================================
         timings["total"] = (time.perf_counter() - start_time) * 1000
         # [bong][2026-12-01] auto 의 Verify 뒤 다시 생성용 (결과 dict 에 담아 넘김 — 동시 요청에도 안 섞이게)
         generate_extra = {"facts": generate_input.facts, "topics": generate_input.topics,
@@ -1343,6 +1420,10 @@ class Pipeline:
         result["counts"]["evidence_tokens"] = self._tokens_of(evidence_all)
         result["rounds"] = rounds_done
         result["rounds_trace"] = rounds_trace
+        if next_mode != "off":
+            # [bong][2026-12-24] AR-018 켰을 때만 키를 넣음 — 꺼짐이면 결과 모양이 예전과 같음
+            result["next_question"] = {"mode": next_mode, "asked": list(next_state["asked"]),
+                                       "finished": next_state["finished"], "trace": next_state["trace"]}
         result["sufficient"] = reason_output.sufficient if reason_output is not None else None
         result["p_sufficient"] = reason_output.p_sufficient if reason_output is not None else None
         result["reasoning"] = reason_output.reasoning.model_dump(by_alias=True) if reason_output is not None else None
@@ -1357,6 +1438,139 @@ class Pipeline:
         result["_evidence_objects"] = list(evidence_all)      # auto 가 꺼내 쓰고 지운다
         result["_generate_extra"] = generate_extra
         return result
+
+    #==================================================================
+    # [bong][2026-12-24] AR-018 다음 질문 — 근거로 확인되지 않은 단계를 물어 다시 찾기
+    #==================================================================
+
+    #------------------------------------------------------------------
+    # 다음 질문 방식 -out: mode:str = 'off' | 'always' | 'needed' (블록이 없으면 off)
+    #------------------------------------------------------------------
+    def _next_question_mode(self)->str:
+        if self.next_question is None:
+            return "off"
+        return self.agent_config.get("next_question", "off")
+
+    #------------------------------------------------------------------
+    # 빠진 단계 채우기 => [다음 질문 만들기 → 모든 문서에서 검색 → 그 질문으로 근거 고르기] 를 최대 next_question_max 번
+    #   => 문서 좁히기(J8) 없음, 앞서 버린 청크도 다시 봄 (원래 질문으로는 버렸어도 다음 질문의 답일 수 있음)
+    #   => 권한 그룹 · 판 기준일은 첫 검색과 같음 (_retrieve)
+    # -in : query_text = 원래 질문(멀티턴이면 앞 질문을 붙인 질의), groups, evidence = 지금 근거, notes = 근거 노트
+    # -in : state = {"asked","trace","used","finished"} (고침), start_time = 질문 시작 시각 (시간 상한용)
+    # -in : timings · counts · degraded (더함)
+    # -out: (evidence:list = 다시 담고 번호를 새로 매긴 근거, notes:list = 번호를 맞춘 노트, added:list = 그중 새 근거)
+    #------------------------------------------------------------------
+    async def _fill_missing_steps(self, query_text:str, groups:list, evidence:list, notes:list, state:dict,
+                                  start_time:float, timings:dict, counts:dict, degraded:list):
+        agent = self.agent_config
+        stage_start = time.perf_counter()
+        state["used"] = True
+        state["finished"] = True            # 모델이 실패할 때만 False 로 바꿈
+        added:list = []
+
+        for ask_no in range(agent.get("next_question_max", 2)):
+            # 1) 상한 — 시간 · Jev · 모델 호출 (FR-012)
+            elapsed_sec = time.perf_counter() - start_time
+            used_qwen = counts["qwen_large"] + counts["qwen_small"]
+            is_over = (elapsed_sec > agent["time_budget_complex"] or counts["jev"] >= agent["max_jev_calls"]
+                       or used_qwen >= agent["max_qwen_calls"])
+            if is_over:
+                state["trace"].append({"stopped": "budget"})
+                break
+
+            # 2) 다음 질문 만들기
+            seen_evidence = list(evidence) + added
+            question_output = await self.next_question.run(NextQuestionInput(question=query_text, evidence=seen_evidence,
+                                                                             asked=state["asked"]))
+            counts["qwen_large"] += question_output.llm_calls
+            counts["tokens_in_large"] += question_output.tokens_in
+            counts["tokens_out_large"] += question_output.tokens_out
+            row = {"question": question_output.next_question, "steps": question_output.steps,
+                   "dropped": question_output.dropped}
+            state["trace"].append(row)
+            if question_output.status == "error":
+                degraded.append("next_question")
+                row["stopped"] = "error"
+                state["finished"] = len(state["asked"]) > 0      # 한 번도 못 물었으면 예전 방식(Replan)으로 이어 감
+                break
+            if not question_output.next_question:
+                row["stopped"] = "dropped" if question_output.dropped else "nothing_missing"
+                break
+            state["asked"].append(question_output.next_question)
+            await emit_stage(name="next_question", status="start", info={"question": question_output.next_question})
+
+            # 3) 다음 질문만으로 검색 → 다음 질문으로 근거 고르기
+            retrieve_output = await self._retrieve(RetrieveInput(queries=[question_output.next_question], groups=groups))
+            degraded.extend(retrieve_output.degraded)
+            if self._is_search_failed(retrieve_output):          # [bong][2026-12-24] 검색 실패 — 더 묻지 않고 지금 근거로
+                row["stopped"] = "search_error"
+                break
+            used_chunk_ids:list = []
+            for item in seen_evidence:
+                used_chunk_ids.extend(item.chunk_ids)
+            analyze_output = await self.analyze.run(AnalyzeInput(
+                question=question_output.next_question, hits=retrieve_output.hits,
+                max_evidence=agent.get("next_question_evidence", 2),
+                total_max_tokens=agent.get("next_question_tokens", 1200),
+                eid_start=len(seen_evidence) + 1, used_chunk_ids=used_chunk_ids, round=ask_no + 1))
+            counts["jev"] += analyze_output.jev_calls
+            degraded.extend(analyze_output.degraded)
+            added.extend(analyze_output.evidence)
+            row["judged"] = analyze_output.judged                # J2 점수는 여기만 (결과의 judged 는 원래 질문 기준이라 섞지 않음)
+            row["new_chunks"] = [item.chunk_ids for item in analyze_output.evidence]
+            if len(analyze_output.evidence) == 0:
+                row["stopped"] = "no_new_evidence"
+                break
+
+        packed, notes, added = self._pack_evidence(evidence=evidence, added=added, notes=notes,
+                                                   max_tokens=agent["complex_total_max_tokens"])
+        timings["next_question"] = timings.get("next_question", 0.0) + (time.perf_counter() - stage_start) * 1000
+        return packed, notes, added
+
+    #------------------------------------------------------------------
+    # 근거 다시 담기 => 토큰 합 상한 안에서 새 근거를 먼저 담고, 남는 자리에 앞 근거를 순서대로 (FR-009)
+    #   => 보이는 순서는 앞 근거 → 새 근거, 번호는 E1 부터 새로. 노트 번호도 맞추고 빠진 근거의 노트는 뺌
+    #   => 그래프 근거(source='graph')는 검색 상한과 따로 재던 것이라 늘 남김
+    # -in : evidence = 앞 근거, added = 새 근거, notes, max_tokens = 3000
+    # -out: (packed:list, notes:list, added_kept:list)
+    #------------------------------------------------------------------
+    @staticmethod
+    def _pack_evidence(evidence:list, added:list, notes:list, max_tokens:int):
+        if len(added) == 0:
+            return evidence, notes, []
+
+        # 1) 새 근거 먼저
+        total = 0
+        kept_added:list = []
+        for item in added:
+            if len(kept_added) == 0 or total + item.tokens <= max_tokens:
+                kept_added.append(item)
+                total += item.tokens
+
+        # 2) 남는 자리에 앞 근거
+        kept_before:list = []
+        for item in evidence:
+            if item.source == "graph":
+                kept_before.append(item)
+                continue
+            if total + item.tokens <= max_tokens:
+                kept_before.append(item)
+                total += item.tokens
+
+        # 3) 번호 새로 매기기
+        packed:list = []
+        new_eid_by_old:dict = {}
+        for position, item in enumerate(kept_before + kept_added):
+            new_eid = f'E{position + 1}'
+            new_eid_by_old[item.eid] = new_eid
+            packed.append(item.model_copy(update={"eid": new_eid}))
+
+        # 4) 노트 번호 맞추기 (빠진 근거의 노트는 버림)
+        kept_notes:list = []
+        for note in notes:
+            if note.eid in new_eid_by_old:
+                kept_notes.append(note.model_copy(update={"eid": new_eid_by_old[note.eid]}))
+        return packed, kept_notes, packed[len(kept_before):]
 
     #==================================================================
     # [bong][2026-12-01] auto 경로 (4단계 Adaptive, 설계서 5장)
