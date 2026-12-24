@@ -1,0 +1,16 @@
+#----------------------------------------------------------------------
+# [bong][2026-12-16] AR-005 RAGAS 채점 모델 설정 — eval ragas --judge-config ragas_judge_qwen38.toml 로 씀
+# - 이 파일에서는 [eval.ragas.judge] 만 읽는다 (나머지 설정은 --config 파일 그대로)
+# - 채점 모델 = Qwen3.8-27B 4bit (답변 모델 qwen4 와 다른 모델 — 자기 채점 편향을 피하려고)
+# - 서버 (8085 와 다른 포트, MTP 없이) :
+#     cd ~/mlx && source .venv/bin/activate
+#     mlx_vlm.server --model mlx-community/Qwen3.8-27B-4bit --host 127.0.0.1 --port 8090
+#   => 메모리 51GB Mac 에서 8085(qwen4) 와 함께 띄울 수 있음 (평가가 끝난 뒤 채점 — 평가 중 8085 단독 원칙)
+#----------------------------------------------------------------------
+[eval.ragas.judge]
+url = "http://127.0.0.1:8090/v1/chat/completions"   # 채점 서버 채팅 API 주소
+model = "mlx-community/Qwen3.8-27B-4bit"            # 서버의 --model 값과 글자까지 같게
+allow_self_judge = false       # 답변 모델과 같으면 거부
+concurrency = 1                # Mac 한 대 — 문항을 차례로
+timeout_sec = 600              # 27B 는 근거가 길면 판정이 오래 걸림
+max_tokens = 2048              # 채점 응답 최대 토큰
